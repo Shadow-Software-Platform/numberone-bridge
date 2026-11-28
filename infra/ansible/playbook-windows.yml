@@ -1,0 +1,32 @@
+---
+- name: Install & configure Number One Bridge + bridge-main-viewer on existing Windows Servers
+  hosts: bridge_windows
+  vars:
+    bridge_port: 8080
+    bridge_package_version: "0.1.0"
+    bridge_install_dir: 'C:\Program Files\NumberOneBridge'
+    bridge_data_dir: 'C:\ProgramData\NumberOneBridge\data'
+  tasks:
+    - name: Install @shadow-software-platform/numberone-bridge globally via npm
+      ansible.windows.win_powershell:
+        script: |
+          $ErrorActionPreference = 'Stop'
+          npm install -g "@shadow-software-platform/numberone-bridge@{{ bridge_package_version }}"
+
+    - name: Run Windows Service installer (WinSW / NSSM / Scheduled Task auto-detect)
+      ansible.windows.win_powershell:
+        script: |
+          $ErrorActionPreference = 'Stop'
+          $pkgRoot = Join-Path (npm root -g).Trim() "@shadow-software-platform\numberone-bridge"
+          & "$pkgRoot\deploy\windows\install-windows-service.ps1" `
+            -InstallDir "{{ bridge_install_dir }}" `
+            -DataDir "{{ bridge_data_dir }}" `
+            -Port {{ bridge_port }} `
+            -AdminToken "{{ bridge_admin_token }}"
+
+    - name: Verify readiness probe on port 8080
+      ansible.windows.win_uri:
+        url: "http://127.0.0.1:{{ bridge_port }}/api/v1/health/ready"
+        status_code: 200
+      retries: 10
+      delay: 2

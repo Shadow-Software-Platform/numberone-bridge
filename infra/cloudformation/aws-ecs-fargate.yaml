@@ -1,0 +1,306 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >
+  Number One Bridge (n1-bridge) & bridge-main-viewer (port 8080 default view)
+  on AWS ECS Fargate with encrypted EFS journal storage, Secrets Manager, and
+  SSE-tuned ALB (3600s idle timeout) for installation into an existing VPC.
+
+Parameters:
+  NamePrefix:
+    Type: String
+    Default: numberone-bridge
+  VpcId:
+    Type: AWS::EC2::VPC::Id
+    Description: Existing AWS VPC ID
+  PrivateSubnetIds:
+    Type: List<AWS::EC2::Subnet::Id>
+    Description: Existing private subnet IDs for ECS tasks and EFS mount targets
+  AlbSubnetIds:
+    Type: List<AWS::EC2::Subnet::Id>
+    Description: Existing subnet IDs for the Application Load Balancer
+  ExistingClusterName:
+    Type: String
+    Default: ""
+    Description: Optional existing ECS cluster name (leave blank to create one)
+  ContainerImage:
+    Type: String
+    Default: ghcr.io/shadow-software-platform/numberone-bridge:0.1.0
+  ContainerPort:
+    Type: Number
+    Default: 8080
+  AllowedIngressCidr:
+    Type: String
+    Default: 10.0.0.0/8
+  InternalAlb:
+    Type: String
+    AllowedValues: ["true", "false"]
+    Default: "true"
+
+Conditions:
+  CreateCluster: !Equals [!Ref ExistingClusterName, ""]
+  IsInternalAlb: !Equals [!Ref InternalAlb, "true"]
+
+Resources:
+  LogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub "/ecs/${NamePrefix}"
+      RetentionInDays: 30
+
+  EcsCluster:
+    Type: AWS::ECS::Cluster
+    Condition: CreateCluster
+    Properties:
+      ClusterName: !Sub "${NamePrefix}-cluster"
+      ClusterSettings:
+        - Name: containerInsights
+          Value: enabled
+
+  AdminTokenSecret:
+    Type: AWS::SecretsManager::Secret
+    Properties:
+      Name: !Sub "${NamePrefix}/admin-token"
+      Description: BRIDGE_ADMIN_TOKEN for Number One Bridge
+      GenerateSecretString:
+        PasswordLength: 40
+        ExcludePunctuation: true
+
+  AlbSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: ALB SG for Number One Bridge & bridge-main-viewer
+      VpcId: !Ref VpcId
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: !Ref ContainerPort
+          ToPort: !Ref ContainerPort
+          CidrIp: !Ref AllowedIngressCidr
+        - IpProtocol: tcp
+          FromPort: 80
+          ToPort: 80
+          CidrIp: !Ref AllowedIngressCidr
+
+  TaskSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: ECS task SG allowing port 8080 from ALB
+      VpcId: !Ref VpcId
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: !Ref ContainerPort
+          ToPort: !Ref ContainerPort
+          SourceSecurityGroupId: !Ref AlbSecurityGroup
+
+  EfsSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: EFS SG allowing NFS 2049 from ECS task
+      VpcId: !Ref VpcId
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 2049
+          ToPort: 2049
+          SourceSecurityGroupId: !Ref TaskSecurityGroup
+
+  JournalEfs:
+    Type: AWS::EFS::FileSystem
+    Properties:
+      Encrypted: true
+      FileSystemTags:
+        - Key: Name
+          Value: !Sub "${NamePrefix}-journal"
+
+  JournalMountTarget0:
+    Type: AWS::EFS::MountTarget
+    Properties:
+      FileSystemId: !Ref JournalEfs
+      SubnetId: !Select [0, !Ref PrivateSubnetIds]
+      SecurityGroups:
+        - !Ref EfsSecurityGroup
+
+  JournalAccessPoint:
+    Type: AWS::EFS::AccessPoint
+    Properties:
+      FileSystemId: !Ref JournalEfs
+      PosixUser:
+        Uid: "1000"
+        Gid: "1000"
+      RootDirectory:
+        Path: /numberone-bridge
+        CreationInfo:
+          OwnerUid: "1000"
+          OwnerGid: "1000"
+          Permissions: "0750"
+
+  ExecutionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: ecs-tasks.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AmazonECSTaskExecutionRolePolicy
+      Policies:
+        - PolicyName: ReadAdminSecret
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: secretsmanager:GetSecretValue
+                Resource: !Ref AdminTokenSecret
+
+  TaskRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: ecs-tasks.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: EfsJournalAccess
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action:
+                  - elasticfilesystem:ClientMount
+                  - elasticfilesystem:ClientWrite
+                Resource: !Sub "arn:${AWS::Partition}:elasticfilesystem:${AWS::Region}:${AWS::AccountId}:file-system/${JournalEfs}"
+
+  LoadBalancer:
+    Type: AWS::ElasticLoadBalancingV2::LoadBalancer
+    Properties:
+      Scheme: !If [IsInternalAlb, internal, internet-facing]
+      Subnets: !Ref AlbSubnetIds
+      SecurityGroups:
+        - !Ref AlbSecurityGroup
+      LoadBalancerAttributes:
+        - Key: idle_timeout.timeout_seconds
+          Value: "3600"
+
+  TargetGroup:
+    Type: AWS::ElasticLoadBalancingV2::TargetGroup
+    Properties:
+      VpcId: !Ref VpcId
+      Port: !Ref ContainerPort
+      Protocol: HTTP
+      TargetType: ip
+      HealthCheckPath: /api/v1/health/ready
+      HealthCheckIntervalSeconds: 15
+      HealthCheckTimeoutSeconds: 5
+      HealthyThresholdCount: 2
+      UnhealthyThresholdCount: 3
+
+  Listener8080:
+    Type: AWS::ElasticLoadBalancingV2::Listener
+    Properties:
+      LoadBalancerArn: !Ref LoadBalancer
+      Port: !Ref ContainerPort
+      Protocol: HTTP
+      DefaultActions:
+        - Type: forward
+          TargetGroupArn: !Ref TargetGroup
+
+  TaskDefinition:
+    Type: AWS::ECS::TaskDefinition
+    Properties:
+      Family: !Ref NamePrefix
+      NetworkMode: awsvpc
+      RequiresCompatibilities: [FARGATE]
+      Cpu: "512"
+      Memory: "1024"
+      ExecutionRoleArn: !GetAtt ExecutionRole.Arn
+      TaskRoleArn: !GetAtt TaskRole.Arn
+      Volumes:
+        - Name: bridge-journal-data
+          EFSVolumeConfiguration:
+            FilesystemId: !Ref JournalEfs
+            TransitEncryption: ENABLED
+            AuthorizationConfig:
+              AccessPointId: !Ref JournalAccessPoint
+              IAM: ENABLED
+      ContainerDefinitions:
+        - Name: numberone-bridge
+          Image: !Ref ContainerImage
+          Essential: true
+          User: "1000:1000"
+          ReadonlyRootFilesystem: true
+          StopTimeout: 30
+          PortMappings:
+            - ContainerPort: !Ref ContainerPort
+              Protocol: tcp
+          Environment:
+            - Name: NODE_ENV
+              Value: production
+            - Name: BRIDGE_SERVICE_MODE
+              Value: "true"
+            - Name: BRIDGE_HOST
+              Value: 0.0.0.0
+            - Name: BRIDGE_PORT
+              Value: !Sub "${ContainerPort}"
+            - Name: BRIDGE_DATA_DIR
+              Value: /data
+            - Name: BRIDGE_SERVE_UI
+              Value: "true"
+            - Name: BRIDGE_TRUST_PROXY
+              Value: "true"
+            - Name: BRIDGE_LOG_FORMAT
+              Value: json
+          Secrets:
+            - Name: BRIDGE_ADMIN_TOKEN
+              ValueFrom: !Ref AdminTokenSecret
+          MountPoints:
+            - SourceVolume: bridge-journal-data
+              ContainerPath: /data
+              ReadOnly: false
+          LogConfiguration:
+            LogDriver: awslogs
+            Options:
+              awslogs-group: !Ref LogGroup
+              awslogs-region: !Ref AWS::Region
+              awslogs-stream-prefix: bridge
+
+  EcsService:
+    Type: AWS::ECS::Service
+    DependsOn:
+      - Listener8080
+      - JournalMountTarget0
+    Properties:
+      ServiceName: !Ref NamePrefix
+      Cluster: !If [CreateCluster, !Ref EcsCluster, !Ref ExistingClusterName]
+      TaskDefinition: !Ref TaskDefinition
+      LaunchType: FARGATE
+      DesiredCount: 1
+      DeploymentConfiguration:
+        MaximumPercent: 100
+        MinimumHealthyPercent: 0
+        DeploymentCircuitBreaker:
+          Enable: true
+          Rollback: true
+      NetworkConfiguration:
+        AwsvpcConfiguration:
+          Subnets: !Ref PrivateSubnetIds
+          SecurityGroups:
+            - !Ref TaskSecurityGroup
+          AssignPublicIp: DISABLED
+      LoadBalancers:
+        - ContainerName: numberone-bridge
+          ContainerPort: !Ref ContainerPort
+          TargetGroupArn: !Ref TargetGroup
+
+Outputs:
+  BridgeMainViewerUrl:
+    Description: Default bridge-main-viewer URL on port 8080
+    Value: !Sub "http://${LoadBalancer.DNSName}:${ContainerPort}/"
+  SseEndpoint:
+    Description: Real-time SSE endpoint
+    Value: !Sub "http://${LoadBalancer.DNSName}:${ContainerPort}/api/v1/sse"
+  AdminTokenSecretArn:
+    Description: Secrets Manager ARN holding BRIDGE_ADMIN_TOKEN
+    Value: !Ref AdminTokenSecret

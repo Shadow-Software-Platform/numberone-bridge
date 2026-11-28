@@ -1,0 +1,41 @@
+[Unit]
+Description=Number One Bridge (n1-bridge) & bridge-main-viewer SSE Control Plane
+Documentation=https://github.com/Shadow-Software-Platform/numberone-bridge
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=n1bridge
+Group=n1bridge
+WorkingDirectory=/opt/numberone-bridge
+Environment=NODE_ENV=production
+Environment=BRIDGE_SERVICE_MODE=true
+Environment=BRIDGE_HOST=0.0.0.0
+Environment=BRIDGE_PORT=8080
+Environment=BRIDGE_DATA_DIR=/var/lib/numberone-bridge
+Environment=BRIDGE_SERVE_UI=true
+Environment=BRIDGE_LOG_FORMAT=json
+EnvironmentFile=-/etc/numberone-bridge/bridge.env
+ExecStart=/usr/bin/node /opt/numberone-bridge/dist/cli.js serve --service
+Restart=on-failure
+RestartSec=3s
+TimeoutStopSec=30s
+KillSignal=SIGTERM
+LimitNOFILE=65536
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictRealtime=yes
+LockPersonality=yes
+ReadWritePaths=/var/lib/numberone-bridge /var/log/numberone-bridge
+CapabilityBoundingSet=
+AmbientCapabilities=
+SyslogIdentifier=numberone-bridge
+
+[Install]
+WantedBy=multi-user.target

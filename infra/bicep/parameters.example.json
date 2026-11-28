@@ -1,0 +1,12 @@
+{
+  "$schema": "https://schema.management.azure.com/schemas/2019-04-01/deploymentParameters.json#",
+  "contentVersion": "1.0.0.0",
+  "parameters": {
+    "namePrefix": { "value": "n1bridge" },
+    "containerImage": { "value": "ghcr.io/shadow-software-platform/numberone-bridge:0.1.0" },
+    "containerPort": { "value": 8080 },
+    "adminToken": { "value": "replace-with-keyvault-reference-or-secret" },
+    "existingSubnetId": { "value": "" },
+    "internalOnly": { "value": false }
+  }
+}

@@ -6,7 +6,13 @@ import { BridgeStreamStore } from './js/stream-store.js';
 
 const $ = (id) => document.getElementById(id);
 
+const viewerConfig = (typeof window !== 'undefined' && window.__BRIDGE_MAIN_VIEWER_CONFIG__) || {};
+const urlParams = new URLSearchParams(window.location.search);
+const queryBridgeUrl = (urlParams.get('bridgeUrl') || '').trim().replace(/\/+$/, '');
+const defaultBasePath = String(viewerConfig.basePath || '').trim().replace(/\/+$/, '');
+
 const authState = {
+  baseUrl: queryBridgeUrl || (sessionStorage.getItem('n1b_base_url') || '').trim().replace(/\/+$/, '') || defaultBasePath,
   token: sessionStorage.getItem('n1b_token') || '',
   principal: 'system:admin'
 };
@@ -26,7 +32,8 @@ function commandHeaders() {
  * All live reads flow exclusively over Server-Sent Events (SSE).
  */
 async function sendCommand(path, method, bodyObj = {}) {
-  const res = await fetch(path, {
+  const targetUrl = `${authState.baseUrl}${path}`;
+  const res = await fetch(targetUrl, {
     method,
     headers: commandHeaders(),
     body: JSON.stringify(bodyObj)
@@ -119,6 +126,7 @@ const transport = new SseTransport({
 
 function connectActiveSse({ resumeCursor = true } = {}) {
   transport.connect({
+    baseUrl: authState.baseUrl,
     token: authState.token,
     principal: authState.principal,
     resumeCursor
@@ -238,6 +246,8 @@ function wireEvents() {
 
   // Auth banner
   $('auth-banner-open-btn').addEventListener('click', () => {
+    const ep = $('endpoint-input');
+    if (ep) ep.value = authState.baseUrl === defaultBasePath ? '' : authState.baseUrl;
     $('token-input').value = authState.token;
     $('token-dialog').showModal();
   });
@@ -349,15 +359,21 @@ function wireEvents() {
     }
   });
 
-  // Token modal
+  // Connection & Token modal
   const dialog = $('token-dialog');
   $('auth-token-btn').addEventListener('click', () => {
+    const ep = $('endpoint-input');
+    if (ep) ep.value = authState.baseUrl === defaultBasePath ? '' : authState.baseUrl;
     $('token-input').value = authState.token;
     dialog.showModal();
   });
   $('token-clear-btn').addEventListener('click', () => {
     authState.token = '';
+    authState.baseUrl = defaultBasePath;
     sessionStorage.removeItem('n1b_token');
+    sessionStorage.removeItem('n1b_base_url');
+    const ep = $('endpoint-input');
+    if (ep) ep.value = '';
     $('token-input').value = '';
     dialog.close();
     renderer.resetCaches();
@@ -365,12 +381,47 @@ function wireEvents() {
     connectActiveSse({ resumeCursor: false });
   });
   $('token-form').addEventListener('submit', () => {
+    const epRaw = ($('endpoint-input')?.value || '').trim().replace(/\/+$/, '');
+    authState.baseUrl = epRaw || defaultBasePath;
+    if (epRaw) sessionStorage.setItem('n1b_base_url', epRaw);
+    else sessionStorage.removeItem('n1b_base_url');
+
     authState.token = $('token-input').value.trim();
     if (authState.token) sessionStorage.setItem('n1b_token', authState.token);
     else sessionStorage.removeItem('n1b_token');
+
     renderer.resetCaches();
     store.resetForPrincipalSwitch();
     connectActiveSse({ resumeCursor: false });
+  });
+
+  // Keyboard shortcuts for bridge-main-viewer operators (Windows & Linux)
+  window.addEventListener('keydown', (e) => {
+    const target = e.target;
+    const isTyping =
+      target instanceof HTMLElement &&
+      (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.tagName === 'SELECT' || target.isContentEditable);
+
+    if (e.key === 'Escape') {
+      if (store.selectedRepoId) store.selectStream(null);
+      else if (store.activeBlade) store.toggleBlade(null);
+      return;
+    }
+    if (isTyping || e.metaKey || e.ctrlKey || e.altKey) return;
+
+    if (e.key === 'd' || e.key === 'D') {
+      store.toggleDashboardCollapsed();
+    } else if (e.key === 'f' || e.key === 'F') {
+      store.toggleHighlightEffects();
+    } else if (e.key === '/') {
+      e.preventDefault();
+      if (store.dashboardCollapsed) store.setDashboardCollapsed(false);
+      $('filter-search')?.focus();
+    } else if (e.key === '1' || e.key === '2' || e.key === '3') {
+      const map = { '1': 'tenant', '2': 'group', '3': 'owner' };
+      const btn = document.querySelector(`[data-groupby="${map[e.key]}"]`);
+      if (btn instanceof HTMLElement) btn.click();
+    }
   });
 
   // Event-Sourced Governance Forms

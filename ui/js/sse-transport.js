@@ -13,6 +13,7 @@ export class SseTransport {
     this.authProbeInFlight = false;
 
     this.credentials = {
+      baseUrl: '',
       token: '',
       principal: 'system:admin'
     };
@@ -31,6 +32,10 @@ export class SseTransport {
       serverTotalFramesSent: 0,
       serverDroppedFrames: 0,
       serverWriteQueueDepth: 0,
+      serverPlatform: 'service',
+      serverViewerName: 'bridge-main-viewer',
+      serverVersion: '',
+      targetBaseUrl: '',
       heartbeatMs: 15000,
       lastErrorDetail: ''
     };
@@ -51,10 +56,12 @@ export class SseTransport {
     };
   }
 
-  connect({ token = '', principal = 'system:admin', resumeCursor = true } = {}) {
+  connect({ baseUrl = '', token = '', principal = 'system:admin', resumeCursor = true } = {}) {
     this.disconnect({ resetCursor: !resumeCursor });
 
-    this.credentials = { token, principal };
+    const normalizedBase = String(baseUrl || '').trim().replace(/\/+$/, '');
+    this.credentials = { baseUrl: normalizedBase, token, principal };
+    this.metrics.targetBaseUrl = normalizedBase;
     this._receivedSnapshotOnCurrentConn = false;
     this.metrics.lastErrorDetail = '';
     this._setState('connecting');
@@ -69,7 +76,7 @@ export class SseTransport {
       params.set('lastEventId', String(this.metrics.lastEventId));
     }
 
-    const url = `/api/v1/sse?${params.toString()}`;
+    const url = `${normalizedBase}/api/v1/sse?${params.toString()}`;
     const es = new EventSource(url);
     this.eventSource = es;
 
@@ -197,6 +204,9 @@ export class SseTransport {
     if (!srv) return;
     if (typeof srv.heartbeatMs === 'number') this.metrics.heartbeatMs = srv.heartbeatMs;
     if (typeof srv.writeQueueDepth === 'number') this.metrics.serverWriteQueueDepth = srv.writeQueueDepth;
+    if (typeof srv.platform === 'string') this.metrics.serverPlatform = srv.platform;
+    if (typeof srv.viewerName === 'string') this.metrics.serverViewerName = srv.viewerName;
+    if (typeof srv.version === 'string') this.metrics.serverVersion = srv.version;
     if (srv.sse) {
       this.metrics.serverEventLoopLagMs = srv.sse.eventLoopLagMs ?? this.metrics.serverEventLoopLagMs;
       this.metrics.serverActiveClients = srv.sse.activeClients ?? this.metrics.serverActiveClients;
@@ -226,6 +236,7 @@ export class SseTransport {
     this.reconnectTimer = setTimeout(() => {
       this.reconnectTimer = null;
       this.connect({
+        baseUrl: this.credentials.baseUrl,
         token: this.credentials.token,
         principal: this.credentials.principal,
         resumeCursor: true
@@ -237,7 +248,7 @@ export class SseTransport {
     if (this.authProbeInFlight) return;
     this.authProbeInFlight = true;
     try {
-      const res = await fetch('/api/v1/health', { cache: 'no-store' });
+      const res = await fetch(`${this.credentials.baseUrl}/api/v1/health`, { cache: 'no-store' });
       if (this.eventSource !== failedEs) return;
       if (res.ok) {
         const health = await res.json();

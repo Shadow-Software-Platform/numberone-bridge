@@ -1,0 +1,15 @@
+apiVersion: v2
+name: numberone-bridge
+description: Event-sourced, non-blocking aggregation bridge, real-time SSE control plane, and bridge-main-viewer (port 8080) for Number One streams.
+type: application
+version: 0.1.0
+appVersion: "0.1.0"
+home: https://github.com/Shadow-Software-Platform/numberone-bridge
+keywords:
+  - numberone
+  - bridge
+  - sse
+  - event-sourcing
+  - bridge-main-viewer
+maintainers:
+  - name: Shadow Software Platform

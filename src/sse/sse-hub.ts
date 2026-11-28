@@ -15,6 +15,10 @@ export interface SseRuntimeMeta {
   devHeaderAuth: boolean;
   simulatorAvailable: boolean;
   simulatorRunning: boolean;
+  viewerName?: string;
+  platform?: string;
+  version?: string;
+  listenPort?: number;
 }
 
 export interface SseHubOptions {
@@ -356,6 +360,10 @@ export class SseHub {
         devHeaderAuth: meta.devHeaderAuth,
         simulatorAvailable: meta.simulatorAvailable,
         simulatorRunning: meta.simulatorRunning,
+        viewerName: meta.viewerName ?? 'bridge-main-viewer',
+        platform: meta.platform ?? 'standalone',
+        version: meta.version ?? '0.1.0',
+        listenPort: meta.listenPort ?? 8080,
         heartbeatMs: this.heartbeatMs,
         writeQueueDepth: this.store.getWriteQueueDepth(),
         sse: this.getStats()

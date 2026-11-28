@@ -1,0 +1,50 @@
+image:
+  repository: ghcr.io/shadow-software-platform/numberone-bridge
+  tag: "0.1.0"
+  pullPolicy: IfNotPresent
+
+service:
+  type: ClusterIP
+  port: 8080
+
+bridge:
+  serveUi: true
+  trustProxy: true
+  basePath: ""
+  corsOrigin: ""
+  logFormat: json
+  metricsPublic: true
+  shutdownDrainMs: 3000
+  sseHeartbeatMs: 15000
+  existingSecretName: ""
+  existingSecretKey: admin-token
+  adminToken: ""
+
+persistence:
+  enabled: true
+  storageClassName: ""
+  accessMode: ReadWriteOnce
+  size: 10Gi
+
+ingress:
+  enabled: false
+  className: nginx
+  host: bridge.example.com
+  tlsSecretName: ""
+  annotations:
+    nginx.ingress.kubernetes.io/proxy-buffering: "off"
+    nginx.ingress.kubernetes.io/proxy-read-timeout: "3600"
+    nginx.ingress.kubernetes.io/proxy-send-timeout: "3600"
+    nginx.ingress.kubernetes.io/proxy-http-version: "1.1"
+
+resources:
+  requests:
+    cpu: 150m
+    memory: 256Mi
+  limits:
+    cpu: "1"
+    memory: 1Gi
+
+serviceMonitor:
+  enabled: false
+  interval: 30s

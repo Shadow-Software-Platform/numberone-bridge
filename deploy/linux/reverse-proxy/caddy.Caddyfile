@@ -1,0 +1,22 @@
+# Caddy reverse proxy for Number One Bridge & bridge-main-viewer (:8080)
+# Automatic TLS + immediate flush for real-time Server-Sent Events (/api/v1/sse).
+
+bridge.example.com {
+    encode zstd gzip
+
+    @sse path /api/v1/sse
+    handle @sse {
+        reverse_proxy 127.0.0.1:8080 {
+            flush_interval -1
+            header_up X-Forwarded-Proto {scheme}
+            header_up X-Forwarded-Host {host}
+        }
+    }
+
+    handle {
+        reverse_proxy 127.0.0.1:8080 {
+            header_up X-Forwarded-Proto {scheme}
+            header_up X-Forwarded-Host {host}
+        }
+    }
+}

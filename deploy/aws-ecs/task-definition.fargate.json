@@ -1,0 +1,95 @@
+{
+  "family": "numberone-bridge",
+  "networkMode": "awsvpc",
+  "requiresCompatibilities": ["FARGATE"],
+  "cpu": "512",
+  "memory": "1024",
+  "runtimePlatform": {
+    "cpuArchitecture": "X86_64",
+    "operatingSystemFamily": "LINUX"
+  },
+  "executionRoleArn": "arn:aws:iam::ACCOUNT_ID:role/numberone-bridge-ecs-execution-role",
+  "taskRoleArn": "arn:aws:iam::ACCOUNT_ID:role/numberone-bridge-ecs-task-role",
+  "volumes": [
+    {
+      "name": "bridge-journal-data",
+      "efsVolumeConfiguration": {
+        "fileSystemId": "fs-0123456789abcdef0",
+        "rootDirectory": "/",
+        "transitEncryption": "ENABLED",
+        "authorizationConfig": {
+          "accessPointId": "fsap-0123456789abcdef0",
+          "iam": "ENABLED"
+        }
+      }
+    }
+  ],
+  "containerDefinitions": [
+    {
+      "name": "numberone-bridge",
+      "image": "ghcr.io/shadow-software-platform/numberone-bridge:0.1.0",
+      "essential": true,
+      "user": "1000:1000",
+      "readonlyRootFilesystem": true,
+      "stopTimeout": 30,
+      "portMappings": [
+        {
+          "name": "bridge-http",
+          "containerPort": 8080,
+          "hostPort": 8080,
+          "protocol": "tcp",
+          "appProtocol": "http"
+        }
+      ],
+      "environment": [
+        { "name": "NODE_ENV", "value": "production" },
+        { "name": "BRIDGE_SERVICE_MODE", "value": "true" },
+        { "name": "BRIDGE_HOST", "value": "0.0.0.0" },
+        { "name": "BRIDGE_PORT", "value": "8080" },
+        { "name": "BRIDGE_DATA_DIR", "value": "/data" },
+        { "name": "BRIDGE_SERVE_UI", "value": "true" },
+        { "name": "BRIDGE_TRUST_PROXY", "value": "true" },
+        { "name": "BRIDGE_LOG_FORMAT", "value": "json" },
+        { "name": "BRIDGE_SHUTDOWN_DRAIN_MS", "value": "3000" },
+        { "name": "BRIDGE_SSE_HEARTBEAT_MS", "value": "15000" }
+      ],
+      "secrets": [
+        {
+          "name": "BRIDGE_ADMIN_TOKEN",
+          "valueFrom": "arn:aws:secretsmanager:us-east-1:ACCOUNT_ID:secret:numberone-bridge/admin-token"
+        }
+      ],
+      "mountPoints": [
+        {
+          "sourceVolume": "bridge-journal-data",
+          "containerPath": "/data",
+          "readOnly": false
+        }
+      ],
+      "linuxParameters": {
+        "capabilities": {
+          "drop": ["ALL"]
+        },
+        "initProcessEnabled": true
+      },
+      "healthCheck": {
+        "command": [
+          "CMD-SHELL",
+          "node -e \"fetch('http://127.0.0.1:8080/api/v1/health/ready').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))\""
+        ],
+        "interval": 30,
+        "timeout": 5,
+        "retries": 3,
+        "startPeriod": 15
+      },
+      "logConfiguration": {
+        "logDriver": "awslogs",
+        "options": {
+          "awslogs-group": "/ecs/numberone-bridge",
+          "awslogs-region": "us-east-1",
+          "awslogs-stream-prefix": "bridge"
+        }
+      }
+    }
+  ]
+}

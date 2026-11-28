@@ -228,6 +228,17 @@ export class BridgeRenderer {
       const el = $(id);
       if (el && el.textContent !== val) el.textContent = val;
     };
+    const viewerCfg = typeof window !== 'undefined' ? window.__BRIDGE_MAIN_VIEWER_CONFIG__ : null;
+    setDiag('diag-viewer', tm.serverViewerName || viewerCfg?.viewerName || 'bridge-main-viewer');
+    const targetDisplay =
+      tm.targetBaseUrl ||
+      viewerCfg?.proxiedTargetUrl ||
+      (typeof window !== 'undefined' ? `${window.location.host}${viewerCfg?.basePath || ''}` : 'same-origin');
+    setDiag('diag-target', targetDisplay);
+    setDiag(
+      'diag-platform',
+      tm.serverVersion ? `${tm.serverPlatform || 'service'} v${tm.serverVersion}` : (tm.serverPlatform || viewerCfg?.platform || 'service')
+    );
     setDiag('diag-state', tm.state.toUpperCase());
     setDiag('diag-cursor', `#${tm.lastEventId || store.bridgeSeq}`);
     setDiag('diag-frames', `${tm.framesReceived.toLocaleString()} (${tm.framesPerSecond.toFixed(1)}/s)`);

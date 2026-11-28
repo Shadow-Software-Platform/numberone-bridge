@@ -1,0 +1,7 @@
+aws_region               = "us-east-1"
+vpc_id                   = "vpc-0123456789abcdef0"
+private_subnet_ids       = ["subnet-0123456789abcdef0", "subnet-0123456789abcdef1"]
+alb_subnet_ids           = ["subnet-0123456789abcdef2", "subnet-0123456789abcdef3"]
+existing_ecs_cluster_arn = ""
+admin_token_secret_arn   = ""
+container_image          = "ghcr.io/shadow-software-platform/numberone-bridge:0.1.0"
