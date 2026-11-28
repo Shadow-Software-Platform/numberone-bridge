@@ -78,6 +78,9 @@ export class KarenStreamCanvas {
     this.canvas.height = Math.floor(h * this.dpr);
     this.canvas.style.width = `${w}px`;
     this.canvas.style.height = `${h}px`;
+    if (this.running) {
+      this.draw(Date.now());
+    }
   }
 
   _setupResize() {
@@ -100,11 +103,12 @@ export class KarenStreamCanvas {
       const pos = getPos(e);
       this.pointer = { x: pos.x, y: pos.y, inside: true };
       const hit = this._findClosestPoint(pos.x, pos.y, 16);
+      const lane = this._findLane(pos.y);
+      this.callbacks.onHoverStream?.(hit ? hit.repoId : lane ? lane.repoId : null);
       if (hit) {
         this.canvas.style.cursor = 'crosshair';
         this.callbacks.onHoverPoint?.({ repoId: hit.repoId, event: hit.event });
       } else {
-        const lane = this._findLane(pos.y);
         this.canvas.style.cursor = lane ? 'pointer' : 'default';
         this.callbacks.onHoverPoint?.(null);
       }
@@ -114,6 +118,7 @@ export class KarenStreamCanvas {
       this.pointer.inside = false;
       this.canvas.style.cursor = 'default';
       this.callbacks.onHoverPoint?.(null);
+      this.callbacks.onHoverStream?.(null);
     });
 
     this.canvas.addEventListener('click', (e) => {
@@ -424,13 +429,24 @@ export class KarenStreamCanvas {
         return centerY + (primary + secondary) * (0.35 + 0.65 * env);
       };
 
-      // Subtle under-glow stroke
+      // Subtle under-glow stroke + soft cross-highlight when hovered from Tenant Dashboard
+      const labelX = compact ? 16 : 26;
+      const isLaneHovered = this.store.hoveredRepoId === stream.repoId;
+      if (isLaneHovered) {
+        ctx.fillStyle = pal.cyanSoft;
+        ctx.globalAlpha = dimAlpha * 0.28;
+        ctx.fillRect(labelX - 6, laneTop + 2, trackRight - labelX + 10, laneStep - 4);
+        ctx.globalAlpha = dimAlpha;
+      }
+
       ctx.strokeStyle = stream.paused
         ? pal.conduitPaused
-        : status === 'hot'
-          ? pal.conduitHot
-          : pal.conduitBase;
-      ctx.lineWidth = focusedRepoId === stream.repoId ? 1.85 : 1.15;
+        : isLaneHovered
+          ? pal.cyan
+          : status === 'hot'
+            ? pal.conduitHot
+            : pal.conduitBase;
+      ctx.lineWidth = focusedRepoId === stream.repoId || isLaneHovered ? 1.85 : 1.15;
       if (stream.paused) ctx.setLineDash([4, 4]);
       ctx.beginPath();
       const segs = 72;
@@ -455,15 +471,14 @@ export class KarenStreamCanvas {
       // Origin anchor circle
       ctx.fillStyle = beaconColor;
       ctx.beginPath();
-      ctx.arc(trackLeft, centerY, 2.8, 0, Math.PI * 2);
+      ctx.arc(trackLeft, centerY, isLaneHovered ? 3.5 : 2.8, 0, Math.PI * 2);
       ctx.fill();
 
       // Stream name + right-aligned velocity
       const nameMaxLen = compact ? 13 : 22;
-      const labelX = compact ? 16 : 26;
       const dispName =
         stream.name.length > nameMaxLen ? `${stream.name.slice(0, nameMaxLen - 1)}…` : stream.name;
-      ctx.fillStyle = focusedRepoId === stream.repoId ? pal.cyan : pal.textPrimary;
+      ctx.fillStyle = focusedRepoId === stream.repoId || isLaneHovered ? pal.cyan : pal.textPrimary;
       ctx.font = `${focusedRepoId === stream.repoId ? '600' : '500'} ${compact ? 11 : 12}px "JetBrains Mono", ui-monospace, monospace`;
       ctx.textAlign = 'left';
       ctx.textBaseline = 'middle';
