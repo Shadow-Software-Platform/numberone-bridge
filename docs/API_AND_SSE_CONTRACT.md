@@ -24,11 +24,13 @@ All `/api/v1/*` endpoints except `/api/v1/health` require authentication:
 
 | SSE `event:` Name | Payload Shape | Description |
 |---|---|---|
-| `snapshot` | `{ bridgeSeq, bridgeHash, actor, aggregated, tenants, groups }` | Initial hydrated authorized view delivered immediately on connect. |
-| `stream.growth` | `{ bridgeSeq, bridgeEventId, timestamp, repoId, tenantId, tenantName, groupId, groupName, ownerId, ownerDisplayName, streamEvent, metrics }` | Emitted in real time whenever a Number One event is ingested into an authorized stream. |
-| `topology.changed` | `{ bridgeSeq, bridgeEventId, timestamp, type, actorId, tenantId?, groupId?, repoId?, ownerId?, payload, snapshot }` | Emitted on Tenant/Group/Repo/RBAC mutations with an updated authorized snapshot. |
+| `snapshot` | `{ bridgeSeq, bridgeHash, actor, aggregated, tenants, groups, principals, recentAuditEvents, server }` | Initial hydrated authorized view (including visible principals, in-memory audit trail, and runtime metadata) delivered immediately on connect. |
+| `stream.growth` | `{ bridgeSeq, bridgeEventId, bridgeHash, actorId, timestamp, repoId, repoName, tenantId, tenantName, groupId, groupName, ownerId, ownerDisplayName, streamEvent, metrics }` | Emitted in real time whenever a Number One event is ingested into an authorized stream. |
+| `topology.changed` | `{ bridgeSeq, bridgeEventId, bridgeHash, timestamp, type, actorId, tenantId?, groupId?, repoId?, ownerId?, payload, snapshot }` | Emitted on Tenant/Group/Repo/RBAC mutations with an updated authorized snapshot. |
 | `resync` | Same as `snapshot` | Emitted when a slow consumer overflows its backpressure queue (on drain) or when the connected principal's own permissions change. |
-| `heartbeat` | `{ ts, bridgeSeq, activeClients, eventLoopLagMs }` | Keep-alive telemetry emitted every `BRIDGE_SSE_HEARTBEAT_MS` (default `15000`). |
+| `runtime.status` | `{ ts, bridgeSeq, bridgeHash, simulatorAvailable, simulatorRunning, activeClients, totalFramesSent, totalDroppedFrames, writeQueueDepth, eventLoopLagMs }` | Emitted immediately when runtime feed controls (such as demo simulator start/stop) change state. |
+| `integrity.verified` | `JournalIntegrityReport` | Emitted to the requesting principal and System Admins when cryptographic SHA-256 chain verification finishes. |
+| `heartbeat` | `{ ts, bridgeSeq, bridgeHash, activeClients, totalFramesSent, totalDroppedFrames, writeQueueDepth, simulatorRunning, eventLoopLagMs }` | Keep-alive telemetry emitted every `BRIDGE_SSE_HEARTBEAT_MS` (default `15000`, `5000` in `--demo`). |
 
 ## REST Endpoints (`/api/v1`)
 

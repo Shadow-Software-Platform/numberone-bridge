@@ -3,6 +3,7 @@ import { performance } from 'node:perf_hooks';
 import {
   AuthenticatedPrincipal,
   BridgeEvent,
+  JournalIntegrityReport,
   SseFilter
 } from '../core/types.js';
 import { generateUlid } from '../core/ulid.js';
@@ -10,10 +11,17 @@ import { canReadBridgeEvent } from '../domain/rbac.js';
 import { BridgeProjection } from '../projections/bridge-projection.js';
 import { AsyncEventStore } from '../store/async-event-store.js';
 
+export interface SseRuntimeMeta {
+  devHeaderAuth: boolean;
+  simulatorAvailable: boolean;
+  simulatorRunning: boolean;
+}
+
 export interface SseHubOptions {
   heartbeatMs?: number;
   maxClientQueue?: number;
   maxReplayCatchupEvents?: number;
+  runtimeMetaProvider?: () => SseRuntimeMeta;
 }
 
 interface SseClient {
@@ -59,6 +67,7 @@ export class SseHub {
   private readonly heartbeatMs: number;
   private readonly maxClientQueue: number;
   private readonly maxReplayCatchupEvents: number;
+  private runtimeMetaProvider: () => SseRuntimeMeta;
 
   private readonly clients = new Map<string, SseClient>();
   private heartbeatTimer: NodeJS.Timeout | null = null;
@@ -76,6 +85,17 @@ export class SseHub {
     this.heartbeatMs = Math.max(2_000, options.heartbeatMs ?? 15_000);
     this.maxClientQueue = Math.max(16, options.maxClientQueue ?? 256);
     this.maxReplayCatchupEvents = Math.max(20, options.maxReplayCatchupEvents ?? 200);
+    this.runtimeMetaProvider =
+      options.runtimeMetaProvider ??
+      (() => ({
+        devHeaderAuth: false,
+        simulatorAvailable: false,
+        simulatorRunning: false
+      }));
+  }
+
+  public setRuntimeMetaProvider(provider: () => SseRuntimeMeta): void {
+    this.runtimeMetaProvider = provider;
   }
 
   public start(): void {
@@ -248,8 +268,11 @@ export class SseHub {
       const payload = {
         bridgeSeq: event.globalSeq,
         bridgeEventId: event.id,
+        bridgeHash: event.hash,
+        actorId: event.actorId,
         timestamp: event.timestamp,
         repoId: streamView.repoId,
+        repoName: streamView.name,
         tenantId: streamView.tenantId,
         tenantName: streamView.tenantName,
         groupId: streamView.groupId,
@@ -268,6 +291,7 @@ export class SseHub {
     const topologyPayload = {
       bridgeSeq: event.globalSeq,
       bridgeEventId: event.id,
+      bridgeHash: event.hash,
       timestamp: event.timestamp,
       type: event.type,
       actorId: event.actorId,
@@ -282,6 +306,7 @@ export class SseHub {
   }
 
   private buildClientSnapshotPayload(client: SseClient) {
+    const meta = this.runtimeMetaProvider();
     const aggregated = this.projection.buildAggregatedView(client.actor, {
       groupBy: client.filter.groupBy,
       tenantId: client.filter.tenantId,
@@ -289,13 +314,52 @@ export class SseHub {
       ownerId: client.filter.ownerId,
       repoId: client.filter.repoId
     });
+
+    const allPrincipals = Object.values(this.projection.principals);
+    const visiblePrincipals = (
+      client.actor.isSystemAdmin || meta.devHeaderAuth
+        ? allPrincipals
+        : allPrincipals.filter((p) => p.principalId === client.actor.principalId)
+    ).sort((a, b) => a.principalId.localeCompare(b.principalId));
+
+    const recentAuditEvents = this.store
+      .getRecentRingEvents(300)
+      .filter(
+        (ev) =>
+          canReadBridgeEvent(this.projection, client.actor, ev) &&
+          this.matchesScopeFilter(ev, client.filter)
+      )
+      .slice(-60)
+      .map((ev) => ({
+        globalSeq: ev.globalSeq,
+        id: ev.id,
+        timestamp: ev.timestamp,
+        type: ev.type,
+        actorId: ev.actorId,
+        tenantId: ev.tenantId,
+        groupId: ev.groupId,
+        repoId: ev.repoId,
+        ownerId: ev.ownerId,
+        hash: ev.hash
+      }));
+
     return {
       bridgeSeq: this.projection.lastSeq,
       bridgeHash: this.projection.lastHash,
       actor: client.actor,
       aggregated,
       tenants: this.projection.listVisibleTenants(client.actor),
-      groups: this.projection.listVisibleGroups(client.actor, client.filter.tenantId)
+      groups: this.projection.listVisibleGroups(client.actor, client.filter.tenantId),
+      principals: visiblePrincipals,
+      recentAuditEvents,
+      server: {
+        devHeaderAuth: meta.devHeaderAuth,
+        simulatorAvailable: meta.simulatorAvailable,
+        simulatorRunning: meta.simulatorRunning,
+        heartbeatMs: this.heartbeatMs,
+        writeQueueDepth: this.store.getWriteQueueDepth(),
+        sse: this.getStats()
+      }
     };
   }
 
@@ -304,12 +368,58 @@ export class SseHub {
     this.enqueueFrame(client, formatSseFrame(eventName, payload, this.projection.lastSeq));
   }
 
-  private broadcastHeartbeat(): void {
+  public broadcastRuntimeStatus(): void {
     if (this.clients.size === 0) return;
+    const meta = this.runtimeMetaProvider();
     const payload = {
       ts: new Date().toISOString(),
       bridgeSeq: this.projection.lastSeq,
+      bridgeHash: this.projection.lastHash,
+      simulatorAvailable: meta.simulatorAvailable,
+      simulatorRunning: meta.simulatorRunning,
       activeClients: this.clients.size,
+      totalFramesSent: this.totalFramesSent,
+      totalDroppedFrames: this.totalDroppedFrames,
+      writeQueueDepth: this.store.getWriteQueueDepth(),
+      eventLoopLagMs: this.measuredLoopLagMs
+    };
+    const frame = formatSseFrame('runtime.status', payload);
+    setImmediate(() => {
+      for (const client of this.clients.values()) {
+        if (client.closed || client.draining) continue;
+        this.enqueueFrame(client, frame);
+      }
+    });
+  }
+
+  public broadcastIntegrityReport(
+    requester: AuthenticatedPrincipal,
+    report: JournalIntegrityReport
+  ): void {
+    if (this.clients.size === 0) return;
+    const frame = formatSseFrame('integrity.verified', report);
+    setImmediate(() => {
+      for (const client of this.clients.values()) {
+        if (client.closed || client.draining) continue;
+        if (client.actor.isSystemAdmin || client.actor.principalId === requester.principalId) {
+          this.enqueueFrame(client, frame);
+        }
+      }
+    });
+  }
+
+  private broadcastHeartbeat(): void {
+    if (this.clients.size === 0) return;
+    const meta = this.runtimeMetaProvider();
+    const payload = {
+      ts: new Date().toISOString(),
+      bridgeSeq: this.projection.lastSeq,
+      bridgeHash: this.projection.lastHash,
+      activeClients: this.clients.size,
+      totalFramesSent: this.totalFramesSent,
+      totalDroppedFrames: this.totalDroppedFrames,
+      writeQueueDepth: this.store.getWriteQueueDepth(),
+      simulatorRunning: meta.simulatorRunning,
       eventLoopLagMs: this.measuredLoopLagMs
     };
     const frame = formatSseFrame('heartbeat', payload);

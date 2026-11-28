@@ -122,6 +122,12 @@ export class BridgeHttpServer {
     this.corsOrigin = options.corsOrigin;
     this.maxBodyBytes = Math.max(4096, options.maxBodyBytes ?? 2 * 1024 * 1024);
     this.simulator = options.simulator;
+
+    this.engine.sseHub.setRuntimeMetaProvider(() => ({
+      devHeaderAuth: Boolean(this.auth.allowDevHeaderAuth),
+      simulatorAvailable: Boolean(this.simulator),
+      simulatorRunning: this.simulator?.isRunning() ?? false
+    }));
   }
 
   public getAddress(): { host: string; port: number; url: string } | null {
@@ -371,6 +377,7 @@ export class BridgeHttpServer {
 
     if (method === 'POST' && pathname === '/api/v1/integrity/verify') {
       const report = await this.engine.verifyIntegrity();
+      this.engine.sseHub.broadcastIntegrityReport(actor, report);
       sendJson(res, report.valid ? 200 : 409, report);
       return;
     }
@@ -396,11 +403,13 @@ export class BridgeHttpServer {
       if (method === 'POST' && pathname === '/api/v1/simulator/start') {
         const body = (await readJsonBody(req, this.maxBodyBytes)) as { intervalMs?: number };
         this.simulator.start(typeof body.intervalMs === 'number' ? body.intervalMs : 2200);
+        this.engine.sseHub.broadcastRuntimeStatus();
         sendJson(res, 200, { running: true });
         return;
       }
       if (method === 'POST' && pathname === '/api/v1/simulator/stop') {
         this.simulator.stop();
+        this.engine.sseHub.broadcastRuntimeStatus();
         sendJson(res, 200, { running: false });
         return;
       }
@@ -711,7 +720,12 @@ export class BridgeHttpServer {
       const ext = path.extname(filePath).toLowerCase();
       res.statusCode = 200;
       res.setHeader('Content-Type', STATIC_MIME_TYPES[ext] ?? 'application/octet-stream');
-      res.setHeader('Cache-Control', ext === '.html' ? 'no-cache' : 'public, max-age=60');
+      res.setHeader(
+        'Cache-Control',
+        ext === '.html' || ext === '.js' || ext === '.mjs' || ext === '.css'
+          ? 'no-cache'
+          : 'public, max-age=60'
+      );
       res.setHeader('Content-Length', data.length);
       if (headOnly) {
         res.end();
