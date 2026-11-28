@@ -1,7 +1,7 @@
 import { z } from 'zod';
 
 /**
- * Exact upstream `@onimurasame/numberone` v1 event types so `.numberone/stream/events/*.json`
+ * Exact upstream `@shadow-software-platform/numberone` v1 event types so `.numberone/stream/events/*.json`
  * files ingest natively without schema translation.
  */
 export const NUMBERONE_EVENT_TYPES = [

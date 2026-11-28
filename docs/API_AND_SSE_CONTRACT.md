@@ -75,7 +75,7 @@ All `/api/v1/*` endpoints except `/api/v1/health` require authentication:
 ### Stream Ingestion & Query
 - `POST /api/v1/repos/:repoId/streams/events` (`202 Accepted`)
   Accepts either:
-  - A canonical `@onimurasame/numberone` v1 `StreamEvent`
+  - A canonical `@shadow-software-platform/numberone` v1 `StreamEvent`
   - A batch `{ events: StreamEvent[] }` (up to 500 per request; idempotent by `sourceEventId`)
   - A lightweight `{ type, summary, harness?, actor?, tags?, affectedPaths?, payload? }` event
 - `GET /api/v1/repos/:repoId/streams/events?sinceSeq=&type=&harness=&limit=`

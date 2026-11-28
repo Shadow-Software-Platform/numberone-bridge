@@ -2,7 +2,7 @@ Number One Bridge (n1-bridge) — Event-sourced, non-blocking aggregation bridge
 and real-time SSE control plane for Number One (n1) streams.
 
 Copyright (C) 2026 Raul Astudillo and Number One Bridge Contributors
-https://github.com/onimurasame/numberone-bridge
+https://github.com/Shadow-Software-Platform/numberone-bridge
 
 This program is free software: you can redistribute it and/or modify
 it under the terms of the GNU Affero General Public License as published
