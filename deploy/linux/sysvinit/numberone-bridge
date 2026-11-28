@@ -1,0 +1,75 @@
+#!/usr/bin/env bash
+### BEGIN INIT INFO
+# Provides:          numberone-bridge
+# Required-Start:    $network $remote_fs $syslog
+# Required-Stop:     $network $remote_fs $syslog
+# Default-Start:     2 3 4 5
+# Default-Stop:      0 1 6
+# Short-Description: Number One Bridge & bridge-main-viewer SSE Control Plane (port 8080)
+### END INIT INFO
+
+set -euo pipefail
+
+NAME="numberone-bridge"
+USER="n1bridge"
+NODE_BIN="/usr/bin/node"
+CLI_SCRIPT="/opt/numberone-bridge/dist/cli.js"
+PID_FILE="/var/run/${NAME}.pid"
+LOG_FILE="/var/log/${NAME}/service.log"
+ENV_FILE="/etc/numberone-bridge/bridge.env"
+
+load_env() {
+  if [[ -f "${ENV_FILE}" ]]; then
+    set -a
+    # shellcheck disable=SC1090
+    source "${ENV_FILE}"
+    set +a
+  fi
+}
+
+start_svc() {
+  if [[ -f "${PID_FILE}" ]] && kill -0 "$(cat "${PID_FILE}")" 2>/dev/null; then
+    echo "${NAME} is already running (pid $(cat "${PID_FILE}"))."
+    return 0
+  fi
+  load_env
+  mkdir -p "$(dirname "${LOG_FILE}")" /var/lib/numberone-bridge
+  chown -R "${USER}:${USER}" "$(dirname "${LOG_FILE}")" /var/lib/numberone-bridge
+  su -s /bin/sh "${USER}" -c "nohup ${NODE_BIN} ${CLI_SCRIPT} serve --service --pid-file ${PID_FILE} >> ${LOG_FILE} 2>&1 &"
+  echo "Started ${NAME} on port ${BRIDGE_PORT:-8080}."
+}
+
+stop_svc() {
+  if [[ ! -f "${PID_FILE}" ]]; then
+    echo "${NAME} is not running."
+    return 0
+  fi
+  local pid
+  pid="$(cat "${PID_FILE}")"
+  if kill -0 "${pid}" 2>/dev/null; then
+    kill -TERM "${pid}"
+    for _ in $(seq 1 20); do
+      kill -0 "${pid}" 2>/dev/null || break
+      sleep 0.5
+    done
+  fi
+  rm -f "${PID_FILE}"
+  echo "Stopped ${NAME}."
+}
+
+status_svc() {
+  if [[ -f "${PID_FILE}" ]] && kill -0 "$(cat "${PID_FILE}")" 2>/dev/null; then
+    echo "${NAME} is running (pid $(cat "${PID_FILE}"))."
+    exit 0
+  fi
+  echo "${NAME} is stopped."
+  exit 3
+}
+
+case "${1:-status}" in
+  start) start_svc ;;
+  stop) stop_svc ;;
+  restart) stop_svc && start_svc ;;
+  status) status_svc ;;
+  *) echo "Usage: $0 {start|stop|restart|status}" >&2; exit 2 ;;
+esac

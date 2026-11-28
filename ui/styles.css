@@ -137,6 +137,15 @@ code, pre, .mono-stat {
   letter-spacing: -0.01em;
 }
 
+.brand-viewer-tag {
+  font-family: var(--font-mono);
+  font-size: 0.66rem;
+  letter-spacing: 0.03em;
+  color: var(--text-muted);
+  padding-left: 0.45rem;
+  border-left: 1px solid var(--border-subtle);
+}
+
 .sse-status-strip {
   display: inline-flex;
   align-items: center;
@@ -1389,6 +1398,8 @@ code, pre, .mono-stat {
 .modal-form { padding: 1.15rem; display: flex; flex-direction: column; gap: 0.75rem; }
 .modal-title { margin: 0; font-family: var(--font-serif); font-size: 1.12rem; }
 .modal-desc { margin: 0; font-size: 0.78rem; color: var(--text-secondary); }
+.modal-field { display: flex; flex-direction: column; gap: 0.25rem; }
+.modal-label { font-family: var(--font-mono); font-size: 0.68rem; text-transform: uppercase; letter-spacing: 0.05em; color: var(--text-muted); }
 .modal-actions { display: flex; justify-content: flex-end; gap: 0.45rem; }
 
 @media (prefers-reduced-motion: reduce) {

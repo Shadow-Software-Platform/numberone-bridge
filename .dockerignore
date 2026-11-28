@@ -21,6 +21,9 @@ node_modules
 dist
 tests
 docs
+deploy
+infra
 coverage
 *.tgz
 *.log
+.cfignore

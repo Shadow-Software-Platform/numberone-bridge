@@ -1,0 +1,8 @@
+# Copy to vars.prod.yml (keep secrets out of git!) and pass via --vars-file
+app_name: numberone-bridge
+route: numberone-bridge.apps.example.com
+memory: 512M
+disk_quota: 2G
+docker_image: ghcr.io/shadow-software-platform/numberone-bridge:0.1.0
+bridge_admin_token: replace-with-strong-secret-token
+cors_origin: ""

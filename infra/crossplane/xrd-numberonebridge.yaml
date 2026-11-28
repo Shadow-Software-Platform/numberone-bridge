@@ -1,0 +1,47 @@
+apiVersion: apiextensions.crossplane.io/v1
+kind: CompositeResourceDefinition
+metadata:
+  name: xnumberonebridges.platform.shadowsoftware.dev
+spec:
+  group: platform.shadowsoftware.dev
+  names:
+    kind: XNumberOneBridge
+    plural: xnumberonebridges
+  claimNames:
+    kind: NumberOneBridge
+    plural: numberonebridges
+  versions:
+    - name: v1alpha1
+      served: true
+      referenceable: true
+      schema:
+        openAPIV3Schema:
+          type: object
+          properties:
+            spec:
+              type: object
+              required:
+                - cloudProvider
+                - image
+              properties:
+                cloudProvider:
+                  type: string
+                  enum: ["aws-ecs", "azure-aca", "gcp-cloud-run", "kubernetes"]
+                image:
+                  type: string
+                  default: ghcr.io/shadow-software-platform/numberone-bridge:0.1.0
+                port:
+                  type: integer
+                  default: 8080
+                serveViewer:
+                  type: boolean
+                  default: true
+                existingNetworkId:
+                  type: string
+            status:
+              type: object
+              properties:
+                bridgeMainViewerUrl:
+                  type: string
+                sseEndpoint:
+                  type: string

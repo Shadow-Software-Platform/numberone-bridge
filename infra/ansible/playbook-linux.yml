@@ -1,0 +1,105 @@
+---
+- name: Install & configure Number One Bridge + bridge-main-viewer on existing Linux hosts
+  hosts: bridge_linux
+  become: true
+  vars:
+    bridge_service_user: n1bridge
+    bridge_service_group: n1bridge
+    bridge_data_dir: /var/lib/numberone-bridge
+    bridge_conf_dir: /etc/numberone-bridge
+    bridge_port: 8080
+    bridge_host: 0.0.0.0
+    bridge_package_version: "0.1.0"
+  tasks:
+    - name: Ensure unprivileged system group exists
+      ansible.builtin.group:
+        name: "{{ bridge_service_group }}"
+        system: true
+
+    - name: Ensure unprivileged system user exists
+      ansible.builtin.user:
+        name: "{{ bridge_service_user }}"
+        group: "{{ bridge_service_group }}"
+        home: "{{ bridge_data_dir }}"
+        shell: /usr/sbin/nologin
+        system: true
+
+    - name: Install @shadow-software-platform/numberone-bridge globally (includes n1-bridge & bridge-main-viewer)
+      ansible.builtin.command:
+        cmd: "npm install -g @shadow-software-platform/numberone-bridge@{{ bridge_package_version }}"
+      changed_when: true
+
+    - name: Ensure config and journal directories exist with hardened permissions
+      ansible.builtin.file:
+        path: "{{ item.path }}"
+        state: directory
+        owner: "{{ item.owner }}"
+        group: "{{ bridge_service_group }}"
+        mode: "{{ item.mode }}"
+      loop:
+        - { path: "{{ bridge_data_dir }}", owner: "{{ bridge_service_user }}", mode: "0750" }
+        - { path: /var/log/numberone-bridge, owner: "{{ bridge_service_user }}", mode: "0750" }
+        - { path: "{{ bridge_conf_dir }}", owner: root, mode: "0750" }
+
+    - name: Write bridge.env configuration
+      ansible.builtin.copy:
+        dest: "{{ bridge_conf_dir }}/bridge.env"
+        owner: root
+        group: "{{ bridge_service_group }}"
+        mode: "0640"
+        content: |
+          NODE_ENV=production
+          BRIDGE_SERVICE_MODE=true
+          BRIDGE_HOST={{ bridge_host }}
+          BRIDGE_PORT={{ bridge_port }}
+          BRIDGE_DATA_DIR={{ bridge_data_dir }}
+          BRIDGE_SERVE_UI={{ bridge_serve_ui | default('true') }}
+          BRIDGE_TRUST_PROXY=true
+          BRIDGE_LOG_FORMAT=json
+          BRIDGE_ADMIN_TOKEN={{ bridge_admin_token }}
+      notify: Restart numberone-bridge
+
+    - name: Generate hardened systemd unit via n1-bridge CLI
+      ansible.builtin.shell: |
+        set -euo pipefail
+        NODE_BIN="$(command -v node)"
+        CLI_BIN="$(readlink -f "$(command -v n1-bridge)")"
+        "${NODE_BIN}" "${CLI_BIN}" service print-systemd \
+          --port "{{ bridge_port }}" \
+          --host "{{ bridge_host }}" \
+          --data-dir "{{ bridge_data_dir }}" \
+          --node-bin "${NODE_BIN}" \
+          --cli-script "${CLI_BIN}" \
+          --user "{{ bridge_service_user }}" \
+          --group "{{ bridge_service_group }}" \
+          --env-file "{{ bridge_conf_dir }}/bridge.env" \
+          --working-dir "$(dirname "$(dirname "${CLI_BIN}")")" > /etc/systemd/system/numberone-bridge.service
+      args:
+        executable: /bin/bash
+      notify:
+        - Reload systemd
+        - Restart numberone-bridge
+
+    - name: Enable and start numberone-bridge service
+      ansible.builtin.systemd:
+        name: numberone-bridge
+        enabled: true
+        state: started
+        daemon_reload: true
+
+    - name: Verify bridge-main-viewer readiness on port 8080
+      ansible.builtin.uri:
+        url: "http://127.0.0.1:{{ bridge_port }}/api/v1/health/ready"
+        status_code: 200
+      retries: 10
+      delay: 2
+
+  handlers:
+    - name: Reload systemd
+      ansible.builtin.systemd:
+        daemon_reload: true
+
+    - name: Restart numberone-bridge
+      ansible.builtin.systemd:
+        name: numberone-bridge
+        state: restarted

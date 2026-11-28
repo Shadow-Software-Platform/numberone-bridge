@@ -1,0 +1,35 @@
+# Rootless Podman systemd Quadlet unit (RHEL 9 / Rocky / Alma / Fedora)
+# Install into: /etc/containers/systemd/numberone-bridge.container (or ~/.config/containers/systemd/)
+# Then run: systemctl daemon-reload && systemctl start numberone-bridge
+
+[Unit]
+Description=Number One Bridge & bridge-main-viewer (Rootless Podman on port 8080)
+After=network-online.target
+
+[Container]
+Image=ghcr.io/shadow-software-platform/numberone-bridge:0.1.0
+ContainerName=numberone-bridge
+PublishPort=8080:8080
+Volume=numberone-bridge-data.volume:/data:Z
+ReadOnly=true
+Tmpfs=/tmp:size=64m
+DropCapability=ALL
+NoNewPrivileges=true
+Environment=NODE_ENV=production
+Environment=BRIDGE_SERVICE_MODE=true
+Environment=BRIDGE_PORT=8080
+Environment=BRIDGE_DATA_DIR=/data
+Environment=BRIDGE_SERVE_UI=true
+Environment=BRIDGE_LOG_FORMAT=json
+EnvironmentFile=/etc/numberone-bridge/bridge.env
+HealthCmd=node -e "fetch('http://127.0.0.1:8080/api/v1/health/ready').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"
+HealthInterval=30s
+HealthTimeout=5s
+HealthRetries=3
+
+[Service]
+Restart=always
+TimeoutStartSec=90
+
+[Install]
+WantedBy=multi-user.target default.target

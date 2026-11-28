@@ -1,0 +1,35 @@
+---
+# Cloud Foundry deployment manifest (Node.js buildpack)
+# Usage: cf push -f deploy/cloud-foundry/manifest.yml --vars-file deploy/cloud-foundry/vars.example.yml --strategy rolling
+# Binds to Cloud Foundry $PORT (default 8080) and serves bridge-main-viewer at /.
+version: 1
+applications:
+  - name: ((app_name))
+    instances: 1
+    memory: ((memory))
+    disk_quota: ((disk_quota))
+    stack: cflinuxfs4
+    buildpacks:
+      - nodejs_buildpack
+    command: node dist/cli.js serve --service
+    routes:
+      - route: ((route))
+    health-check-type: http
+    health-check-http-endpoint: /api/v1/health/ready
+    health-check-invocation-timeout: 5
+    timeout: 60
+    # Optional: bind an existing Cloud Foundry NFS or SMB volume service for durable event journal storage.
+    # Number One Bridge automatically discovers VCAP_SERVICES volume_mounts[0].container_dir when BRIDGE_DATA_DIR is unset.
+    # services:
+    #   - numberone-bridge-nfs-volume
+    env:
+      NODE_ENV: production
+      NPM_CONFIG_PRODUCTION: "false"
+      BRIDGE_HOST: 0.0.0.0
+      BRIDGE_SERVE_UI: "true"
+      BRIDGE_TRUST_PROXY: "true"
+      BRIDGE_LOG_FORMAT: json
+      BRIDGE_SHUTDOWN_DRAIN_MS: "2000"
+      BRIDGE_SSE_HEARTBEAT_MS: "15000"
+      BRIDGE_ADMIN_TOKEN: ((bridge_admin_token))
+      BRIDGE_CORS_ORIGIN: ((cors_origin))

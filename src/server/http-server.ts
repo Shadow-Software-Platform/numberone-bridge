@@ -1,5 +1,6 @@
 import fsp from 'node:fs/promises';
 import http, { IncomingMessage, Server, ServerResponse } from 'node:http';
+import https from 'node:https';
 import type { AddressInfo } from 'node:net';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -13,6 +14,13 @@ import {
 import { BridgeError } from '../domain/commands.js';
 import { canReadGroup, canReadTenant } from '../domain/rbac.js';
 import { BridgeEngine } from '../engine/bridge-engine.js';
+import {
+  BridgeTlsConfig,
+  DEFAULT_BRIDGE_PORT,
+  DeploymentPlatform,
+  VIEWER_PRODUCT_NAME,
+  normalizeBasePath
+} from '../runtime/config.js';
 import { BridgeStreamSimulator } from '../simulator/stream-simulator.js';
 import { AuthConfig, authenticateRequest } from './auth.js';
 
@@ -38,6 +46,13 @@ export interface BridgeHttpServerOptions {
   serveUi?: boolean;
   uiDir?: string;
   corsOrigin?: string;
+  basePath?: string;
+  trustProxy?: boolean;
+  tls?: BridgeTlsConfig;
+  shutdownDrainMs?: number;
+  metricsPublic?: boolean;
+  platform?: DeploymentPlatform;
+  version?: string;
   maxBodyBytes?: number;
   simulator?: BridgeStreamSimulator;
 }
@@ -50,6 +65,15 @@ function sendJson(res: ServerResponse, statusCode: number, body: unknown): void 
   res.setHeader('Cache-Control', 'no-store');
   res.setHeader('Content-Length', Buffer.byteLength(serialized, 'utf8'));
   res.end(serialized);
+}
+
+function sendText(res: ServerResponse, statusCode: number, contentType: string, text: string): void {
+  if (res.writableEnded) return;
+  res.statusCode = statusCode;
+  res.setHeader('Content-Type', contentType);
+  res.setHeader('Cache-Control', 'no-store');
+  res.setHeader('Content-Length', Buffer.byteLength(text, 'utf8'));
+  res.end(text);
 }
 
 function parseGroupBy(raw: string | null): AggregationGroupBy {
@@ -95,8 +119,9 @@ function decodeSegment(segment: string): string {
 }
 
 /**
- * Non-blocking HTTP & SSE server exposing the Number One Bridge REST API,
- * realtime SSE stream, and swappable static UI shell (ready for VectorUX).
+ * Non-blocking HTTP/HTTPS & SSE server exposing the Number One Bridge REST API,
+ * realtime SSE stream, operational health/metrics probes, and the default
+ * `bridge-main-viewer` web UI on port 8080 (swappable via `--api-only` / `--viewer-dir`).
  */
 export class BridgeHttpServer {
   public readonly engine: BridgeEngine;
@@ -106,40 +131,94 @@ export class BridgeHttpServer {
   private readonly serveUi: boolean;
   private readonly uiDir: string;
   private readonly corsOrigin?: string;
+  private readonly basePath: string;
+  private readonly trustProxy: boolean;
+  private readonly tls?: BridgeTlsConfig;
+  private readonly shutdownDrainMs: number;
+  private readonly metricsPublic: boolean;
+  private readonly platform: DeploymentPlatform;
+  private readonly version: string;
   private readonly maxBodyBytes: number;
   private readonly simulator?: BridgeStreamSimulator;
 
-  private server: Server | null = null;
-  private boundAddress: { host: string; port: number; url: string } | null = null;
+  private server: Server | https.Server | null = null;
+  private boundAddress: { host: string; port: number; url: string; protocol: 'http' | 'https' } | null = null;
+  private startedAtMs = Date.now();
+  private ready = false;
+  private draining = false;
 
   constructor(options: BridgeHttpServerOptions) {
     this.engine = options.engine;
     this.host = options.host ?? '127.0.0.1';
-    this.port = options.port ?? 4100;
+    this.port = options.port ?? DEFAULT_BRIDGE_PORT;
     this.auth = options.auth ?? { allowDevHeaderAuth: false };
     this.serveUi = options.serveUi ?? true;
     this.uiDir = path.resolve(options.uiDir ?? DEFAULT_UI_DIR);
     this.corsOrigin = options.corsOrigin;
+    this.basePath = normalizeBasePath(options.basePath);
+    this.trustProxy = options.trustProxy ?? false;
+    this.tls = options.tls;
+    this.shutdownDrainMs = Math.max(0, options.shutdownDrainMs ?? 0);
+    this.metricsPublic = options.metricsPublic ?? false;
+    this.platform = options.platform ?? 'standalone';
+    this.version = options.version ?? '0.1.0';
     this.maxBodyBytes = Math.max(4096, options.maxBodyBytes ?? 2 * 1024 * 1024);
     this.simulator = options.simulator;
 
     this.engine.sseHub.setRuntimeMetaProvider(() => ({
       devHeaderAuth: Boolean(this.auth.allowDevHeaderAuth),
       simulatorAvailable: Boolean(this.simulator),
-      simulatorRunning: this.simulator?.isRunning() ?? false
+      simulatorRunning: this.simulator?.isRunning() ?? false,
+      viewerName: VIEWER_PRODUCT_NAME,
+      platform: this.platform,
+      version: this.version,
+      listenPort: this.boundAddress?.port ?? this.port
     }));
   }
 
-  public getAddress(): { host: string; port: number; url: string } | null {
+  public getAddress(): { host: string; port: number; url: string; protocol: 'http' | 'https' } | null {
     return this.boundAddress;
   }
 
-  public async listen(): Promise<{ host: string; port: number; url: string }> {
+  public isReady(): boolean {
+    return this.ready && !this.draining;
+  }
+
+  public beginDrain(): void {
+    this.draining = true;
+  }
+
+  public async listen(): Promise<{ host: string; port: number; url: string; protocol: 'http' | 'https' }> {
+    this.draining = false;
     await this.engine.start();
 
-    this.server = http.createServer((req, res) => {
-      void this.handleRequest(req, res);
-    });
+    if (this.tls) {
+      const [cert, key, ca] = await Promise.all([
+        fsp.readFile(path.resolve(this.tls.certPath)),
+        fsp.readFile(path.resolve(this.tls.keyPath)),
+        this.tls.caPath ? fsp.readFile(path.resolve(this.tls.caPath)) : Promise.resolve(undefined)
+      ]);
+      this.server = https.createServer(
+        {
+          cert,
+          key,
+          ca,
+          requestCert: Boolean(this.tls.requestClientCert),
+          rejectUnauthorized: Boolean(this.tls.requestClientCert)
+        },
+        (req, res) => {
+          void this.handleRequest(req, res);
+        }
+      );
+    } else {
+      this.server = http.createServer((req, res) => {
+        void this.handleRequest(req, res);
+      });
+    }
+
+    // Keep-alive tuned for ALB / Cloud Foundry GoRouter / NGINX / IIS reverse proxies
+    this.server.keepAliveTimeout = 65_000;
+    this.server.headersTimeout = 66_000;
 
     await new Promise<void>((resolve, reject) => {
       const srv = this.server!;
@@ -152,15 +231,26 @@ export class BridgeHttpServer {
 
     const addr = this.server.address() as AddressInfo;
     const displayHost = addr.address === '0.0.0.0' || addr.address === '::' ? '127.0.0.1' : addr.address;
+    const protocol: 'http' | 'https' = this.tls ? 'https' : 'http';
+    this.startedAtMs = Date.now();
+    this.ready = true;
     this.boundAddress = {
       host: addr.address,
       port: addr.port,
-      url: `http://${displayHost}:${addr.port}`
+      protocol,
+      url: `${protocol}://${displayHost}:${addr.port}${this.basePath}`
     };
     return this.boundAddress;
   }
 
   public async close(): Promise<void> {
+    this.draining = true;
+    this.ready = false;
+
+    if (this.shutdownDrainMs > 0 && this.server) {
+      await new Promise((resolve) => setTimeout(resolve, this.shutdownDrainMs));
+    }
+
     this.simulator?.stop();
     this.engine.sseHub.stop();
 
@@ -179,6 +269,7 @@ export class BridgeHttpServer {
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('Referrer-Policy', 'no-referrer');
     res.setHeader('X-Frame-Options', 'DENY');
+    res.setHeader('X-Bridge-Viewer', VIEWER_PRODUCT_NAME);
 
     if (this.corsOrigin) {
       res.setHeader('Access-Control-Allow-Origin', this.corsOrigin);
@@ -187,8 +278,67 @@ export class BridgeHttpServer {
         'Access-Control-Allow-Headers',
         'Authorization, Content-Type, X-Bridge-Principal, Last-Event-ID'
       );
-      res.setHeader('Access-Control-Expose-Headers', 'X-Bridge-Seq');
+      res.setHeader('Access-Control-Expose-Headers', 'X-Bridge-Seq, X-Bridge-Viewer');
     }
+  }
+
+  private stripBasePath(pathname: string): string | null {
+    if (!this.basePath) return pathname;
+    if (pathname === this.basePath) return '/';
+    if (pathname.startsWith(`${this.basePath}/`)) {
+      return pathname.slice(this.basePath.length) || '/';
+    }
+    // Always allow direct root health probes (ECS / K8s / CF / LB) even when basePath is set
+    if (pathname === '/api/v1/health' || pathname.startsWith('/api/v1/health/')) {
+      return pathname;
+    }
+    return null;
+  }
+
+  private formatPrometheusMetrics(): string {
+    const head = this.engine.store.getHead();
+    const sse = this.engine.sseHub.getStats();
+    const uptimeSeconds = Math.max(0, Math.round((Date.now() - this.startedAtMs) / 100) / 10);
+    const tenantCount = Object.keys(this.engine.projection.tenants).length;
+    const groupCount = Object.keys(this.engine.projection.groups).length;
+    const repoCount = Object.keys(this.engine.projection.repos).length;
+
+    return [
+      '# HELP numberone_bridge_ready Whether the Bridge service is ready to accept traffic (1=ready, 0=draining).',
+      '# TYPE numberone_bridge_ready gauge',
+      `numberone_bridge_ready ${this.isReady() ? 1 : 0}`,
+      '# HELP numberone_bridge_uptime_seconds Service uptime in seconds.',
+      '# TYPE numberone_bridge_uptime_seconds gauge',
+      `numberone_bridge_uptime_seconds ${uptimeSeconds}`,
+      '# HELP numberone_bridge_journal_last_seq Latest committed sequence number in the SHA-256 event journal.',
+      '# TYPE numberone_bridge_journal_last_seq counter',
+      `numberone_bridge_journal_last_seq ${head.lastSeq}`,
+      '# HELP numberone_bridge_write_queue_depth Current pending writes in AsyncWriteQueue.',
+      '# TYPE numberone_bridge_write_queue_depth gauge',
+      `numberone_bridge_write_queue_depth ${this.engine.store.getWriteQueueDepth()}`,
+      '# HELP numberone_bridge_sse_active_clients Currently connected SSE subscriber clients.',
+      '# TYPE numberone_bridge_sse_active_clients gauge',
+      `numberone_bridge_sse_active_clients ${sse.activeClients}`,
+      '# HELP numberone_bridge_sse_frames_total Total SSE frames pushed to subscribers.',
+      '# TYPE numberone_bridge_sse_frames_total counter',
+      `numberone_bridge_sse_frames_total ${sse.totalFramesSent}`,
+      '# HELP numberone_bridge_sse_dropped_frames_total Total SSE frames coalesced/dropped under slow-client backpressure.',
+      '# TYPE numberone_bridge_sse_dropped_frames_total counter',
+      `numberone_bridge_sse_dropped_frames_total ${sse.totalDroppedFrames}`,
+      '# HELP numberone_bridge_event_loop_lag_ms Measured Node.js event loop lag in milliseconds.',
+      '# TYPE numberone_bridge_event_loop_lag_ms gauge',
+      `numberone_bridge_event_loop_lag_ms ${sse.eventLoopLagMs}`,
+      '# HELP numberone_bridge_tenants_total Registered tenants in the CQRS projection.',
+      '# TYPE numberone_bridge_tenants_total gauge',
+      `numberone_bridge_tenants_total ${tenantCount}`,
+      '# HELP numberone_bridge_groups_total Registered groups in the CQRS projection.',
+      '# TYPE numberone_bridge_groups_total gauge',
+      `numberone_bridge_groups_total ${groupCount}`,
+      '# HELP numberone_bridge_streams_total Registered Number One repository streams.',
+      '# TYPE numberone_bridge_streams_total gauge',
+      `numberone_bridge_streams_total ${repoCount}`,
+      ''
+    ].join('\n');
   }
 
   private async handleRequest(req: IncomingMessage, res: ServerResponse): Promise<void> {
@@ -201,23 +351,65 @@ export class BridgeHttpServer {
       return;
     }
 
-    const hostHeader = req.headers.host ?? `${this.host}:${this.port}`;
+    const forwardedHost = this.trustProxy ? req.headers['x-forwarded-host'] : undefined;
+    const forwardedProto = this.trustProxy ? req.headers['x-forwarded-proto'] : undefined;
+    const hostHeader =
+      (typeof forwardedHost === 'string' ? forwardedHost.split(',')[0]?.trim() : undefined) ??
+      req.headers.host ??
+      `${this.host}:${this.port}`;
+    const protoHeader =
+      (typeof forwardedProto === 'string' ? forwardedProto.split(',')[0]?.trim() : undefined) ??
+      (this.tls ? 'https' : 'http');
+
     let url: URL;
     try {
-      url = new URL(req.url ?? '/', `http://${hostHeader}`);
+      url = new URL(req.url ?? '/', `${protoHeader}://${hostHeader}`);
     } catch {
       sendJson(res, 400, { error: { code: 'INVALID_URL', message: 'Malformed request URL.' } });
       return;
     }
 
+    const routedPathname = this.stripBasePath(url.pathname);
+    if (routedPathname === null) {
+      sendJson(res, 404, { error: { code: 'NOT_FOUND', message: 'Endpoint not found.' } });
+      return;
+    }
+
+    // Mutate a scoped URL copy whose pathname is relative to basePath
+    const scopedUrl = new URL(url.toString());
+    scopedUrl.pathname = routedPathname;
+
     try {
-      if (url.pathname.startsWith('/api/v1')) {
-        await this.routeApi(method, url, req, res);
+      if (routedPathname.startsWith('/api/v1')) {
+        await this.routeApi(method, scopedUrl, req, res);
         return;
       }
 
       if (this.serveUi && (method === 'GET' || method === 'HEAD')) {
-        await this.serveStaticAsset(url.pathname, method === 'HEAD', res);
+        if (routedPathname === '/viewer-config.js') {
+          const payload = JSON.stringify({
+            viewerName: VIEWER_PRODUCT_NAME,
+            version: this.version,
+            basePath: this.basePath,
+            platform: this.platform,
+            defaultPort: DEFAULT_BRIDGE_PORT,
+            listenPort: this.boundAddress?.port ?? this.port
+          });
+          sendText(
+            res,
+            200,
+            'application/javascript; charset=utf-8',
+            `window.__BRIDGE_MAIN_VIEWER_CONFIG__ = Object.freeze(${payload});\n`
+          );
+          return;
+        }
+        const normalizedStatic =
+          routedPathname === '/bridge-main-viewer' || routedPathname === '/bridge-main-viewer/'
+            ? '/'
+            : routedPathname.startsWith('/bridge-main-viewer/')
+              ? routedPathname.slice('/bridge-main-viewer'.length)
+              : routedPathname;
+        await this.serveStaticAsset(normalizedStatic, method === 'HEAD', res);
         return;
       }
 
@@ -255,12 +447,42 @@ export class BridgeHttpServer {
     const pathname = url.pathname.replace(/\/+$/, '') || '/';
     const segments = pathname.split('/').filter(Boolean); // ['api', 'v1', ...]
 
-    // Public liveness / readiness health endpoint
+    // Public liveness / readiness / startup health probes
+    if (method === 'GET' && pathname === '/api/v1/health/live') {
+      const code = this.draining ? 503 : 200;
+      sendJson(res, code, {
+        status: this.draining ? 'draining' : 'alive',
+        service: 'numberone-bridge',
+        viewer: VIEWER_PRODUCT_NAME,
+        now: new Date().toISOString()
+      });
+      return;
+    }
+
+    if (method === 'GET' && (pathname === '/api/v1/health/ready' || pathname === '/api/v1/health/startup')) {
+      const ok = this.isReady();
+      sendJson(res, ok ? 200 : 503, {
+        status: ok ? 'ready' : this.draining ? 'draining' : 'starting',
+        service: 'numberone-bridge',
+        viewer: VIEWER_PRODUCT_NAME,
+        journalLastSeq: this.engine.store.getHead().lastSeq,
+        now: new Date().toISOString()
+      });
+      return;
+    }
+
     if (method === 'GET' && pathname === '/api/v1/health') {
       const head = this.engine.store.getHead();
-      sendJson(res, 200, {
-        status: 'ok',
+      sendJson(res, this.draining ? 503 : 200, {
+        status: this.draining ? 'draining' : 'ok',
         service: 'numberone-bridge',
+        viewer: VIEWER_PRODUCT_NAME,
+        version: this.version,
+        platform: this.platform,
+        defaultPort: DEFAULT_BRIDGE_PORT,
+        listenPort: this.boundAddress?.port ?? this.port,
+        basePath: this.basePath || '/',
+        uptimeSeconds: Math.max(0, Math.round((Date.now() - this.startedAtMs) / 100) / 10),
         architecture: 'event-sourced-non-blocking',
         journal: {
           lastSeq: head.lastSeq,
@@ -273,10 +495,19 @@ export class BridgeHttpServer {
           devHeaderAuth: Boolean(this.auth.allowDevHeaderAuth),
           simulatorAvailable: Boolean(this.simulator),
           simulatorRunning: this.simulator?.isRunning() ?? false,
-          serveUi: this.serveUi
+          serveUi: this.serveUi,
+          tlsEnabled: Boolean(this.tls)
         },
         now: new Date().toISOString()
       });
+      return;
+    }
+
+    if (method === 'GET' && pathname === '/api/v1/metrics') {
+      if (!this.metricsPublic) {
+        authenticateRequest(req, url, this.engine.projection, this.auth);
+      }
+      sendText(res, 200, 'text/plain; version=0.0.4; charset=utf-8', this.formatPrometheusMetrics());
       return;
     }
 

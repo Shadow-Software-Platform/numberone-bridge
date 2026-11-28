@@ -45,6 +45,9 @@ jobs:
           npm --prefix "$SMOKE_DIR" install --omit=dev --ignore-scripts "$PACK_DIR/$TGZ"
           test "$("$SMOKE_DIR/node_modules/.bin/n1-bridge" --version)" = "$PKG_VERSION"
           "$SMOKE_DIR/node_modules/.bin/n1-bridge" --help >/dev/null
+          "$SMOKE_DIR/node_modules/.bin/n1-bridge" service print-systemd >/dev/null
+          "$SMOKE_DIR/node_modules/.bin/bridge-main-viewer" --version | grep -q "$PKG_VERSION"
+          "$SMOKE_DIR/node_modules/.bin/bridge-main-viewer" --help >/dev/null
       - name: Hardened Container Build & Runtime Smoke Test
         run: |
           set -euo pipefail
@@ -53,3 +56,5 @@ jobs:
             --entrypoint id numberone-bridge-ci | grep -q 'uid=1000(node)'
           docker run --rm --read-only --tmpfs /tmp --cap-drop=ALL --security-opt=no-new-privileges \
             numberone-bridge-ci --version
+          docker run --rm --read-only --tmpfs /tmp --cap-drop=ALL --security-opt=no-new-privileges \
+            --entrypoint bridge-main-viewer numberone-bridge-ci --version

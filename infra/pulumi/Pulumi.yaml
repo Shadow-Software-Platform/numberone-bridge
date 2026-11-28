@@ -1,0 +1,13 @@
+name: numberone-bridge
+runtime: nodejs
+description: Multi-cloud Pulumi TypeScript IaC for Number One Bridge & bridge-main-viewer (:8080) across AWS ECS, Azure Container Apps, GCP Cloud Run, and Kubernetes.
+config:
+  cloudProvider:
+    type: string
+    default: aws
+  containerImage:
+    type: string
+    default: ghcr.io/shadow-software-platform/numberone-bridge:0.1.0
+  containerPort:
+    type: integer
+    default: 8080

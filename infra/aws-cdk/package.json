@@ -1,0 +1,14 @@
+{
+  "name": "numberone-bridge-cdk",
+  "version": "0.1.0",
+  "private": true,
+  "dependencies": {
+    "aws-cdk-lib": "^2.155.0",
+    "constructs": "^10.3.0"
+  },
+  "devDependencies": {
+    "aws-cdk": "^2.155.0",
+    "tsx": "^4.19.0",
+    "typescript": "^5.6.0"
+  }
+}
