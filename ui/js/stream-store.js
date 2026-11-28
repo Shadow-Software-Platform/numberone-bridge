@@ -207,6 +207,7 @@ export class BridgeStreamStore {
     this.highlightEffectsEnabled = false; // Default OFF per user specification
     this.dashboardCollapsed = false;
     this.focusedRepoId = null;
+    this.hoveredRepoId = null;
     this.hoveredPoint = null; // { repoId, event }
     this.lockedPoint = null; // { repoId, event }
     this.activeBlade = null; // null | 'wire' | 'governance' | 'audit'
@@ -676,6 +677,16 @@ export class BridgeStreamStore {
     }
     this._dirty.poi = true;
     this._dirty.structure = true;
+    this.scheduleFlush();
+  }
+
+  setHoveredRepo(repoId) {
+    const next = repoId || null;
+    if (this.hoveredRepoId === next) return;
+    const prev = this.hoveredRepoId;
+    this.hoveredRepoId = next;
+    if (prev) this._dirty.dirtyRepoIds.add(prev);
+    if (next) this._dirty.dirtyRepoIds.add(next);
     this.scheduleFlush();
   }
 

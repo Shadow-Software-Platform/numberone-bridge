@@ -152,22 +152,26 @@ export class BridgeRenderer {
       if (lbl) lbl.textContent = store.highlightEffectsEnabled ? 'FX ON' : 'FX OFF';
     }
 
-    // Collapsible Lower-Half Tenant Dashboard
+    // Collapsible Lower-Half Tenant Dashboard (smooth CSS flex-basis + opacity glide)
     const shell = $('app-viewport');
     const dashBody = $('tenant-dashboard-body');
     const dashBtn = $('dashboard-collapse-btn');
-    const dashIcon = $('dashboard-collapse-icon');
     if (shell) shell.classList.toggle('dashboard-collapsed', store.dashboardCollapsed);
-    if (dashBody) dashBody.hidden = store.dashboardCollapsed;
-    if (dashBtn) dashBtn.setAttribute('aria-expanded', String(!store.dashboardCollapsed));
-    if (dashIcon) {
-      dashIcon.innerHTML = svgGlyph(store.dashboardCollapsed ? 'chevronUp' : 'chevronDown', 'glyph glyph-sm');
+    if (dashBody) {
+      dashBody.setAttribute('aria-hidden', String(store.dashboardCollapsed));
+      dashBody.inert = store.dashboardCollapsed;
     }
+    if (dashBtn) dashBtn.setAttribute('aria-expanded', String(!store.dashboardCollapsed));
 
-    // On-Demand Right Utility Blade (Wire / RBAC / Journal)
+    // On-Demand Right Utility Blade (smooth slide-in/out via .is-open + inert)
     const blade = $('utility-blade');
     const active = store.activeBlade;
-    if (blade) blade.hidden = !active;
+    if (blade) {
+      const open = Boolean(active);
+      blade.classList.toggle('is-open', open);
+      blade.setAttribute('aria-hidden', String(!open));
+      blade.inert = !open;
+    }
     document.querySelectorAll('[data-blade-toggle]').forEach((btn) => {
       const isOn = btn.dataset.bladeToggle === active;
       btn.classList.toggle('is-active', isOn);
@@ -444,14 +448,15 @@ export class BridgeRenderer {
       }
       const collapsed = store.collapsedBuckets.has(bucket.key);
       this._patchBucketHeader(bRec, bucket, collapsed);
-      bRec.refs.body.hidden = collapsed;
+      bRec.el.classList.toggle('is-collapsed', collapsed);
+      bRec.refs.bodyWrap.setAttribute('aria-hidden', String(collapsed));
+      bRec.refs.bodyWrap.inert = collapsed;
 
-      if (!collapsed) {
-        if (view.groupBy === 'tenant' && Array.isArray(bucket.subgroups)) {
-          this._reconcileSubgroups(bRec.refs.body, bucket.subgroups, store, nowMs);
-        } else {
-          this._reconcileFlatBucket(bRec.refs.body, bucket, store, nowMs);
-        }
+      // Always keep inner DOM synced cleanly so accordion expand/collapse animates smoothly
+      if (view.groupBy === 'tenant' && Array.isArray(bucket.subgroups)) {
+        this._reconcileSubgroups(bRec.refs.body, bucket.subgroups, store, nowMs);
+      } else {
+        this._reconcileFlatBucket(bRec.refs.body, bucket, store, nowMs);
       }
 
       const currentAtIdx = container.children[bIdx];
@@ -468,7 +473,7 @@ export class BridgeRenderer {
     sec.innerHTML = `
       <header class="sector-head">
         <button type="button" class="sector-toggle" aria-expanded="true" data-ref="toggleBtn">
-          <span data-ref="chev">${svgGlyph('chevronDown', 'glyph glyph-xs')}</span>
+          <span class="sector-chev" data-ref="chev">${svgGlyph('chevronDown', 'glyph glyph-xs')}</span>
           <h2 class="sector-title" data-ref="title"></h2>
         </button>
         <div class="sector-roles" data-ref="roles"></div>
@@ -479,7 +484,9 @@ export class BridgeRenderer {
           <span class="glyph-stat" title="Footprint" data-ref="rBytes">0 B</span>
         </div>
       </header>
-      <div class="sector-body" data-ref="body"></div>
+      <div class="sector-body-wrap" data-ref="bodyWrap" aria-hidden="false">
+        <div class="sector-body-inner" data-ref="body"></div>
+      </div>
     `;
 
     const refs = {
@@ -491,6 +498,7 @@ export class BridgeRenderer {
       rEvents: sec.querySelector('[data-ref="rEvents"]'),
       rVel: sec.querySelector('[data-ref="rVel"]'),
       rBytes: sec.querySelector('[data-ref="rBytes"]'),
+      bodyWrap: sec.querySelector('[data-ref="bodyWrap"]'),
       body: sec.querySelector('[data-ref="body"]')
     };
 
@@ -506,7 +514,6 @@ export class BridgeRenderer {
     bRec.refs.rVel.textContent = `${r.eventsPerMinute}/m`;
     bRec.refs.rBytes.textContent = formatBytes(r.totalBytes);
     bRec.refs.toggleBtn.setAttribute('aria-expanded', String(!collapsed));
-    bRec.refs.chev.innerHTML = svgGlyph(collapsed ? 'chevronRight' : 'chevronDown', 'glyph glyph-xs');
 
     const roleSig = JSON.stringify(bucket.roles || {});
     if (roleSig !== bRec.roleSig) {
@@ -657,6 +664,8 @@ export class BridgeRenderer {
     refs.inspectBtn.addEventListener('click', () => this.actions.onInspectStream(stream.repoId));
     refs.pauseBtn.addEventListener('click', () => this.actions.onToggleStreamPause(stream.repoId));
     refs.focusBtn.addEventListener('click', () => this.actions.onFocusStream(stream.repoId));
+    row.addEventListener('mouseenter', () => this.actions.onHoverStream?.(stream.repoId));
+    row.addEventListener('mouseleave', () => this.actions.onHoverStream?.(null));
 
     return { el: row, refs, lastPulsedSeq: 0, lastSparkSig: '', lastUsageSig: '' };
   }
@@ -668,6 +677,7 @@ export class BridgeRenderer {
 
     rec.el.classList.toggle('is-paused', stream.paused);
     rec.el.classList.toggle('is-focused', store.focusedRepoId === stream.repoId);
+    rec.el.classList.toggle('is-hovered', store.hoveredRepoId === stream.repoId);
 
     r.beacon.className = `beacon-dot status-${stream.paused ? 'paused' : status}`;
     r.beacon.title = stream.paused ? `Paused (+${stream.pausedBuffer.length} buffered)` : status;
@@ -756,7 +766,7 @@ export class BridgeRenderer {
     for (const bucket of view.buckets) {
       const bRec = this.bucketCache.get(bucket.key);
       if (bRec) {
-        const collapsed = bRec.refs.body.hidden;
+        const collapsed = bRec.el.classList.contains('is-collapsed');
         this._patchBucketHeader(bRec, bucket, collapsed);
       }
       if (Array.isArray(bucket.subgroups)) {
@@ -927,16 +937,22 @@ export class BridgeRenderer {
     const repoId = store.selectedRepoId;
 
     if (!repoId) {
-      backdrop.hidden = true;
-      drawer.hidden = true;
+      backdrop.classList.remove('is-open');
+      backdrop.setAttribute('aria-hidden', 'true');
+      drawer.classList.remove('is-open');
+      drawer.setAttribute('aria-hidden', 'true');
+      drawer.inert = true;
       this.inspectorCache.repoId = null;
       this.inspectorCache.refs = null;
       this.inspectorCache.renderedEventKeys.clear();
       return;
     }
 
-    backdrop.hidden = false;
-    drawer.hidden = false;
+    backdrop.classList.add('is-open');
+    backdrop.setAttribute('aria-hidden', 'false');
+    drawer.classList.add('is-open');
+    drawer.setAttribute('aria-hidden', 'false');
+    drawer.inert = false;
 
     const stream = store.streamsById.get(repoId);
     if (!stream) {

@@ -52,6 +52,7 @@ const renderer = new BridgeRenderer({
   onInspectStream: (repoId) => store.selectStream(repoId),
   onToggleStreamPause: (repoId) => store.toggleStreamPause(repoId),
   onFocusStream: (repoId) => store.setFocusedRepo(repoId),
+  onHoverStream: (repoId) => store.setHoveredRepo(repoId),
   onUnlockPoint: () => store.setLockedPoint(null),
   onToggleBucketCollapse: (bucketKey) => store.toggleBucketCollapse(bucketKey),
   onInspectorCategoryChange: (category) => store.setInspectorCategoryFilter(category),
@@ -138,6 +139,19 @@ function initTheme() {
   updateThemeButton(initial);
 }
 
+function updatePerspectiveIndicator(activeBtn = null) {
+  const tabs = $('perspective-tabs');
+  const ind = $('htab-indicator');
+  if (!tabs || !ind) return;
+  const target = activeBtn || tabs.querySelector('.htab.active');
+  if (!target) return;
+  const tabsRect = tabs.getBoundingClientRect();
+  const btnRect = target.getBoundingClientRect();
+  if (btnRect.width <= 0) return;
+  ind.style.width = `${btnRect.width}px`;
+  ind.style.transform = `translateX(${btnRect.left - tabsRect.left}px)`;
+}
+
 function wireEvents() {
   // Theme toggle
   $('theme-toggle-btn').addEventListener('click', () => {
@@ -153,12 +167,62 @@ function wireEvents() {
     store.toggleHighlightEffects();
   });
 
-  // Lower-half Collapsible Tenant Dashboard toggle
+  // Lower-half Collapsible Tenant Dashboard toggle + interactive vertical drag-to-resize
   $('dashboard-collapse-btn').addEventListener('click', () => {
     store.toggleDashboardCollapsed();
-    // Allow layout transition then re-measure canvas cleanly
-    setTimeout(() => karenCanvas?.resize(), 50);
   });
+
+  const dashSection = $('tenant-dashboard-section');
+  const resizeHandle = $('dashboard-resize-handle');
+  if (dashSection && resizeHandle) {
+    resizeHandle.addEventListener('dblclick', () => {
+      store.toggleDashboardCollapsed();
+    });
+    resizeHandle.addEventListener('pointerdown', (e) => {
+      if (e.button !== 0) return;
+      e.preventDefault();
+      resizeHandle.setPointerCapture(e.pointerId);
+      const viewportH = Math.max(320, window.innerHeight - 44);
+      const startY = e.clientY;
+      const startRect = dashSection.getBoundingClientRect();
+      const startHeight = startRect.height;
+      let dragged = false;
+
+      dashSection.classList.add('is-dragging');
+      if (store.dashboardCollapsed) {
+        store.setDashboardCollapsed(false);
+      }
+
+      const onMove = (ev) => {
+        const deltaY = startY - ev.clientY;
+        if (Math.abs(deltaY) > 3) dragged = true;
+        const nextPx = Math.max(48, Math.min(viewportH * 0.74, startHeight + deltaY));
+        const pct = Math.round((nextPx / viewportH) * 1000) / 10;
+        dashSection.style.setProperty('--dash-basis', `${Math.max(20, Math.min(72, pct))}%`);
+        if (nextPx < 74) {
+          if (!store.dashboardCollapsed) store.setDashboardCollapsed(true);
+        } else if (store.dashboardCollapsed) {
+          store.setDashboardCollapsed(false);
+        }
+        karenCanvas?.resize();
+      };
+
+      const onUp = () => {
+        dashSection.classList.remove('is-dragging');
+        resizeHandle.removeEventListener('pointermove', onMove);
+        resizeHandle.removeEventListener('pointerup', onUp);
+        resizeHandle.removeEventListener('pointercancel', onUp);
+        if (!dragged) {
+          // Single subtle tap on handle does nothing unintended; double-click toggles
+          karenCanvas?.resize();
+        }
+      };
+
+      resizeHandle.addEventListener('pointermove', onMove);
+      resizeHandle.addEventListener('pointerup', onUp);
+      resizeHandle.addEventListener('pointercancel', onUp);
+    });
+  }
 
   // SSE Transport Diagnostics drawer
   const sseStrip = $('sse-status-strip');
@@ -178,7 +242,7 @@ function wireEvents() {
     $('token-dialog').showModal();
   });
 
-  // Grouping tabs (Tenant / Group / Owner — 0ms client-side)
+  // Grouping tabs (Tenant / Group / Owner — 0ms client-side + smooth sliding indicator)
   document.querySelectorAll('[data-groupby]').forEach((btn) => {
     btn.addEventListener('click', () => {
       document.querySelectorAll('[data-groupby]').forEach((b) => {
@@ -187,6 +251,10 @@ function wireEvents() {
       });
       btn.classList.add('active');
       btn.setAttribute('aria-selected', 'true');
+      updatePerspectiveIndicator(btn);
+      if (store.dashboardCollapsed) {
+        store.setDashboardCollapsed(false);
+      }
       store.setGroupBy(btn.dataset.groupby);
     });
   });
@@ -405,6 +473,7 @@ function bootstrap() {
   if (canvasEl) {
     karenCanvas = new KarenStreamCanvas(canvasEl, store, {
       onHoverPoint: (pt) => store.setHoveredPoint(pt),
+      onHoverStream: (repoId) => store.setHoveredRepo(repoId),
       onLockPoint: (pt) => store.setLockedPoint(pt),
       onFocusStream: (repoId) => store.setFocusedRepo(repoId),
       onInspectStream: (repoId) => store.selectStream(repoId)
@@ -412,8 +481,10 @@ function bootstrap() {
     karenCanvas.start();
   }
 
-  // Sync initial HUD chrome (FX OFF, dashboard expanded)
+  // Sync initial HUD chrome (FX OFF, dashboard expanded) & sliding perspective tab indicator
   renderer.syncHudChrome(store);
+  requestAnimationFrame(() => updatePerspectiveIndicator());
+  window.addEventListener('resize', () => updatePerspectiveIndicator());
   store.startClock();
   connectActiveSse({ resumeCursor: false });
 }
