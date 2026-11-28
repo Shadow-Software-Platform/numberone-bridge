@@ -1,18 +1,22 @@
 import {
   CATEGORY_LABELS,
   CATEGORY_ORDER,
+  CATEGORY_SHORT,
   DEMO_ROLE_HINTS,
-  buildSparklineSvg,
+  buildBiDirectionalBarSvg,
   chainStatusLabel,
   escapeHtml,
   formatBytes,
   formatClockTime,
   formatRelativeTime,
-  renderRoleRosterHtml,
+  renderCompactRoleGlyphsHtml,
   renderUsageBarHtml,
-  shortHash
+  shortEventLabel,
+  shortHarnessCode,
+  shortHash,
+  svgGlyph
 } from './formatters.js';
-import { computeActivityStatus } from './stream-store.js';
+import { computeActivityStatus, computeEventLatencyMs } from './stream-store.js';
 
 const $ = (id) => document.getElementById(id);
 
@@ -21,9 +25,7 @@ export class BridgeRenderer {
     this.actions = actions;
 
     // Keyed DOM caches for non-destructive incremental patching
-    this.deckStreamCache = new Map(); // repoId -> { el, refs, lastTailKey, lastPulsedSeq, lastSparkSig, lastUsageSig }
-    this.wallStreamCache = new Map(); // repoId -> { el, refs, lastTopKey, lastFilter, lastPulsedSeq, lastSparkSig }
-    this.pinStreamCache = new Map(); // repoId -> { el, refs, lastTopKey, lastPulsedSeq }
+    this.streamRowCache = new Map(); // repoId -> { el, refs, lastPulsedSeq, lastSparkSig, lastUsageSig }
     this.bucketCache = new Map(); // bucketKey -> { el, refs, roleSig }
     this.subgroupCache = new Map(); // groupId -> { el, refs, roleSig }
 
@@ -31,7 +33,7 @@ export class BridgeRenderer {
     this.wireRenderedIds = new Set();
     this.auditRenderedSeqs = new Set();
 
-    // Inspector build-once shell cache (preserves user typing across live SSE updates!)
+    // Non-clobbering Stream Inspector build-once shell cache
     this.inspectorCache = {
       repoId: null,
       refs: null,
@@ -41,23 +43,28 @@ export class BridgeRenderer {
       lastAuthoritySig: ''
     };
 
-    // Selector signature cache (prevents rewriting <select> while user interacts with it)
     this.selectorSignatures = new Map();
-    this.lastRenderedViewMode = null;
-    this.lastGlobalSparkSig = '';
+    this.lastPoiSig = '';
+    this.lastCatSig = '';
+    this.lastHarnessSig = '';
   }
 
   resetCaches() {
-    this.deckStreamCache.clear();
-    this.wallStreamCache.clear();
-    this.pinStreamCache.clear();
+    this.streamRowCache.clear();
     this.bucketCache.clear();
     this.subgroupCache.clear();
     this.wireRenderedIds.clear();
     this.auditRenderedSeqs.clear();
     this.selectorSignatures.clear();
-    this.lastRenderedViewMode = null;
-    this.lastGlobalSparkSig = '';
+    this.lastPoiSig = '';
+    this.lastCatSig = '';
+    this.lastHarnessSig = '';
+    const bc = $('buckets-container');
+    if (bc) bc.innerHTML = '';
+    const wl = $('sse-wire-list');
+    if (wl) wl.innerHTML = '';
+    const al = $('audit-event-list');
+    if (al) al.innerHTML = '';
     this.inspectorCache = {
       repoId: null,
       refs: null,
@@ -71,9 +78,13 @@ export class BridgeRenderer {
   flush(dirty, store, transportMetrics) {
     const nowMs = Date.now();
     const view =
-      dirty.telemetry || dirty.structure || dirty.rollups || dirty.clock
+      dirty.telemetry || dirty.structure || dirty.rollups || dirty.clock || dirty.poi
         ? store.computeView(nowMs)
         : null;
+
+    if (dirty.hudChrome) {
+      this.syncHudChrome(store);
+    }
 
     if (dirty.transport || dirty.clock) {
       this.renderTransportStatus(store, transportMetrics, nowMs);
@@ -88,15 +99,15 @@ export class BridgeRenderer {
     }
 
     if (view && (dirty.telemetry || dirty.clock)) {
-      this.renderTelemetrySummary(view, store);
+      this.renderPeripheralTelemetry(view, store);
     }
 
-    if (dirty.pinned || dirty.clock || dirty.dirtyRepoIds.size > 0) {
-      this.renderPinnedStrip(store, nowMs);
+    if (view && (dirty.poi || dirty.telemetry || dirty.clock)) {
+      this.renderPointOfInterestCallout(view, store, nowMs);
     }
 
     if (dirty.structure && view) {
-      this.reconcileWorkspace(view, store, nowMs);
+      this.reconcileTenantDashboard(view, store, nowMs);
     } else {
       if (dirty.rollups && view) {
         this.patchAllRollups(view);
@@ -104,9 +115,7 @@ export class BridgeRenderer {
       if (dirty.dirtyRepoIds.size > 0) {
         for (const repoId of dirty.dirtyRepoIds) {
           const stream = store.streamsById.get(repoId);
-          if (stream) {
-            this.patchStreamEverywhere(stream, store, nowMs);
-          }
+          if (stream) this.patchStreamRowById(stream, store, nowMs);
         }
       }
       if (dirty.clock) {
@@ -131,7 +140,52 @@ export class BridgeRenderer {
     }
   }
 
-  // ---- SSE Transport Strip & Diagnostics Drawer ----
+  // ---- HUD Chrome: FX Toggle (default OFF), Collapsible Tenant Dashboard, Utility Blade ----
+
+  syncHudChrome(store) {
+    // FX Highlight Effect Toggle (default OFF)
+    const fxBtn = $('fx-toggle-btn');
+    if (fxBtn) {
+      fxBtn.setAttribute('aria-pressed', String(store.highlightEffectsEnabled));
+      fxBtn.classList.toggle('is-active', store.highlightEffectsEnabled);
+      const lbl = $('fx-toggle-label');
+      if (lbl) lbl.textContent = store.highlightEffectsEnabled ? 'FX ON' : 'FX OFF';
+    }
+
+    // Collapsible Lower-Half Tenant Dashboard
+    const shell = $('app-viewport');
+    const dashBody = $('tenant-dashboard-body');
+    const dashBtn = $('dashboard-collapse-btn');
+    const dashIcon = $('dashboard-collapse-icon');
+    if (shell) shell.classList.toggle('dashboard-collapsed', store.dashboardCollapsed);
+    if (dashBody) dashBody.hidden = store.dashboardCollapsed;
+    if (dashBtn) dashBtn.setAttribute('aria-expanded', String(!store.dashboardCollapsed));
+    if (dashIcon) {
+      dashIcon.innerHTML = svgGlyph(store.dashboardCollapsed ? 'chevronUp' : 'chevronDown', 'glyph glyph-sm');
+    }
+
+    // On-Demand Right Utility Blade (Wire / RBAC / Journal)
+    const blade = $('utility-blade');
+    const active = store.activeBlade;
+    if (blade) blade.hidden = !active;
+    document.querySelectorAll('[data-blade-toggle]').forEach((btn) => {
+      const isOn = btn.dataset.bladeToggle === active;
+      btn.classList.toggle('is-active', isOn);
+      btn.setAttribute('aria-pressed', String(isOn));
+    });
+    document.querySelectorAll('[data-blade-tab]').forEach((btn) => {
+      const isOn = btn.dataset.bladeTab === active;
+      btn.classList.toggle('active', isOn);
+      btn.setAttribute('aria-selected', String(isOn));
+    });
+    if (active) {
+      document.querySelectorAll('.rail-panel').forEach((p) => p.classList.remove('active'));
+      const target = $(`rail-panel-${active}`);
+      if (target) target.classList.add('active');
+    }
+  }
+
+  // ---- SSE Transport Strip & Diagnostics ----
 
   renderTransportStatus(store, tm, nowMs) {
     const dot = $('sse-dot');
@@ -144,32 +198,28 @@ export class BridgeRenderer {
 
     if (tm.state === 'live') {
       dot.className = 'status-dot connected';
-      label.textContent = 'SSE Live';
+      label.textContent = 'LIVE';
       if (authBanner) authBanner.hidden = true;
     } else if (tm.state === 'unauthorized') {
       dot.className = 'status-dot error';
-      label.textContent = 'Auth Required';
+      label.textContent = 'AUTH';
       if (authBanner) {
         authBanner.hidden = false;
         authBannerMsg.textContent =
-          tm.lastErrorDetail || 'Provide a valid Bearer token to connect to the SSE stream.';
+          tm.lastErrorDetail || 'Provide a valid Bearer token to open the live SSE stream.';
       }
     } else if (tm.state === 'reconnecting') {
       dot.className = 'status-dot error';
-      label.textContent = 'SSE Reconnecting…';
-    } else if (tm.state === 'connecting') {
-      dot.className = 'status-dot';
-      label.textContent = 'Connecting SSE…';
+      label.textContent = 'RETRY';
     } else {
       dot.className = 'status-dot';
-      label.textContent = 'SSE Disconnected';
+      label.textContent = 'SYNC';
     }
 
-    seqStat.textContent = `seq #${store.bridgeSeq}`;
-    if (fpsStat) fpsStat.textContent = `${tm.framesPerSecond.toFixed(1)} f/s`;
-    lagStat.textContent = `lag ${Number(tm.serverEventLoopLagMs || 0).toFixed(1)}ms`;
+    seqStat.textContent = `#${store.bridgeSeq}`;
+    if (fpsStat) fpsStat.textContent = `${tm.framesPerSecond.toFixed(1)}/s`;
+    lagStat.textContent = `${Number(tm.serverEventLoopLagMs || 0).toFixed(1)}ms`;
 
-    // Update diagnostics panel fields (always cheap text updates)
     const setDiag = (id, val) => {
       const el = $(id);
       if (el && el.textContent !== val) el.textContent = val;
@@ -180,12 +230,12 @@ export class BridgeRenderer {
     setDiag('diag-raf', `${store.lastFrameRenderMs.toFixed(2)} ms`);
     setDiag('diag-lag', `${Number(tm.serverEventLoopLagMs || 0).toFixed(1)} ms`);
     setDiag('diag-clients', String(tm.serverActiveClients || 1));
-    setDiag('diag-dropped', `${tm.serverDroppedFrames} dropped · ${tm.resyncCount} resync`);
+    setDiag('diag-dropped', `${tm.serverDroppedFrames} drop · ${tm.resyncCount} sync`);
     setDiag('diag-queue', String(tm.serverWriteQueueDepth || 0));
-    setDiag('diag-rest-reads', `${tm.restReadCount} REST reads`);
+    setDiag('diag-rest-reads', `${tm.restReadCount} REST`);
     setDiag(
       'diag-last-frame',
-      tm.lastFrameAtMs ? formatRelativeTime(new Date(tm.lastFrameAtMs).toISOString(), nowMs) : 'awaiting'
+      tm.lastFrameAtMs ? formatRelativeTime(new Date(tm.lastFrameAtMs).toISOString(), nowMs) : '—'
     );
   }
 
@@ -194,157 +244,189 @@ export class BridgeRenderer {
     const simControls = $('sim-controls');
     const simToggle = $('sim-toggle-btn');
 
-    if (switcherWrap) {
-      switcherWrap.hidden = !store.server.devHeaderAuth;
-    }
-    if (simControls) {
-      simControls.hidden = !store.server.simulatorAvailable;
-    }
+    if (switcherWrap) switcherWrap.hidden = !store.server.devHeaderAuth;
+    if (simControls) simControls.hidden = !store.server.simulatorAvailable;
     if (simToggle) {
-      simToggle.textContent = store.server.simulatorRunning ? 'Pause Feed' : 'Resume Feed';
+      simToggle.innerHTML = store.server.simulatorRunning
+        ? svgGlyph('pause', 'glyph glyph-sm')
+        : svgGlyph('play', 'glyph glyph-sm');
+      simToggle.title = store.server.simulatorRunning ? 'Pause live feed' : 'Resume live feed';
       simToggle.setAttribute('aria-pressed', String(!store.server.simulatorRunning));
+      simToggle.classList.toggle('is-active', !store.server.simulatorRunning);
     }
   }
 
-  // ---- Telemetry Summary Bar ----
+  // ---- Peripheral Data Framing the Karen Stream Visualization ----
 
-  renderTelemetrySummary(view, store) {
+  renderPeripheralTelemetry(view, store) {
     const t = view.totals;
-    $('stat-streams').textContent = String(t.streamCount);
-    $('stat-hot-streams').textContent = `${t.hotStreamCount} hot · ${t.activeStreamCount} active`;
-    $('stat-events').textContent = t.totalEvents.toLocaleString();
-    $('stat-velocity').textContent = `${t.eventsPerMinute} ev/min`;
-    $('stat-bytes').textContent = formatBytes(t.totalBytes);
-    $('stat-bytes-rate').textContent = `${formatBytes(t.bytesPerMinute)}/min`;
-    $('stat-topology').textContent = `${t.tenantCount}T / ${t.groupCount}G / ${t.ownerCount}O`;
     const pct = t.streamCount > 0 ? Math.round((t.verifiedChainCount / t.streamCount) * 100) : 100;
-    $('stat-verified').textContent = `${pct}% chain verified`;
-    $('journal-seq-stat').textContent = `seq #${store.bridgeSeq}`;
+    const hotRatio = t.streamCount > 0 ? t.hotStreamCount / t.streamCount : 0;
 
-    const sparkSig = t.growthSeries.map((b) => b.events).join(',');
-    if (sparkSig !== this.lastGlobalSparkSig) {
-      this.lastGlobalSparkSig = sparkSig;
-      $('global-sparkline').innerHTML = buildSparklineSvg(t.growthSeries, 'var(--accent-emerald)', 34);
+    // Left Wing: Radial Integrity & Hot Ring + Compact Numeric Telemetry
+    const circumference = 2 * Math.PI * 26; // r=26 -> 163.36
+    const verifyArc = $('hud-ring-verify');
+    const hotArc = $('hud-ring-hot');
+    if (verifyArc) {
+      verifyArc.style.strokeDasharray = `${circumference}`;
+      verifyArc.style.strokeDashoffset = `${circumference * (1 - pct / 100)}`;
     }
+    if (hotArc) {
+      const innerC = 2 * Math.PI * 19;
+      hotArc.style.strokeDasharray = `${innerC}`;
+      hotArc.style.strokeDashoffset = `${innerC * (1 - hotRatio)}`;
+    }
+
+    const setT = (id, val) => {
+      const el = $(id);
+      if (el && el.textContent !== val) el.textContent = val;
+    };
+    setT('hud-ring-pct', `${pct}%`);
+    setT('hud-hot-count', `${t.hotStreamCount}/${t.streamCount}`);
+    setT('hud-total-events', t.totalEvents.toLocaleString());
+    setT('hud-velocity', `${t.eventsPerMinute}/m`);
+    setT('hud-bytes', formatBytes(t.totalBytes));
+    setT('hud-bytes-rate', `${formatBytes(t.bytesPerMinute)}/m`);
+    setT('hud-latency', `${t.avgLatencyMs || 0}ms`);
+    setT('hud-topology', `${t.tenantCount}T·${t.groupCount}G·${t.ownerCount}O`);
+    setT('dash-scope-meta', `${t.tenantCount}T · ${t.groupCount}G · ${t.streamCount}S`);
+
+    // Left Wing: Active Harnesses micro-bars
+    const hEl = $('hud-harnesses-list');
+    const hSig = (t.topHarnesses || []).map((x) => `${x.harness}:${x.count}`).join('|');
+    if (hEl && hSig !== this.lastHarnessSig) {
+      this.lastHarnessSig = hSig;
+      const topH = (t.topHarnesses || []).slice(0, 5);
+      const maxH = Math.max(1, ...topH.map((x) => x.count));
+      hEl.innerHTML = topH.length
+        ? topH
+            .map(
+              (x) => `
+          <div class="hud-bar-row" title="${escapeHtml(x.harness)}: ${x.count} events">
+            <span class="hud-bar-key">${escapeHtml(x.harness)}</span>
+            <div class="hud-bar-track"><div class="hud-bar-fill" style="width:${Math.round((x.count / maxH) * 100)}%"></div></div>
+            <span class="hud-bar-num">${x.count}</span>
+          </div>`
+            )
+            .join('')
+        : `<div class="hud-muted">—</div>`;
+    }
+
+    // Right Wing: Intelligence Glyph Row (pure glyphs + numerals)
+    setT('hud-intel-lessons', String(t.lessonsCount));
+    setT('hud-intel-directives', String(t.directivesCount));
+    setT('hud-intel-crew', String(t.partySessionsCount + (t.categoryTotals.crew || 0)));
+    setT('hud-intel-issues', String(t.openIssuesCount));
+    setT('hud-intel-crashes', String(t.crashesCount));
+
+    // Right Wing: Spectral Category Bars
+    const catEl = $('hud-category-bars');
+    const activeCats = CATEGORY_ORDER.map((c) => ({ cat: c, count: t.categoryTotals[c] || 0 }))
+      .filter((x) => x.count > 0)
+      .sort((a, b) => b.count - a.count)
+      .slice(0, 6);
+    const catSig = activeCats.map((x) => `${x.cat}:${x.count}`).join('|');
+    if (catEl && catSig !== this.lastCatSig) {
+      this.lastCatSig = catSig;
+      const maxC = Math.max(1, ...activeCats.map((x) => x.count));
+      catEl.innerHTML = activeCats.length
+        ? activeCats
+            .map(
+              (x) => `
+          <div class="hud-bar-row" title="${CATEGORY_LABELS[x.cat]}: ${x.count}">
+            <span class="cat-dot cat-${x.cat}"></span>
+            <span class="hud-bar-key">${CATEGORY_SHORT[x.cat]}</span>
+            <div class="hud-bar-track"><div class="hud-bar-fill cat-${x.cat}" style="width:${Math.round((x.count / maxC) * 100)}%"></div></div>
+            <span class="hud-bar-num">${x.count}</span>
+          </div>`
+            )
+            .join('')
+        : `<div class="hud-muted">—</div>`;
+    }
+
+    // Update Wire badge counter on collapsible bar
+    const wireBadge = $('blade-wire-badge');
+    if (wireBadge) wireBadge.textContent = String(store.wireFrames.length);
   }
 
-  // ---- Pinned Side-by-Side Live Strip (visible in Deck mode when >= 1 stream pinned) ----
+  renderPointOfInterestCallout(view, store, nowMs) {
+    const panel = $('hud-poi-panel');
+    if (!panel) return;
 
-  renderPinnedStrip(store, nowMs) {
-    const section = $('pinned-strip-section');
-    const grid = $('pinned-strip-grid');
-    if (!section || !grid) return;
+    // Priority: hovered point > locked point > latest event on focused stream > latest global event
+    let target = store.hoveredPoint || store.lockedPoint;
+    let mode = store.hoveredPoint ? 'TRACK' : store.lockedPoint ? 'LOCK' : 'TIP';
 
-    const pinned = store.viewMode === 'deck' ? store.getPinnedStreams() : [];
-    if (pinned.length === 0) {
-      section.hidden = true;
-      if (this.pinStreamCache.size > 0) {
-        for (const rec of this.pinStreamCache.values()) {
-          rec.el.remove();
+    if (!target) {
+      const candidates = store.focusedRepoId
+        ? view.visibleStreams.filter((s) => s.repoId === store.focusedRepoId)
+        : view.visibleStreams;
+      let newest = null;
+      for (const s of candidates) {
+        const last = s.displayEvents?.[s.displayEvents.length - 1];
+        if (last && (!newest || (last.bridgeSeq || 0) > (newest.event.bridgeSeq || 0))) {
+          newest = { repoId: s.repoId, event: last };
         }
-        this.pinStreamCache.clear();
+      }
+      target = newest;
+    }
+
+    if (!target || !target.event) {
+      if (this.lastPoiSig !== 'empty') {
+        this.lastPoiSig = 'empty';
+        panel.innerHTML = `<div class="poi-empty">Hover or click any point on a stream</div>`;
       }
       return;
     }
 
-    section.hidden = false;
-    $('pinned-count-badge').textContent = `${pinned.length} pinned`;
+    const ev = target.event;
+    const stream = store.streamsById.get(target.repoId);
+    const sig = `${mode}:${target.repoId}:${ev.bridgeSeq}:${ev.sourceSeq}`;
+    if (sig === this.lastPoiSig) return;
+    this.lastPoiSig = sig;
 
-    const activeIds = new Set(pinned.map((s) => s.repoId));
-    // Remove unpinned nodes
-    for (const [id, rec] of this.pinStreamCache.entries()) {
-      if (!activeIds.has(id)) {
-        rec.el.remove();
-        this.pinStreamCache.delete(id);
-      }
-    }
+    const firstPath = ev.affectedPaths?.[0] || '';
+    const evSize = ev.totalBytes || ev.payloadBytes || 0;
+    const evLat = computeEventLatencyMs(ev);
+    panel.innerHTML = `
+      <div class="poi-top">
+        <span class="poi-mode poi-mode-${mode.toLowerCase()}">${mode}</span>
+        <span class="cat-dot cat-${escapeHtml(ev.category || 'workspace')}"></span>
+        <code class="poi-code">${escapeHtml(shortEventLabel(ev))} #${ev.sourceSeq}</code>
+        <span class="poi-time mono-stat">${formatClockTime(ev.ingestedAt)}</span>
+      </div>
+      <div class="poi-stream">${escapeHtml(stream?.name || target.repoId)} <span class="poi-sub">· ${escapeHtml(ev.harness)} · <span class="poi-size" title="Event size (upwards green bar)">↑${formatBytes(evSize)}</span> <span class="poi-lat" title="Ingest latency (downwards red bar)">↓${evLat}ms</span></span></div>
+      <div class="poi-summary" title="${escapeHtml(ev.summary)}">${escapeHtml(ev.summary)}</div>
+      <div class="poi-foot">
+        <span class="mono-stat">${escapeHtml(shortHash(ev.sourceHash, 10))}${firstPath ? ` · ${escapeHtml(firstPath)}` : ''}</span>
+        <div class="poi-actions">
+          ${store.lockedPoint ? `<button type="button" class="icon-btn" id="poi-unlock-btn" title="Unlock reticle">${svgGlyph('close', 'glyph glyph-xs')}</button>` : ''}
+          <button type="button" class="icon-btn" id="poi-inspect-btn" title="Inspect stream">${svgGlyph('inspect', 'glyph glyph-xs')}</button>
+        </div>
+      </div>
+    `;
 
-    pinned.forEach((stream, idx) => {
-      let rec = this.pinStreamCache.get(stream.repoId);
-      if (!rec) {
-        rec = this._createWallStreamCard(stream, true);
-        this.pinStreamCache.set(stream.repoId, rec);
-      }
-      this._patchWallStreamCard(rec, stream, store, nowMs, true);
-      const currentAtIdx = grid.children[idx];
-      if (currentAtIdx !== rec.el) {
-        grid.insertBefore(rec.el, currentAtIdx || null);
-      }
-    });
+    $('poi-inspect-btn')?.addEventListener('click', () => this.actions.onInspectStream(target.repoId));
+    $('poi-unlock-btn')?.addEventListener('click', () => this.actions.onUnlockPoint());
   }
 
-  // ---- Main Workspace Reconciler (Grouped Deck vs Live Stream Wall) ----
+  // ---- Lower-Half Collapsible Tenant Dashboard (Minimal Text, More Glyphs, Flat Hairline Matrix) ----
 
-  reconcileWorkspace(view, store, nowMs) {
+  reconcileTenantDashboard(view, store, nowMs) {
     const container = $('buckets-container');
 
     if (!store.hydrated) {
-      container.innerHTML = `<div class="empty-state">Connecting to Number One Bridge SSE stream…</div>`;
+      container.innerHTML = `<div class="dash-empty">Connecting SSE…</div>`;
       return;
     }
 
     if (view.visibleStreams.length === 0 && view.buckets.length === 0) {
-      container.className = 'buckets-stack';
-      container.innerHTML = `
-        <div class="empty-state">
-          No visible Number One streams for principal <code>${escapeHtml(store.actor?.principalId || 'active')}</code> with current filters.
-        </div>
-      `;
-      this.lastRenderedViewMode = null;
+      container.innerHTML = `<div class="dash-empty">No streams visible for <code>${escapeHtml(store.actor?.principalId || 'active')}</code></div>`;
       return;
     }
 
-    if (store.viewMode === 'wall') {
-      this._reconcileWallView(container, view, store, nowMs);
-    } else {
-      this._reconcileDeckView(container, view, store, nowMs);
-    }
-  }
-
-  _reconcileWallView(container, view, store, nowMs) {
-    if (this.lastRenderedViewMode !== 'wall') {
-      container.innerHTML = '';
-      container.className = 'stream-wall-grid';
-      this.lastRenderedViewMode = 'wall';
-    }
-
-    if (view.visibleStreams.length === 0) {
-      container.innerHTML = `<div class="empty-state" style="grid-column:1/-1">No streams match the current filter.</div>`;
-      this.lastRenderedViewMode = null;
-      return;
-    }
-
-    const activeIds = new Set(view.visibleStreams.map((s) => s.repoId));
-    for (const [id, rec] of this.wallStreamCache.entries()) {
-      if (!activeIds.has(id)) {
-        rec.el.remove();
-        this.wallStreamCache.delete(id);
-      }
-    }
-
-    view.visibleStreams.forEach((stream, idx) => {
-      let rec = this.wallStreamCache.get(stream.repoId);
-      if (!rec) {
-        rec = this._createWallStreamCard(stream, false);
-        this.wallStreamCache.set(stream.repoId, rec);
-      }
-      this._patchWallStreamCard(rec, stream, store, nowMs, false);
-      const currentAtIdx = container.children[idx];
-      if (currentAtIdx !== rec.el) {
-        container.insertBefore(rec.el, currentAtIdx || null);
-      }
-    });
-  }
-
-  _reconcileDeckView(container, view, store, nowMs) {
-    if (this.lastRenderedViewMode !== 'deck') {
-      container.innerHTML = '';
-      container.className = 'buckets-stack';
-      this.lastRenderedViewMode = 'deck';
-    }
-
-    const kindLabel =
-      view.groupBy === 'tenant' ? 'TENANT CONTAINER' : view.groupBy === 'group' ? 'GROUP' : 'STREAM OWNER';
+    const empty = container.querySelector('.dash-empty');
+    if (empty) empty.remove();
 
     const activeBucketKeys = new Set(view.buckets.map((b) => b.key));
     for (const [key, rec] of this.bucketCache.entries()) {
@@ -357,22 +439,18 @@ export class BridgeRenderer {
     view.buckets.forEach((bucket, bIdx) => {
       let bRec = this.bucketCache.get(bucket.key);
       if (!bRec) {
-        bRec = this._createBucketElement(bucket, kindLabel);
+        bRec = this._createBucketSection(bucket);
         this.bucketCache.set(bucket.key, bRec);
       }
-      this._patchBucketHeader(bRec, bucket, kindLabel, store.collapsedBuckets.has(bucket.key));
-
-      const body = bRec.refs.body;
       const collapsed = store.collapsedBuckets.has(bucket.key);
-      body.hidden = collapsed;
+      this._patchBucketHeader(bRec, bucket, collapsed);
+      bRec.refs.body.hidden = collapsed;
 
       if (!collapsed) {
         if (view.groupBy === 'tenant' && Array.isArray(bucket.subgroups)) {
-          // Reconcile nested subgroups
-          this._reconcileSubgroups(body, bucket.subgroups, store, nowMs);
+          this._reconcileSubgroups(bRec.refs.body, bucket.subgroups, store, nowMs);
         } else {
-          // Flat bucket: optional role roster + streams list
-          this._reconcileFlatBucketBody(body, bucket, store, nowMs);
+          this._reconcileFlatBucket(bRec.refs.body, bucket, store, nowMs);
         }
       }
 
@@ -383,597 +461,290 @@ export class BridgeRenderer {
     });
   }
 
-  _createBucketElement(bucket, kindLabel) {
-    const section = document.createElement('section');
-    section.className = 'bucket-section';
-    section.dataset.bucketKey = bucket.key;
-    section.innerHTML = `
-      <div class="bucket-header">
-        <div class="bucket-title-wrap">
-          <button type="button" class="bucket-collapse-btn" aria-expanded="true" title="Collapse or expand bucket">
-            <span class="collapse-chevron" aria-hidden="true">▾</span>
-          </button>
-          <div>
-            <span class="bucket-kind-tag" data-ref="kind">${escapeHtml(kindLabel)}</span>
-            <h2 class="bucket-title" data-ref="title"></h2>
-            <p class="bucket-subtitle" data-ref="subtitle"></p>
-          </div>
+  _createBucketSection(bucket) {
+    const sec = document.createElement('section');
+    sec.className = 'tenant-sector';
+    sec.dataset.bucketKey = bucket.key;
+    sec.innerHTML = `
+      <header class="sector-head">
+        <button type="button" class="sector-toggle" aria-expanded="true" data-ref="toggleBtn">
+          <span data-ref="chev">${svgGlyph('chevronDown', 'glyph glyph-xs')}</span>
+          <h2 class="sector-title" data-ref="title"></h2>
+        </button>
+        <div class="sector-roles" data-ref="roles"></div>
+        <div class="sector-metrics mono-stat">
+          <span class="glyph-stat" title="Streams">${svgGlyph('layers', 'glyph glyph-xs')}<span data-ref="rStreams">0</span></span>
+          <span class="glyph-stat" title="Total events">${svgGlyph('spark', 'glyph glyph-xs')}<span data-ref="rEvents">0</span></span>
+          <span class="glyph-stat" title="Events per minute">${svgGlyph('bolt', 'glyph glyph-xs')}<span data-ref="rVel">0/m</span></span>
+          <span class="glyph-stat" title="Footprint" data-ref="rBytes">0 B</span>
         </div>
-        <div class="bucket-rollups">
-          <div class="rollup-item"><span class="rollup-num" data-ref="rStreams">0</span><span class="rollup-lbl">Streams</span></div>
-          <div class="rollup-item"><span class="rollup-num" data-ref="rEvents">0</span><span class="rollup-lbl">Events</span></div>
-          <div class="rollup-item"><span class="rollup-num" data-ref="rVelocity">0/m</span><span class="rollup-lbl">Velocity</span></div>
-          <div class="rollup-item"><span class="rollup-num" data-ref="rBytes">0 B</span><span class="rollup-lbl">Growth</span></div>
-        </div>
-      </div>
-      <div class="bucket-body" data-ref="body"></div>
+      </header>
+      <div class="sector-body" data-ref="body"></div>
     `;
 
-    const collapseBtn = section.querySelector('.bucket-collapse-btn');
-    collapseBtn.addEventListener('click', () => {
-      this.actions.onToggleBucketCollapse(bucket.key);
-    });
-
     const refs = {
-      collapseBtn,
-      chevron: section.querySelector('.collapse-chevron'),
-      kind: section.querySelector('[data-ref="kind"]'),
-      title: section.querySelector('[data-ref="title"]'),
-      subtitle: section.querySelector('[data-ref="subtitle"]'),
-      rStreams: section.querySelector('[data-ref="rStreams"]'),
-      rEvents: section.querySelector('[data-ref="rEvents"]'),
-      rVelocity: section.querySelector('[data-ref="rVelocity"]'),
-      rBytes: section.querySelector('[data-ref="rBytes"]'),
-      body: section.querySelector('[data-ref="body"]')
+      toggleBtn: sec.querySelector('[data-ref="toggleBtn"]'),
+      chev: sec.querySelector('[data-ref="chev"]'),
+      title: sec.querySelector('[data-ref="title"]'),
+      roles: sec.querySelector('[data-ref="roles"]'),
+      rStreams: sec.querySelector('[data-ref="rStreams"]'),
+      rEvents: sec.querySelector('[data-ref="rEvents"]'),
+      rVel: sec.querySelector('[data-ref="rVel"]'),
+      rBytes: sec.querySelector('[data-ref="rBytes"]'),
+      body: sec.querySelector('[data-ref="body"]')
     };
 
-    return { el: section, refs, roleSig: '' };
+    refs.toggleBtn.addEventListener('click', () => this.actions.onToggleBucketCollapse(bucket.key));
+    return { el: sec, refs, roleSig: '' };
   }
 
-  _patchBucketHeader(bRec, bucket, kindLabel, collapsed) {
+  _patchBucketHeader(bRec, bucket, collapsed) {
     const r = bucket.rollup;
-    bRec.refs.kind.textContent = kindLabel;
     bRec.refs.title.textContent = bucket.label;
-    bRec.refs.subtitle.textContent = bucket.subtitle;
     bRec.refs.rStreams.textContent = String(r.streamCount);
     bRec.refs.rEvents.textContent = r.totalEvents.toLocaleString();
-    bRec.refs.rVelocity.textContent = `${r.eventsPerMinute}/m`;
+    bRec.refs.rVel.textContent = `${r.eventsPerMinute}/m`;
     bRec.refs.rBytes.textContent = formatBytes(r.totalBytes);
-    bRec.refs.collapseBtn.setAttribute('aria-expanded', String(!collapsed));
-    bRec.refs.chevron.textContent = collapsed ? '▸' : '▾';
+    bRec.refs.toggleBtn.setAttribute('aria-expanded', String(!collapsed));
+    bRec.refs.chev.innerHTML = svgGlyph(collapsed ? 'chevronRight' : 'chevronDown', 'glyph glyph-xs');
+
+    const roleSig = JSON.stringify(bucket.roles || {});
+    if (roleSig !== bRec.roleSig) {
+      bRec.roleSig = roleSig;
+      bRec.refs.roles.innerHTML = renderCompactRoleGlyphsHtml(bucket.roles);
+    }
   }
 
   _reconcileSubgroups(body, subgroups, store, nowMs) {
-    // Clear non-subgroup children if switched from flat view
     if (body.dataset.layout !== 'subgroups') {
       body.innerHTML = '';
       body.dataset.layout = 'subgroups';
     }
-
-    const activeGroupIds = new Set(subgroups.map((sg) => sg.groupId));
-    for (const child of Array.from(body.children)) {
-      if (!activeGroupIds.has(child.dataset.groupId)) {
-        child.remove();
-      }
+    const activeIds = new Set(subgroups.map((sg) => sg.groupId));
+    for (const ch of Array.from(body.children)) {
+      if (!activeIds.has(ch.dataset.groupId)) ch.remove();
     }
 
     subgroups.forEach((sg, idx) => {
       let sgRec = this.subgroupCache.get(sg.groupId);
       if (!sgRec) {
-        sgRec = this._createSubgroupElement(sg);
+        const div = document.createElement('div');
+        div.className = 'group-band';
+        div.dataset.groupId = sg.groupId;
+        div.innerHTML = `
+          <div class="group-band-head">
+            <span class="group-name" data-ref="name"></span>
+            <div class="group-roles" data-ref="roles"></div>
+            <span class="group-stats mono-stat" data-ref="rollup"></span>
+          </div>
+          <div class="matrix-rows" data-ref="rows"></div>
+        `;
+        sgRec = {
+          el: div,
+          refs: {
+            name: div.querySelector('[data-ref="name"]'),
+            roles: div.querySelector('[data-ref="roles"]'),
+            rollup: div.querySelector('[data-ref="rollup"]'),
+            rows: div.querySelector('[data-ref="rows"]')
+          },
+          roleSig: ''
+        };
         this.subgroupCache.set(sg.groupId, sgRec);
       }
-      this._patchSubgroup(sgRec, sg, store, nowMs);
-      const currentAtIdx = body.children[idx];
-      if (currentAtIdx !== sgRec.el) {
-        body.insertBefore(sgRec.el, currentAtIdx || null);
+
+      sgRec.refs.name.textContent = sg.name;
+      sgRec.refs.rollup.textContent = `${sg.rollup.totalEvents} · ${sg.rollup.eventsPerMinute}/m · ${formatBytes(sg.rollup.totalBytes)}`;
+      const rSig = JSON.stringify(sg.members || {});
+      if (rSig !== sgRec.roleSig) {
+        sgRec.roleSig = rSig;
+        sgRec.refs.roles.innerHTML = renderCompactRoleGlyphsHtml(sg.members);
+      }
+      this._reconcileMatrixRows(sgRec.refs.rows, sg.streams, store, nowMs);
+      if (body.children[idx] !== sgRec.el) {
+        body.insertBefore(sgRec.el, body.children[idx] || null);
       }
     });
   }
 
-  _createSubgroupElement(sg) {
-    const div = document.createElement('div');
-    div.className = 'subgroup-block';
-    div.dataset.groupId = sg.groupId;
-    div.innerHTML = `
-      <div class="subgroup-header">
-        <div class="subgroup-title">
-          <span data-ref="name"></span>
-          <span class="subgroup-slug" data-ref="slug"></span>
-        </div>
-        <div class="mono-stat subgroup-rollup" data-ref="rollup"></div>
-      </div>
-      <div class="role-roster" data-ref="roles"></div>
-      <div class="streams-list" data-ref="streams"></div>
-    `;
-    return {
-      el: div,
-      refs: {
-        name: div.querySelector('[data-ref="name"]'),
-        slug: div.querySelector('[data-ref="slug"]'),
-        rollup: div.querySelector('[data-ref="rollup"]'),
-        roles: div.querySelector('[data-ref="roles"]'),
-        streams: div.querySelector('[data-ref="streams"]')
-      },
-      roleSig: ''
-    };
-  }
-
-  _patchSubgroup(sgRec, sg, store, nowMs) {
-    sgRec.refs.name.textContent = sg.name;
-    sgRec.refs.slug.textContent = sg.slug;
-    sgRec.refs.rollup.textContent = `${sg.rollup.streamCount} streams · ${sg.rollup.totalEvents.toLocaleString()} ev · ${sg.rollup.eventsPerMinute}/m · ${formatBytes(sg.rollup.totalBytes)}`;
-
-    const roleSig = JSON.stringify(sg.members || {});
-    if (roleSig !== sgRec.roleSig) {
-      sgRec.roleSig = roleSig;
-      const html = renderRoleRosterHtml(sg.members);
-      sgRec.refs.roles.innerHTML = html;
-      sgRec.refs.roles.hidden = !html;
-    }
-
-    this._reconcileDeckStreamsList(sgRec.refs.streams, sg.streams, store, nowMs);
-  }
-
-  _reconcileFlatBucketBody(body, bucket, store, nowMs) {
+  _reconcileFlatBucket(body, bucket, store, nowMs) {
     if (body.dataset.layout !== 'flat') {
-      body.innerHTML = `
-        <div class="role-roster" data-ref="flatRoles"></div>
-        <div class="streams-list" data-ref="flatStreams"></div>
-      `;
+      body.innerHTML = `<div class="matrix-rows" data-ref="rows"></div>`;
       body.dataset.layout = 'flat';
     }
-    const rolesEl = body.querySelector('[data-ref="flatRoles"]');
-    const streamsEl = body.querySelector('[data-ref="flatStreams"]');
-    const html = renderRoleRosterHtml(bucket.roles);
-    if (rolesEl.dataset.sig !== html) {
-      rolesEl.dataset.sig = html;
-      rolesEl.innerHTML = html;
-      rolesEl.hidden = !html;
-    }
-    this._reconcileDeckStreamsList(streamsEl, bucket.streams, store, nowMs);
+    this._reconcileMatrixRows(body.querySelector('[data-ref="rows"]'), bucket.streams, store, nowMs);
   }
 
-  _reconcileDeckStreamsList(listEl, streams, store, nowMs) {
+  _reconcileMatrixRows(listEl, streams, store, nowMs) {
     if (streams.length === 0) {
-      if (!listEl.querySelector('.empty-inline')) {
-        listEl.innerHTML = `<div class="empty-inline">No active streams here yet.</div>`;
+      if (!listEl.querySelector('.dash-empty-inline')) {
+        listEl.innerHTML = `<div class="dash-empty-inline">—</div>`;
       }
       return;
     }
-    const emptyEl = listEl.querySelector('.empty-inline');
-    if (emptyEl) emptyEl.remove();
+    const empty = listEl.querySelector('.dash-empty-inline');
+    if (empty) empty.remove();
 
     const activeIds = new Set(streams.map((s) => s.repoId));
-    for (const child of Array.from(listEl.children)) {
-      if (!activeIds.has(child.dataset.repoId)) {
-        child.remove();
-      }
+    for (const ch of Array.from(listEl.children)) {
+      if (!activeIds.has(ch.dataset.repoId)) ch.remove();
     }
 
     streams.forEach((stream, idx) => {
-      let rec = this.deckStreamCache.get(stream.repoId);
+      let rec = this.streamRowCache.get(stream.repoId);
       if (!rec) {
-        rec = this._createDeckStreamCard(stream);
-        this.deckStreamCache.set(stream.repoId, rec);
+        rec = this._createStreamMatrixRow(stream);
+        this.streamRowCache.set(stream.repoId, rec);
       }
-      this._patchDeckStreamCard(rec, stream, store, nowMs);
-      const currentAtIdx = listEl.children[idx];
-      if (currentAtIdx !== rec.el) {
-        listEl.insertBefore(rec.el, currentAtIdx || null);
+      this._patchStreamMatrixRow(rec, stream, store, nowMs);
+      if (listEl.children[idx] !== rec.el) {
+        listEl.insertBefore(rec.el, listEl.children[idx] || null);
       }
     });
   }
 
-  // ---- Keyed Deck Stream Card (Self-Contained Non-Blocking Stream Monitor) ----
-
-  _createDeckStreamCard(stream) {
-    const article = document.createElement('article');
-    article.className = 'stream-card';
-    article.dataset.repoId = stream.repoId;
-    article.innerHTML = `
-      <div class="stream-card-main">
-        <div class="stream-identity">
-          <div class="stream-name-line">
-            <button type="button" class="stream-name-btn" data-ref="nameBtn"></button>
-            <span class="activity-badge" data-ref="activityBadge"></span>
-            <span class="authority-chip" data-ref="authorityChip" title="Your effective RBAC authority"></span>
-            <span class="paused-pill" data-ref="pausedPill" hidden></span>
-          </div>
-          <div class="stream-meta-line">
-            <span data-ref="scopeText"></span>
-            <span class="meta-chip">Owner: <strong data-ref="ownerName"></strong></span>
-            <span class="meta-chip mono-stat" data-ref="branchName"></span>
-            <span class="meta-chip" data-ref="relTime"></span>
-          </div>
-        </div>
-
-        <div class="stream-growth-cell">
-          <div class="sparkline-slot" data-ref="sparkline"></div>
-          <div class="growth-numbers">
-            <span data-ref="eventsSeq"></span>
-            <span data-ref="velBytes"></span>
-          </div>
-        </div>
-
-        <div class="usage-cell">
-          <div data-ref="usageBar"></div>
-          <div class="harness-row" data-ref="harnesses"></div>
-        </div>
-
-        <div class="kpi-cell">
-          <div class="kpi-chips" data-ref="kpiChips"></div>
-          <div class="stream-actions-row">
-            <span class="chain-status" data-ref="chainStatus"></span>
-            <div class="stream-inline-btns">
-              <button type="button" class="btn btn-xs btn-ghost stream-act-btn" data-ref="pauseBtn" title="Freeze this stream locally without blocking other streams">Pause</button>
-              <button type="button" class="btn btn-xs btn-ghost stream-act-btn" data-ref="pinBtn" title="Pin side-by-side live tail">Pin</button>
-              <button type="button" class="btn btn-xs btn-subtle stream-act-btn" data-ref="inspectBtn">Inspect</button>
-            </div>
-          </div>
-        </div>
+  _createStreamMatrixRow(stream) {
+    const row = document.createElement('div');
+    row.className = 'matrix-row';
+    row.dataset.repoId = stream.repoId;
+    row.innerHTML = `
+      <div class="mcol-id">
+        <span class="beacon-dot" data-ref="beacon"></span>
+        <button type="button" class="stream-link" data-ref="nameBtn"></button>
+        <span class="inline-meta" data-ref="ownerMeta" title="Stream Owner"></span>
+        <span class="inline-meta mono-stat" data-ref="branchMeta" title="Branch"></span>
+        <span class="inline-age mono-stat" data-ref="ageMeta"></span>
       </div>
 
-      <div class="stream-mini-tail" data-ref="miniTail" aria-label="Latest live stream events"></div>
+      <div class="mcol-pulse">
+        <div class="mini-spark" data-ref="spark"></div>
+        <span class="mono-stat mcol-num" data-ref="velNum"></span>
+      </div>
+
+      <div class="mcol-spec">
+        <div data-ref="usage"></div>
+        <div class="harness-inline mono-stat" data-ref="harnesses"></div>
+      </div>
+
+      <div class="mcol-intel mono-stat" data-ref="intel"></div>
+
+      <div class="mcol-act">
+        <span class="chain-glyph" data-ref="chainGlyph"></span>
+        <button type="button" class="icon-btn" data-ref="pauseBtn" title="Freeze stream locally (non-blocking)"></button>
+        <button type="button" class="icon-btn" data-ref="focusBtn" title="Lock target on Karen stream canvas">${svgGlyph('target', 'glyph glyph-xs')}</button>
+        <button type="button" class="icon-btn" data-ref="inspectBtn" title="Inspect stream details">${svgGlyph('inspect', 'glyph glyph-xs')}</button>
+      </div>
     `;
 
+    const q = (k) => row.querySelector(`[data-ref="${k}"]`);
     const refs = {
-      nameBtn: article.querySelector('[data-ref="nameBtn"]'),
-      activityBadge: article.querySelector('[data-ref="activityBadge"]'),
-      authorityChip: article.querySelector('[data-ref="authorityChip"]'),
-      pausedPill: article.querySelector('[data-ref="pausedPill"]'),
-      scopeText: article.querySelector('[data-ref="scopeText"]'),
-      ownerName: article.querySelector('[data-ref="ownerName"]'),
-      branchName: article.querySelector('[data-ref="branchName"]'),
-      relTime: article.querySelector('[data-ref="relTime"]'),
-      sparkline: article.querySelector('[data-ref="sparkline"]'),
-      eventsSeq: article.querySelector('[data-ref="eventsSeq"]'),
-      velBytes: article.querySelector('[data-ref="velBytes"]'),
-      usageBar: article.querySelector('[data-ref="usageBar"]'),
-      harnesses: article.querySelector('[data-ref="harnesses"]'),
-      kpiChips: article.querySelector('[data-ref="kpiChips"]'),
-      chainStatus: article.querySelector('[data-ref="chainStatus"]'),
-      pauseBtn: article.querySelector('[data-ref="pauseBtn"]'),
-      pinBtn: article.querySelector('[data-ref="pinBtn"]'),
-      inspectBtn: article.querySelector('[data-ref="inspectBtn"]'),
-      miniTail: article.querySelector('[data-ref="miniTail"]')
+      beacon: q('beacon'),
+      nameBtn: q('nameBtn'),
+      ownerMeta: q('ownerMeta'),
+      branchMeta: q('branchMeta'),
+      ageMeta: q('ageMeta'),
+      spark: q('spark'),
+      velNum: q('velNum'),
+      usage: q('usage'),
+      harnesses: q('harnesses'),
+      intel: q('intel'),
+      chainGlyph: q('chainGlyph'),
+      pauseBtn: q('pauseBtn'),
+      focusBtn: q('focusBtn'),
+      inspectBtn: q('inspectBtn')
     };
 
-    const openInspector = () => this.actions.onInspectStream(stream.repoId);
-    refs.nameBtn.addEventListener('click', openInspector);
-    refs.inspectBtn.addEventListener('click', (e) => {
-      e.stopPropagation();
-      openInspector();
-    });
-    refs.pauseBtn.addEventListener('click', (e) => {
-      e.stopPropagation();
-      this.actions.onToggleStreamPause(stream.repoId);
-    });
-    refs.pinBtn.addEventListener('click', (e) => {
-      e.stopPropagation();
-      this.actions.onToggleStreamPin(stream.repoId);
-    });
-    refs.miniTail.addEventListener('click', openInspector);
+    refs.nameBtn.addEventListener('click', () => this.actions.onInspectStream(stream.repoId));
+    refs.inspectBtn.addEventListener('click', () => this.actions.onInspectStream(stream.repoId));
+    refs.pauseBtn.addEventListener('click', () => this.actions.onToggleStreamPause(stream.repoId));
+    refs.focusBtn.addEventListener('click', () => this.actions.onFocusStream(stream.repoId));
 
-    return {
-      el: article,
-      refs,
-      lastTailKey: '',
-      lastPulsedSeq: 0,
-      lastSparkSig: '',
-      lastUsageSig: ''
-    };
+    return { el: row, refs, lastPulsedSeq: 0, lastSparkSig: '', lastUsageSig: '' };
   }
 
-  _patchDeckStreamCard(rec, stream, store, nowMs) {
+  _patchStreamMatrixRow(rec, stream, store, nowMs) {
     const m = stream.displayMetrics;
     const status = computeActivityStatus(m.lastActivityAt, nowMs);
     const r = rec.refs;
 
-    r.nameBtn.textContent = stream.name;
-    r.activityBadge.className = `activity-badge activity-${status}`;
-    r.activityBadge.textContent = status;
-    r.authorityChip.textContent = stream.effectiveAuthority?.highestRoleLabel || 'Reader';
-    r.scopeText.textContent = `${stream.tenantName} / ${stream.groupName}`;
-    r.ownerName.textContent = stream.ownerDisplayName;
-    r.branchName.textContent = stream.defaultBranch || 'main';
-    r.relTime.textContent = formatRelativeTime(m.lastActivityAt, nowMs);
-
-    // Per-stream pause & pin controls
     rec.el.classList.toggle('is-paused', stream.paused);
-    rec.el.classList.toggle('is-pinned', stream.pinned);
-    if (stream.paused) {
-      const queued = stream.pausedBuffer.length;
-      r.pausedPill.hidden = false;
-      r.pausedPill.textContent = queued > 0 ? `PAUSED · +${queued} buffered` : 'PAUSED';
-      r.pauseBtn.textContent = queued > 0 ? `Resume (+${queued})` : 'Resume';
-      r.pauseBtn.classList.add('is-active');
-    } else {
-      r.pausedPill.hidden = true;
-      r.pauseBtn.textContent = 'Pause';
-      r.pauseBtn.classList.remove('is-active');
-    }
+    rec.el.classList.toggle('is-focused', store.focusedRepoId === stream.repoId);
 
-    r.pinBtn.textContent = stream.pinned ? 'Pinned' : 'Pin';
-    r.pinBtn.classList.toggle('is-active', stream.pinned);
+    r.beacon.className = `beacon-dot status-${stream.paused ? 'paused' : status}`;
+    r.beacon.title = stream.paused ? `Paused (+${stream.pausedBuffer.length} buffered)` : status;
+    r.nameBtn.textContent = stream.name;
+    r.nameBtn.title = `${stream.tenantName} / ${stream.groupName} · ${stream.effectiveAuthority?.highestRoleLabel || 'Reader'}`;
 
-    // Sparkline
-    const alignedSeries = store.getAlignedSparklineSeries(stream, nowMs);
-    const sparkColor = status === 'hot' ? 'var(--accent-emerald)' : 'var(--accent-amber)';
-    const sparkSig = `${sparkColor}|${alignedSeries.map((b) => b.events).join(',')}`;
+    const ownerShort = stream.ownerDisplayName.split(' ')[0] || stream.ownerId;
+    r.ownerMeta.innerHTML = `${svgGlyph('user', 'glyph glyph-2xs')}${escapeHtml(ownerShort)}`;
+    r.branchMeta.innerHTML = `${svgGlyph('branch', 'glyph glyph-2xs')}${escapeHtml(stream.defaultBranch || 'main')}`;
+    r.ageMeta.textContent = stream.paused
+      ? `+${stream.pausedBuffer.length}`
+      : formatRelativeTime(m.lastActivityAt, nowMs);
+    r.ageMeta.classList.toggle('is-buffered', stream.paused && stream.pausedBuffer.length > 0);
+
+    // Bi-directional vertical bars: green UP = event size, red DOWN = latency
+    const alignedBars = store.getAlignedTelemetryBars(stream, nowMs);
+    const sparkSig = alignedBars.map((b) => `${b.sizeBytes}:${b.latencyMs}`).join(',');
     if (sparkSig !== rec.lastSparkSig) {
       rec.lastSparkSig = sparkSig;
-      r.sparkline.innerHTML = buildSparklineSvg(alignedSeries, sparkColor, 28);
+      r.spark.innerHTML = buildBiDirectionalBarSvg(alignedBars, 24);
+      r.spark.title = 'Upwards green bars: event size (bytes) · Downwards red bars: ingest latency (ms)';
     }
+    const avgLat = store.getStreamAvgLatencyMs(stream);
+    r.velNum.textContent = `${m.eventsPerMinute}/m · ${formatBytes(m.totalBytes)} · ${avgLat}ms`;
 
-    r.eventsSeq.textContent = `${m.totalEvents.toLocaleString()} ev · src #${m.lastSourceSeq}`;
-    r.velBytes.textContent = `${m.eventsPerMinute}/m · ${formatBytes(m.totalBytes)}`;
-
-    // Category usage bar + harnesses
+    // Category spectrum bar + ultra-compact harness telemetry (no pills!)
     const harnesses = Object.entries(m.harnesses || {})
       .sort((a, b) => b[1].count - a[1].count)
-      .slice(0, 4);
+      .slice(0, 3);
     const usageSig = `${JSON.stringify(m.eventCountsByCategory)}|${harnesses.map(([h, i]) => `${h}:${i.count}`).join(',')}`;
     if (usageSig !== rec.lastUsageSig) {
       rec.lastUsageSig = usageSig;
-      r.usageBar.innerHTML = renderUsageBarHtml(m.eventCountsByCategory);
-      r.harnesses.innerHTML =
-        harnesses.length > 0
-          ? harnesses
-              .map(([h, info]) => `<span class="harness-tag">${escapeHtml(h)} (${info.count})</span>`)
-              .join('')
-          : `<span class="harness-tag">awaiting harness</span>`;
+      r.usage.innerHTML = renderUsageBarHtml(m.eventCountsByCategory);
+      r.harnesses.textContent = harnesses.length
+        ? harnesses.map(([h, i]) => `${shortHarnessCode(h)}·${i.count}`).join('  ')
+        : '—';
+      r.harnesses.title = harnesses.length
+        ? harnesses.map(([h, i]) => `${h}: ${i.count}`).join(' · ')
+        : 'No harness telemetry yet';
     }
 
-    // KPIs & intelligence
-    const kpis = [];
-    if (m.officerKpis?.engineering != null) kpis.push(`ENG ${m.officerKpis.engineering}`);
-    if (m.officerKpis?.security != null) kpis.push(`SEC ${m.officerKpis.security}`);
-    if (m.officerKpis?.bridge != null) kpis.push(`BRG ${m.officerKpis.bridge}`);
-    const crashChip = m.crashesCount > 0 ? `<span class="kpi-chip kpi-alert">ERR:${m.crashesCount}</span>` : '';
-    const kpiHtml = `${kpis.map((k) => `<span class="kpi-chip"><strong>${escapeHtml(k)}</strong></span>`).join('')}<span class="kpi-chip">L:${m.lessonsCount} D:${m.directivesCount} I:${m.openIssuesCount}</span>${crashChip}`;
-    if (r.kpiChips.dataset.sig !== kpiHtml) {
-      r.kpiChips.dataset.sig = kpiHtml;
-      r.kpiChips.innerHTML = kpiHtml;
-    }
-
-    r.chainStatus.className = `chain-status chain-${m.chainIntegrity}`;
-    r.chainStatus.textContent = chainStatusLabel(m.chainIntegrity);
-
-    // Live Inline Mini-Tail (latest 3 events for this distributed stream)
-    const latestThree = stream.displayEvents.slice(-3).reverse();
-    const tailKey = latestThree.map((e) => `${e.bridgeSeq}:${e.sourceSeq}`).join('|');
-    if (tailKey !== rec.lastTailKey) {
-      const hadPrevious = rec.lastTailKey !== '';
-      rec.lastTailKey = tailKey;
-      if (latestThree.length === 0) {
-        r.miniTail.innerHTML = `<div class="mini-tail-empty">Awaiting Number One stream events…</div>`;
-      } else {
-        r.miniTail.innerHTML = latestThree
-          .map(
-            (ev, idx) => `
-          <div class="mini-tail-row${hadPrevious && idx === 0 ? ' tail-enter' : ''}">
-            <span class="cat-dot cat-${escapeHtml(ev.category || 'workspace')}" aria-hidden="true"></span>
-            <span class="mini-tail-seq">#${ev.sourceSeq}</span>
-            <code class="mini-tail-type">${escapeHtml(ev.type)}</code>
-            <span class="mini-tail-summary">${escapeHtml(ev.summary)}</span>
-            <span class="mini-tail-meta">${escapeHtml(ev.harness)} · ${formatBytes(ev.totalBytes)}</span>
-            <span class="mini-tail-time" data-ts="${escapeHtml(ev.ingestedAt)}">${formatClockTime(ev.ingestedAt)}</span>
-          </div>`
-          )
-          .join('');
-      }
-    }
-
-    // Subtle arrival highlight ONLY when a new SSE delta arrived for this specific stream
-    if (!stream.paused && stream.lastArrivalSeq > rec.lastPulsedSeq && rec.lastPulsedSeq !== 0) {
-      rec.el.classList.remove('pulse-hit');
-      void rec.el.offsetWidth;
-      rec.el.classList.add('pulse-hit');
-    }
-    rec.lastPulsedSeq = stream.lastArrivalSeq;
-  }
-
-  // ---- Keyed Live Stream Console Card (Used in Live Stream Wall & Pinned Strip) ----
-
-  _createWallStreamCard(stream, isPinnedCompact) {
-    const card = document.createElement('article');
-    card.className = `wall-stream-card${isPinnedCompact ? ' wall-stream-compact' : ''}`;
-    card.dataset.repoId = stream.repoId;
-
-    const catOptions = [
-      `<option value="all">All categories</option>`,
-      ...CATEGORY_ORDER.map((c) => `<option value="${c}">${CATEGORY_LABELS[c]}</option>`)
-    ].join('');
-
-    card.innerHTML = `
-      <header class="wall-card-head">
-        <div class="wall-head-left">
-          <div class="wall-title-row">
-            <span class="wall-live-dot" data-ref="liveDot" aria-hidden="true"></span>
-            <button type="button" class="stream-name-btn" data-ref="nameBtn"></button>
-            <span class="activity-badge" data-ref="activityBadge"></span>
-            <span class="paused-pill" data-ref="pausedPill" hidden></span>
-          </div>
-          <div class="wall-sub-row">
-            <span data-ref="scope"></span>
-            <span aria-hidden="true">·</span>
-            <span data-ref="owner"></span>
-            <span aria-hidden="true">·</span>
-            <span class="chain-status" data-ref="chain"></span>
-          </div>
-        </div>
-        <div class="wall-head-actions">
-          <select class="select-input select-xs" data-ref="catFilter" aria-label="Filter stream category">${catOptions}</select>
-          <button type="button" class="btn btn-xs btn-ghost stream-act-btn" data-ref="pauseBtn">Pause</button>
-          <button type="button" class="btn btn-xs btn-ghost stream-act-btn" data-ref="pinBtn">${isPinnedCompact ? 'Unpin' : 'Pin'}</button>
-          <button type="button" class="btn btn-xs btn-subtle stream-act-btn" data-ref="inspectBtn">Inspect</button>
-        </div>
-      </header>
-
-      <div class="wall-telemetry-strip">
-        <div class="wall-spark" data-ref="sparkline"></div>
-        <div class="wall-stats mono-stat">
-          <span data-ref="statEvents"></span>
-          <span data-ref="statVel"></span>
-          <span data-ref="statBytes"></span>
-          <span data-ref="statAge"></span>
-        </div>
-      </div>
-
-      <div class="wall-usage-wrap" data-ref="usageBar"></div>
-
-      <div class="wall-tail-feed" data-ref="tailFeed" role="log" aria-live="off"></div>
+    // Minimal glyph intelligence counters (no verbose labels, no pills!)
+    const bestKpi =
+      m.officerKpis?.security ?? m.officerKpis?.engineering ?? m.officerKpis?.bridge ?? null;
+    const intelHtml = `
+      <span class="ig" title="Lessons captured (${m.lessonsCount})">${svgGlyph('spark', 'glyph glyph-2xs')}${m.lessonsCount}</span>
+      <span class="ig" title="Directives issued (${m.directivesCount})">${svgGlyph('diamond', 'glyph glyph-2xs')}${m.directivesCount}</span>
+      <span class="ig${m.openIssuesCount > 0 ? ' ig-warn' : ''}" title="Open issues (${m.openIssuesCount})">${svgGlyph('alert', 'glyph glyph-2xs')}${m.openIssuesCount}</span>
+      ${bestKpi !== null ? `<span class="ig ig-good" title="Latest Officer KPI (${bestKpi})">${svgGlyph('target', 'glyph glyph-2xs')}${bestKpi}</span>` : ''}
     `;
-
-    const refs = {
-      liveDot: card.querySelector('[data-ref="liveDot"]'),
-      nameBtn: card.querySelector('[data-ref="nameBtn"]'),
-      activityBadge: card.querySelector('[data-ref="activityBadge"]'),
-      pausedPill: card.querySelector('[data-ref="pausedPill"]'),
-      scope: card.querySelector('[data-ref="scope"]'),
-      owner: card.querySelector('[data-ref="owner"]'),
-      chain: card.querySelector('[data-ref="chain"]'),
-      catFilter: card.querySelector('[data-ref="catFilter"]'),
-      pauseBtn: card.querySelector('[data-ref="pauseBtn"]'),
-      pinBtn: card.querySelector('[data-ref="pinBtn"]'),
-      inspectBtn: card.querySelector('[data-ref="inspectBtn"]'),
-      sparkline: card.querySelector('[data-ref="sparkline"]'),
-      statEvents: card.querySelector('[data-ref="statEvents"]'),
-      statVel: card.querySelector('[data-ref="statVel"]'),
-      statBytes: card.querySelector('[data-ref="statBytes"]'),
-      statAge: card.querySelector('[data-ref="statAge"]'),
-      usageBar: card.querySelector('[data-ref="usageBar"]'),
-      tailFeed: card.querySelector('[data-ref="tailFeed"]')
-    };
-
-    const open = () => this.actions.onInspectStream(stream.repoId);
-    refs.nameBtn.addEventListener('click', open);
-    refs.inspectBtn.addEventListener('click', open);
-    refs.pauseBtn.addEventListener('click', () => this.actions.onToggleStreamPause(stream.repoId));
-    refs.pinBtn.addEventListener('click', () => this.actions.onToggleStreamPin(stream.repoId));
-    refs.catFilter.addEventListener('change', (e) => {
-      this.actions.onStreamWallCategoryChange(stream.repoId, e.target.value);
-    });
-
-    return {
-      el: card,
-      refs,
-      renderedKeys: new Set(),
-      lastFilter: 'all',
-      lastPulsedSeq: 0,
-      lastSparkSig: '',
-      lastUsageSig: ''
-    };
-  }
-
-  _patchWallStreamCard(rec, stream, store, nowMs, isPinnedCompact) {
-    const m = stream.displayMetrics;
-    const status = computeActivityStatus(m.lastActivityAt, nowMs);
-    const r = rec.refs;
-
-    r.nameBtn.textContent = stream.name;
-    r.liveDot.className = `wall-live-dot status-${status}`;
-    r.activityBadge.className = `activity-badge activity-${status}`;
-    r.activityBadge.textContent = status;
-    r.scope.textContent = `${stream.tenantName} / ${stream.groupName}`;
-    r.owner.textContent = stream.ownerDisplayName;
-    r.chain.className = `chain-status chain-${m.chainIntegrity}`;
-    r.chain.textContent = chainStatusLabel(m.chainIntegrity);
-
-    rec.el.classList.toggle('is-paused', stream.paused);
-    if (stream.paused) {
-      const q = stream.pausedBuffer.length;
-      r.pausedPill.hidden = false;
-      r.pausedPill.textContent = q > 0 ? `+${q}` : 'PAUSED';
-      r.pauseBtn.textContent = q > 0 ? `Resume (+${q})` : 'Resume';
-      r.pauseBtn.classList.add('is-active');
-    } else {
-      r.pausedPill.hidden = true;
-      r.pauseBtn.textContent = 'Pause';
-      r.pauseBtn.classList.remove('is-active');
+    if (r.intel.dataset.sig !== intelHtml) {
+      r.intel.dataset.sig = intelHtml;
+      r.intel.innerHTML = intelHtml;
     }
 
-    r.pinBtn.textContent = isPinnedCompact ? 'Unpin' : stream.pinned ? 'Pinned' : 'Pin';
-    r.pinBtn.classList.toggle('is-active', stream.pinned);
-    if (r.catFilter.value !== stream.wallCategoryFilter) {
-      r.catFilter.value = stream.wallCategoryFilter;
-    }
+    // Chain integrity glyph
+    const chainOk = m.chainIntegrity === 'verified' || m.chainIntegrity === 'empty';
+    r.chainGlyph.className = `chain-glyph chain-${m.chainIntegrity}`;
+    r.chainGlyph.title = chainStatusLabel(m.chainIntegrity);
+    r.chainGlyph.innerHTML = svgGlyph(chainOk ? 'shieldCheck' : 'alert', 'glyph glyph-xs');
 
-    r.statEvents.textContent = `${m.totalEvents.toLocaleString()} ev (#${m.lastSourceSeq})`;
-    r.statVel.textContent = `${m.eventsPerMinute}/m`;
-    r.statBytes.textContent = formatBytes(m.totalBytes);
-    r.statAge.textContent = formatRelativeTime(m.lastActivityAt, nowMs);
+    // Icon-only actions
+    r.pauseBtn.innerHTML = svgGlyph(stream.paused ? 'play' : 'pause', 'glyph glyph-xs');
+    r.pauseBtn.classList.toggle('is-active', stream.paused);
+    r.pauseBtn.title = stream.paused
+      ? `Resume stream (${stream.pausedBuffer.length} buffered)`
+      : 'Freeze stream locally (non-blocking)';
 
-    const aligned = store.getAlignedSparklineSeries(stream, nowMs);
-    const color = status === 'hot' ? 'var(--accent-emerald)' : 'var(--accent-amber)';
-    const sparkSig = `${color}|${aligned.map((b) => b.events).join(',')}`;
-    if (sparkSig !== rec.lastSparkSig) {
-      rec.lastSparkSig = sparkSig;
-      r.sparkline.innerHTML = buildSparklineSvg(aligned, color, 24);
-    }
+    r.focusBtn.classList.toggle('is-active', store.focusedRepoId === stream.repoId);
 
-    const usageSig = JSON.stringify(m.eventCountsByCategory);
-    if (usageSig !== rec.lastUsageSig) {
-      rec.lastUsageSig = usageSig;
-      r.usageBar.innerHTML = renderUsageBarHtml(m.eventCountsByCategory);
-    }
-
-    // Incremental non-destructive event tail patching
-    const catFilter = stream.wallCategoryFilter || 'all';
-    const filtered = (stream.displayEvents || [])
-      .filter((ev) => catFilter === 'all' || ev.category === catFilter)
-      .slice(-40);
-
-    if (rec.lastFilter !== catFilter) {
-      rec.lastFilter = catFilter;
-      rec.renderedKeys.clear();
-      r.tailFeed.innerHTML = '';
-    }
-
-    if (filtered.length === 0) {
-      if (!r.tailFeed.querySelector('.wall-tail-empty')) {
-        r.tailFeed.innerHTML = `<div class="wall-tail-empty">No events in this stream${catFilter !== 'all' ? ` for category "${escapeHtml(catFilter)}"` : ''} yet.</div>`;
-      }
-    } else {
-      const empty = r.tailFeed.querySelector('.wall-tail-empty');
-      if (empty) empty.remove();
-
-      const hadExisting = rec.renderedKeys.size > 0;
-      // Append oldest-to-newest by prepending at top so newest is always index 0
-      for (const ev of filtered) {
-        const key = `${ev.bridgeSeq}:${ev.sourceSeq}`;
-        if (rec.renderedKeys.has(key)) continue;
-        rec.renderedKeys.add(key);
-
-        const row = document.createElement('button');
-        row.type = 'button';
-        row.className = `wall-event-row${hadExisting ? ' tail-enter' : ''}`;
-        row.dataset.eventKey = key;
-        const firstPath = ev.affectedPaths?.[0] ? ` · ${ev.affectedPaths[0]}` : '';
-        row.innerHTML = `
-          <span class="wall-ev-time">${formatClockTime(ev.ingestedAt)}</span>
-          <span class="cat-dot cat-${escapeHtml(ev.category || 'workspace')}" aria-hidden="true"></span>
-          <span class="wall-ev-seq">#${ev.sourceSeq}</span>
-          <span class="wall-ev-body">
-            <code class="wall-ev-type">${escapeHtml(ev.type)}</code>
-            <span class="wall-ev-summary">${escapeHtml(ev.summary)}</span>
-            <span class="wall-ev-sub">${escapeHtml(ev.harness)}${escapeHtml(firstPath)} · ${formatBytes(ev.totalBytes)}</span>
-          </span>
-        `;
-        row.addEventListener('click', () => this.actions.onInspectStream(stream.repoId));
-        r.tailFeed.insertBefore(row, r.tailFeed.firstChild);
-      }
-
-      // Cap DOM rows to 40
-      while (r.tailFeed.children.length > 40) {
-        const last = r.tailFeed.lastElementChild;
-        if (last?.dataset.eventKey) rec.renderedKeys.delete(last.dataset.eventKey);
-        last?.remove();
-      }
-    }
-
-    if (!stream.paused && stream.lastArrivalSeq > rec.lastPulsedSeq && rec.lastPulsedSeq !== 0) {
+    // Highlight arrival pulse ONLY when FX toggle is ON (default OFF!)
+    if (
+      store.highlightEffectsEnabled &&
+      !stream.paused &&
+      stream.lastArrivalSeq > rec.lastPulsedSeq &&
+      rec.lastPulsedSeq !== 0
+    ) {
       rec.el.classList.remove('pulse-hit');
       void rec.el.offsetWidth;
       rec.el.classList.add('pulse-hit');
@@ -982,69 +753,42 @@ export class BridgeRenderer {
   }
 
   patchAllRollups(view) {
-    const kindLabel =
-      view.groupBy === 'tenant' ? 'TENANT CONTAINER' : view.groupBy === 'group' ? 'GROUP' : 'STREAM OWNER';
     for (const bucket of view.buckets) {
       const bRec = this.bucketCache.get(bucket.key);
       if (bRec) {
         const collapsed = bRec.refs.body.hidden;
-        this._patchBucketHeader(bRec, bucket, kindLabel, collapsed);
+        this._patchBucketHeader(bRec, bucket, collapsed);
       }
       if (Array.isArray(bucket.subgroups)) {
         for (const sg of bucket.subgroups) {
           const sgRec = this.subgroupCache.get(sg.groupId);
           if (sgRec) {
-            sgRec.refs.rollup.textContent = `${sg.rollup.streamCount} streams · ${sg.rollup.totalEvents.toLocaleString()} ev · ${sg.rollup.eventsPerMinute}/m · ${formatBytes(sg.rollup.totalBytes)}`;
+            sgRec.refs.rollup.textContent = `${sg.rollup.totalEvents} · ${sg.rollup.eventsPerMinute}/m · ${formatBytes(sg.rollup.totalBytes)}`;
           }
         }
       }
     }
   }
 
-  patchStreamEverywhere(stream, store, nowMs) {
-    const deckRec = this.deckStreamCache.get(stream.repoId);
-    if (deckRec && deckRec.el.isConnected) {
-      this._patchDeckStreamCard(deckRec, stream, store, nowMs);
-    }
-    const wallRec = this.wallStreamCache.get(stream.repoId);
-    if (wallRec && wallRec.el.isConnected) {
-      this._patchWallStreamCard(wallRec, stream, store, nowMs, false);
-    }
-    const pinRec = this.pinStreamCache.get(stream.repoId);
-    if (pinRec && pinRec.el.isConnected) {
-      this._patchWallStreamCard(pinRec, stream, store, nowMs, true);
+  patchStreamRowById(stream, store, nowMs) {
+    const rec = this.streamRowCache.get(stream.repoId);
+    if (rec && rec.el.isConnected) {
+      this._patchStreamMatrixRow(rec, stream, store, nowMs);
     }
   }
 
   patchRelativeClocks(store, nowMs) {
-    for (const [repoId, rec] of this.deckStreamCache.entries()) {
+    for (const [repoId, rec] of this.streamRowCache.entries()) {
       if (!rec.el.isConnected) continue;
       const stream = store.streamsById.get(repoId);
-      if (!stream) continue;
+      if (!stream || stream.paused) continue;
       const status = computeActivityStatus(stream.displayMetrics.lastActivityAt, nowMs);
-      rec.refs.relTime.textContent = formatRelativeTime(stream.displayMetrics.lastActivityAt, nowMs);
-      rec.refs.activityBadge.className = `activity-badge activity-${status}`;
-      rec.refs.activityBadge.textContent = status;
-    }
-    for (const [repoId, rec] of this.wallStreamCache.entries()) {
-      if (!rec.el.isConnected) continue;
-      const stream = store.streamsById.get(repoId);
-      if (!stream) continue;
-      const status = computeActivityStatus(stream.displayMetrics.lastActivityAt, nowMs);
-      rec.refs.statAge.textContent = formatRelativeTime(stream.displayMetrics.lastActivityAt, nowMs);
-      rec.refs.activityBadge.className = `activity-badge activity-${status}`;
-      rec.refs.activityBadge.textContent = status;
-      rec.refs.liveDot.className = `wall-live-dot status-${status}`;
-    }
-    for (const [repoId, rec] of this.pinStreamCache.entries()) {
-      if (!rec.el.isConnected) continue;
-      const stream = store.streamsById.get(repoId);
-      if (!stream) continue;
-      rec.refs.statAge.textContent = formatRelativeTime(stream.displayMetrics.lastActivityAt, nowMs);
+      rec.refs.ageMeta.textContent = formatRelativeTime(stream.displayMetrics.lastActivityAt, nowMs);
+      rec.refs.beacon.className = `beacon-dot status-${status}`;
     }
   }
 
-  // ---- Incremental Live SSE Wire ----
+  // ---- On-Demand Utility Blade: Live SSE Wire & Live Audit Journal ----
 
   renderWire(store, fullReset) {
     const pauseBtn = $('wire-pause-btn');
@@ -1053,7 +797,7 @@ export class BridgeRenderer {
 
     if (store.wirePaused) {
       const q = store.wirePausedQueue.length;
-      pauseBtn.textContent = q > 0 ? `Resume (+${q})` : 'Resume';
+      pauseBtn.textContent = q > 0 ? `+${q}` : 'Resume';
       pauseBtn.classList.add('is-active');
     } else {
       pauseBtn.textContent = 'Pause';
@@ -1061,9 +805,7 @@ export class BridgeRenderer {
     }
 
     const visible = store.wireFrames.filter((f) => store.wireFilter === 'all' || f.kind === store.wireFilter);
-    countLabel.textContent = store.wirePaused
-      ? `${visible.length} frames (${store.wirePausedQueue.length} queued)`
-      : `${visible.length} live frames`;
+    countLabel.textContent = `${visible.length} frames`;
 
     if (fullReset) {
       this.wireRenderedIds.clear();
@@ -1072,69 +814,48 @@ export class BridgeRenderer {
 
     if (visible.length === 0) {
       if (!list.querySelector('.wire-empty')) {
-        list.innerHTML = `<div class="empty-state wire-empty" style="border:0;">Listening for live SSE frames…</div>`;
+        list.innerHTML = `<div class="dash-empty wire-empty">Listening…</div>`;
       }
       return;
     }
     const empty = list.querySelector('.wire-empty');
     if (empty) empty.remove();
 
-    // Prepend newest frames incrementally (iterate oldest-to-newest of unseen items)
-    const unseen = [];
-    for (const frame of visible) {
-      if (!this.wireRenderedIds.has(frame.id)) {
-        unseen.push(frame);
-      }
-    }
+    const unseen = visible.filter((f) => !this.wireRenderedIds.has(f.id));
     for (let i = unseen.length - 1; i >= 0; i--) {
       const f = unseen[i];
       this.wireRenderedIds.add(f.id);
       const item = document.createElement('div');
-      item.className = `wire-item${f.repoId ? ' wire-item-clickable' : ''}${this.wireRenderedIds.size > 1 ? ' tail-enter' : ''}`;
+      const animate = store.highlightEffectsEnabled && this.wireRenderedIds.size > 1;
+      item.className = `wire-item${f.repoId ? ' wire-item-clickable' : ''}${animate ? ' tail-enter' : ''}`;
       item.dataset.frameId = f.id;
-      const catDot = f.category
-        ? `<span class="cat-dot cat-${escapeHtml(f.category)}" aria-hidden="true"></span>`
-        : `<span class="cat-dot cat-sync" aria-hidden="true"></span>`;
+      const catDot = `<span class="cat-dot cat-${escapeHtml(f.category || 'sync')}" aria-hidden="true"></span>`;
       item.innerHTML = `
         <div class="wire-top">
           <span class="wire-type-wrap">${catDot}<span class="wire-type">${escapeHtml(f.title)}</span></span>
           <span class="wire-seq">#${escapeHtml(f.seq)} · ${formatClockTime(f.timestamp)}</span>
         </div>
         <div class="wire-summary">${escapeHtml(f.summary)}</div>
-        <div class="wire-meta">
-          <span>${escapeHtml(f.scope)}</span>
-          <span>${escapeHtml(f.meta)}</span>
-        </div>
+        <div class="wire-meta"><span>${escapeHtml(f.scope)}</span><span>${escapeHtml(f.meta)}</span></div>
       `;
       if (f.repoId) {
-        item.tabIndex = 0;
-        item.setAttribute('role', 'button');
-        const jump = () => this.actions.onInspectStream(f.repoId);
-        item.addEventListener('click', jump);
-        item.addEventListener('keydown', (e) => {
-          if (e.key === 'Enter' || e.key === ' ') {
-            e.preventDefault();
-            jump();
-          }
-        });
+        item.addEventListener('click', () => this.actions.onInspectStream(f.repoId));
       }
       list.insertBefore(item, list.firstChild);
     }
 
-    while (list.children.length > 100) {
+    while (list.children.length > 90) {
       const last = list.lastElementChild;
       if (last?.dataset.frameId) this.wireRenderedIds.delete(last.dataset.frameId);
       last?.remove();
     }
   }
 
-  // ---- 100% SSE-Driven Live Hash-Chained Audit Journal ----
-
   renderAuditJournal(store, fullReset, nowMs) {
     const list = $('audit-event-list');
     const countMeta = $('audit-count-meta');
     if (countMeta) {
-      countMeta.textContent = `${store.auditEvents.length} live journal events · tip ${shortHash(store.bridgeHash, 10)}`;
+      countMeta.textContent = `${store.auditEvents.length} · ${shortHash(store.bridgeHash, 10)}`;
     }
 
     if (fullReset) {
@@ -1144,19 +865,14 @@ export class BridgeRenderer {
 
     if (store.auditEvents.length === 0) {
       if (!list.querySelector('.audit-empty')) {
-        list.innerHTML = `<div class="empty-state audit-empty" style="border:0;">Awaiting authorized journal events over SSE…</div>`;
+        list.innerHTML = `<div class="dash-empty audit-empty">Awaiting journal…</div>`;
       }
       return;
     }
     const empty = list.querySelector('.audit-empty');
     if (empty) empty.remove();
 
-    const unseen = [];
-    for (const ev of store.auditEvents) {
-      if (!this.auditRenderedSeqs.has(ev.globalSeq)) {
-        unseen.push(ev);
-      }
-    }
+    const unseen = store.auditEvents.filter((e) => !this.auditRenderedSeqs.has(e.globalSeq));
     for (let i = unseen.length - 1; i >= 0; i--) {
       const ev = unseen[i];
       this.auditRenderedSeqs.add(ev.globalSeq);
@@ -1166,17 +882,15 @@ export class BridgeRenderer {
       item.innerHTML = `
         <div class="wire-top">
           <span class="wire-type">${escapeHtml(ev.type)}</span>
-          <span class="wire-seq">seq #${ev.globalSeq}</span>
+          <span class="wire-seq">#${ev.globalSeq}</span>
         </div>
-        <div class="wire-summary">actor: <code>${escapeHtml(ev.actorId)}</code>${ev.repoId ? ` · repo: <code>${escapeHtml(ev.repoId)}</code>` : ''}</div>
+        <div class="wire-summary"><code>${escapeHtml(ev.actorId)}</code>${ev.repoId ? ` · <code>${escapeHtml(ev.repoId)}</code>` : ''}</div>
         <div class="wire-meta">
-          <span>sha256: ${escapeHtml(shortHash(ev.hash, 14))}</span>
+          <span>${escapeHtml(shortHash(ev.hash, 14))}</span>
           <span data-audit-ts="${escapeHtml(ev.timestamp)}">${formatRelativeTime(ev.timestamp, nowMs)}</span>
         </div>
       `;
-      if (ev.repoId) {
-        item.addEventListener('click', () => this.actions.onInspectStream(ev.repoId));
-      }
+      if (ev.repoId) item.addEventListener('click', () => this.actions.onInspectStream(ev.repoId));
       list.insertBefore(item, list.firstChild);
     }
 
@@ -1186,7 +900,6 @@ export class BridgeRenderer {
       last?.remove();
     }
 
-    // Smoothly refresh relative times without rebuilding nodes
     list.querySelectorAll('[data-audit-ts]').forEach((el) => {
       el.textContent = formatRelativeTime(el.dataset.auditTs, nowMs);
     });
@@ -1202,8 +915,8 @@ export class BridgeRenderer {
     banner.hidden = false;
     banner.className = `integrity-banner ${report.valid ? 'valid' : 'invalid'}`;
     banner.textContent = report.valid
-      ? `VERIFIED · ${report.totalEvents} events across ${report.segmentsChecked} segment(s) · tip ${shortHash(report.headHash, 14)}`
-      : `INTEGRITY ERROR · ${(report.errors || []).join('; ')}`;
+      ? `VERIFIED · ${report.totalEvents} ev · ${report.segmentsChecked} seg · ${shortHash(report.headHash, 14)}`
+      : `ERROR · ${(report.errors || []).join('; ')}`;
   }
 
   // ---- Non-Blocking Stream Inspector Drawer (Build-Once Shell + Incremental Patching) ----
@@ -1229,7 +942,7 @@ export class BridgeRenderer {
     if (!stream) {
       $('inspector-breadcrumb').textContent = 'Authorization Changed';
       $('inspector-title').textContent = 'Stream Unavailable';
-      $('inspector-body').innerHTML = `<p style="color:var(--text-muted)">You no longer have visibility into this repository under the active principal.</p>`;
+      $('inspector-body').innerHTML = `<p class="muted-note">No read visibility under active principal.</p>`;
       this.inspectorCache.repoId = null;
       this.inspectorCache.refs = null;
       return;
@@ -1257,54 +970,52 @@ export class BridgeRenderer {
     const canTransfer = Boolean(stream.effectiveAuthority?.canTransferOwnership);
 
     const catOptions = [
-      `<option value="all">All categories</option>`,
+      `<option value="all">All</option>`,
       ...CATEGORY_ORDER.map((c) => `<option value="${c}">${CATEGORY_LABELS[c]}</option>`)
     ].join('');
 
     body.innerHTML = `
       <div class="inspector-action-bar">
-        <span class="activity-badge" data-iref="statusBadge"></span>
-        <span class="paused-pill" data-iref="pausedPill" hidden></span>
-        <div style="margin-left:auto;display:flex;gap:0.4rem">
-          <button type="button" class="btn btn-xs btn-ghost" data-iref="pauseBtn">Pause Stream</button>
-          <button type="button" class="btn btn-xs btn-ghost" data-iref="pinBtn">Pin Stream</button>
+        <span class="mono-stat" data-iref="statusText"></span>
+        <div style="margin-left:auto;display:flex;gap:0.35rem">
+          <button type="button" class="btn btn-xs btn-ghost" data-iref="pauseBtn">Pause</button>
+          <button type="button" class="btn btn-xs btn-ghost" data-iref="focusBtn">Target</button>
         </div>
       </div>
 
-      <div class="inspector-section">
-        <h4>Live Growth &amp; Authority</h4>
+      <div class="inspector-block">
         <div class="inspector-grid">
-          <div class="mini-stat"><span>Total Events</span><strong data-iref="totalEvents">0</strong></div>
-          <div class="mini-stat"><span>Velocity</span><strong data-iref="velocity">0 ev/m</strong></div>
-          <div class="mini-stat"><span>Storage Growth</span><strong data-iref="storage">0 B</strong></div>
-          <div class="mini-stat"><span>Source Tip Seq</span><strong data-iref="tipSeq">#0</strong></div>
-          <div class="mini-stat"><span>Your Authority</span><strong data-iref="authority">—</strong></div>
-          <div class="mini-stat"><span>Hash Chain</span><strong data-iref="chain">—</strong></div>
+          <div class="mini-stat"><span>Events</span><strong data-iref="totalEvents">0</strong></div>
+          <div class="mini-stat"><span>Velocity</span><strong data-iref="velocity">0/m</strong></div>
+          <div class="mini-stat"><span>Footprint</span><strong data-iref="storage">0 B</strong></div>
+          <div class="mini-stat"><span>Tip Seq</span><strong data-iref="tipSeq">#0</strong></div>
+          <div class="mini-stat"><span>Authority</span><strong data-iref="authority">—</strong></div>
+          <div class="mini-stat"><span>Chain</span><strong data-iref="chain">—</strong></div>
         </div>
         <div data-iref="sparkline"></div>
         <div data-iref="usageBar"></div>
-        <div class="harness-row" data-iref="harnesses"></div>
+        <div class="harness-inline mono-stat" data-iref="harnesses"></div>
       </div>
 
-      <div class="inspector-section">
-        <div class="inspector-section-head">
-          <h4>Live Stream Event Tail (<span data-iref="tailCount">0</span>)</h4>
-          <select class="select-input select-xs" data-iref="catFilter" aria-label="Filter inspector events by category">${catOptions}</select>
+      <div class="inspector-block">
+        <div class="inspector-block-head">
+          <h4>Event Tail (<span data-iref="tailCount">0</span>)</h4>
+          <select class="select-input select-xs" data-iref="catFilter" aria-label="Filter category">${catOptions}</select>
         </div>
         <div class="inspector-tail-list" data-iref="tailList"></div>
       </div>
 
-      <div class="inspector-section">
-        <h4>Emit Number One Event (Live SSE Test)</h4>
+      <div class="inspector-block">
+        <h4>Emit Event</h4>
         ${
           canIngest
             ? `<form id="inspector-emit-form" class="inspector-form">
                 <div class="form-row">
                   <select name="type" class="select-input">
                     <option value="lesson.captured">lesson.captured</option>
+                    <option value="directive.issued">directive.issued</option>
                     <option value="fs.modified">fs.modified</option>
                     <option value="git.commit">git.commit</option>
-                    <option value="directive.issued">directive.issued</option>
                     <option value="chat.turn">chat.turn</option>
                     <option value="crew.consensus">crew.consensus</option>
                     <option value="exec.completed">exec.completed</option>
@@ -1312,71 +1023,66 @@ export class BridgeRenderer {
                   </select>
                   <input name="harness" class="text-input" value="antigravity" placeholder="harness" required />
                 </div>
-                <input name="summary" class="text-input" placeholder="Event summary (live SSE updates won't interrupt typing)…" required />
+                <input name="summary" class="text-input" placeholder="Event summary (preserved across live SSE updates)…" required />
                 <div class="inspector-feedback" data-iref="emitFeedback" hidden></div>
-                <button type="submit" class="btn btn-accent">Ingest to Stream (202 Accepted)</button>
+                <button type="submit" class="btn btn-accent">Ingest (202)</button>
               </form>`
-            : `<div class="muted-note">Read-only: ingesting events requires Collaborator, Repo Owner, Group Owner, or Tenant Owner authority.</div>`
+            : `<div class="muted-note">Read-only principal.</div>`
         }
       </div>
 
-      <div class="inspector-section">
-        <h4>Repository Roles (Owner &gt; Reader)</h4>
-        <div class="role-roster inspector-roster" data-iref="roleRoster"></div>
+      <div class="inspector-block">
+        <h4>Roles</h4>
+        <div class="sector-roles" data-iref="roleRoster"></div>
         ${
           canManage
-            ? `<form id="inspector-role-form" class="form-row" style="margin-top:0.4rem">
+            ? `<form id="inspector-role-form" class="form-row" style="margin-top:0.35rem">
                 <input name="principalId" class="text-input" placeholder="user:name" required />
-                <div style="display:flex;gap:0.35rem">
-                  <select name="role" class="select-input">
-                    <option value="reader">Reader</option>
-                    <option value="owner">Owner</option>
-                  </select>
+                <div style="display:flex;gap:0.3rem">
+                  <select name="role" class="select-input"><option value="reader">Reader</option><option value="owner">Owner</option></select>
                   <button type="submit" class="btn btn-subtle">Grant</button>
                 </div>
               </form>
               <div class="inspector-feedback" data-iref="roleFeedback" hidden></div>`
-            : `<div class="muted-note">Read-only: managing repository roles requires Repo Owner, Group Owner, or Tenant Owner authority.</div>`
+            : ''
         }
         ${
           canTransfer
-            ? `<form id="inspector-transfer-form" class="form-row" style="margin-top:0.5rem">
+            ? `<form id="inspector-transfer-form" class="form-row" style="margin-top:0.35rem">
                 <input name="newOwnerId" class="text-input" placeholder="Transfer owner to user:..." required />
-                <button type="submit" class="btn btn-ghost">Transfer Owner</button>
+                <button type="submit" class="btn btn-ghost">Transfer</button>
               </form>`
             : ''
         }
       </div>
     `;
 
+    const q = (k) => body.querySelector(`[data-iref="${k}"]`);
     const refs = {
-      statusBadge: body.querySelector('[data-iref="statusBadge"]'),
-      pausedPill: body.querySelector('[data-iref="pausedPill"]'),
-      pauseBtn: body.querySelector('[data-iref="pauseBtn"]'),
-      pinBtn: body.querySelector('[data-iref="pinBtn"]'),
-      totalEvents: body.querySelector('[data-iref="totalEvents"]'),
-      velocity: body.querySelector('[data-iref="velocity"]'),
-      storage: body.querySelector('[data-iref="storage"]'),
-      tipSeq: body.querySelector('[data-iref="tipSeq"]'),
-      authority: body.querySelector('[data-iref="authority"]'),
-      chain: body.querySelector('[data-iref="chain"]'),
-      sparkline: body.querySelector('[data-iref="sparkline"]'),
-      usageBar: body.querySelector('[data-iref="usageBar"]'),
-      harnesses: body.querySelector('[data-iref="harnesses"]'),
-      tailCount: body.querySelector('[data-iref="tailCount"]'),
-      catFilter: body.querySelector('[data-iref="catFilter"]'),
-      tailList: body.querySelector('[data-iref="tailList"]'),
-      roleRoster: body.querySelector('[data-iref="roleRoster"]'),
-      emitFeedback: body.querySelector('[data-iref="emitFeedback"]'),
-      roleFeedback: body.querySelector('[data-iref="roleFeedback"]')
+      statusText: q('statusText'),
+      pauseBtn: q('pauseBtn'),
+      focusBtn: q('focusBtn'),
+      totalEvents: q('totalEvents'),
+      velocity: q('velocity'),
+      storage: q('storage'),
+      tipSeq: q('tipSeq'),
+      authority: q('authority'),
+      chain: q('chain'),
+      sparkline: q('sparkline'),
+      usageBar: q('usageBar'),
+      harnesses: q('harnesses'),
+      tailCount: q('tailCount'),
+      catFilter: q('catFilter'),
+      tailList: q('tailList'),
+      roleRoster: q('roleRoster'),
+      emitFeedback: q('emitFeedback'),
+      roleFeedback: q('roleFeedback')
     };
 
     refs.pauseBtn.addEventListener('click', () => this.actions.onToggleStreamPause(stream.repoId));
-    refs.pinBtn.addEventListener('click', () => this.actions.onToggleStreamPin(stream.repoId));
+    refs.focusBtn.addEventListener('click', () => this.actions.onFocusStream(stream.repoId));
     refs.catFilter.value = store.inspectorCategoryFilter;
-    refs.catFilter.addEventListener('change', (e) => {
-      this.actions.onInspectorCategoryChange(e.target.value);
-    });
+    refs.catFilter.addEventListener('change', (e) => this.actions.onInspectorCategoryChange(e.target.value));
 
     const emitForm = body.querySelector('#inspector-emit-form');
     if (emitForm) {
@@ -1393,9 +1099,7 @@ export class BridgeRenderer {
           refs.emitFeedback.className = `inspector-feedback ${res.ok ? 'ok' : 'err'}`;
           refs.emitFeedback.textContent = res.message;
         }
-        if (res.ok) {
-          emitForm.querySelector('[name="summary"]').value = '';
-        }
+        if (res.ok) emitForm.querySelector('[name="summary"]').value = '';
       });
     }
 
@@ -1449,54 +1153,38 @@ export class BridgeRenderer {
     const m = stream.displayMetrics;
     const status = computeActivityStatus(m.lastActivityAt, nowMs);
 
-    $('inspector-breadcrumb').textContent =
-      `${stream.tenantName} / ${stream.groupName} · Owner: ${stream.ownerDisplayName}`;
+    $('inspector-breadcrumb').textContent = `${stream.tenantName} / ${stream.groupName} · ${stream.ownerDisplayName}`;
     $('inspector-title').textContent = stream.name;
 
-    refs.statusBadge.className = `activity-badge activity-${status}`;
-    refs.statusBadge.textContent = `${status} · ${formatRelativeTime(m.lastActivityAt, nowMs)}`;
-
-    if (stream.paused) {
-      const q = stream.pausedBuffer.length;
-      refs.pausedPill.hidden = false;
-      refs.pausedPill.textContent = q > 0 ? `PAUSED (+${q} queued)` : 'PAUSED';
-      refs.pauseBtn.textContent = q > 0 ? `Resume (+${q})` : 'Resume';
-      refs.pauseBtn.classList.add('is-active');
-    } else {
-      refs.pausedPill.hidden = true;
-      refs.pauseBtn.textContent = 'Pause Stream';
-      refs.pauseBtn.classList.remove('is-active');
-    }
-    refs.pinBtn.textContent = stream.pinned ? 'Pinned' : 'Pin Stream';
-    refs.pinBtn.classList.toggle('is-active', stream.pinned);
+    refs.statusText.textContent = stream.paused
+      ? `PAUSED (+${stream.pausedBuffer.length} queued)`
+      : `${status.toUpperCase()} · ${formatRelativeTime(m.lastActivityAt, nowMs)}`;
+    refs.pauseBtn.textContent = stream.paused ? `Resume (+${stream.pausedBuffer.length})` : 'Pause';
+    refs.pauseBtn.classList.toggle('is-active', stream.paused);
+    refs.focusBtn.classList.toggle('is-active', store.focusedRepoId === stream.repoId);
 
     refs.totalEvents.textContent = m.totalEvents.toLocaleString();
-    refs.velocity.textContent = `${m.eventsPerMinute} ev/m`;
+    refs.velocity.textContent = `${m.eventsPerMinute}/m`;
     refs.storage.textContent = formatBytes(m.totalBytes);
     refs.tipSeq.textContent = `#${m.lastSourceSeq}`;
     refs.authority.textContent = stream.effectiveAuthority?.highestRoleLabel || 'Reader';
     refs.chain.textContent = chainStatusLabel(m.chainIntegrity);
     refs.chain.className = `chain-${m.chainIntegrity}`;
 
-    const aligned = store.getAlignedSparklineSeries(stream, nowMs);
-    refs.sparkline.innerHTML = buildSparklineSvg(aligned, 'var(--accent-emerald)', 38);
+    const alignedBars = store.getAlignedTelemetryBars(stream, nowMs);
+    refs.sparkline.innerHTML = buildBiDirectionalBarSvg(alignedBars, 36);
     refs.usageBar.innerHTML = renderUsageBarHtml(m.eventCountsByCategory);
-
     const harnesses = Object.entries(m.harnesses || {}).sort((a, b) => b[1].count - a[1].count);
-    refs.harnesses.innerHTML =
-      harnesses.length > 0
-        ? harnesses
-            .map(([h, info]) => `<span class="harness-tag">${escapeHtml(h)} (${info.count})</span>`)
-            .join('')
-        : `<span class="harness-tag">no harnesses yet</span>`;
+    refs.harnesses.textContent = harnesses.length
+      ? harnesses.map(([h, i]) => `${h}:${i.count}`).join('  ')
+      : '—';
 
     const roleSig = JSON.stringify(stream.members || {});
     if (roleSig !== this.inspectorCache.lastRoleSig) {
       this.inspectorCache.lastRoleSig = roleSig;
-      refs.roleRoster.innerHTML = renderRoleRosterHtml(stream.members);
+      refs.roleRoster.innerHTML = renderCompactRoleGlyphsHtml(stream.members);
     }
 
-    // Incrementally patch event tail (preserves open <details> cards!)
     const catFilter = store.inspectorCategoryFilter || 'all';
     if (refs.catFilter.value !== catFilter) refs.catFilter.value = catFilter;
     if (this.inspectorCache.lastFilter !== catFilter) {
@@ -1512,7 +1200,7 @@ export class BridgeRenderer {
 
     if (filtered.length === 0) {
       if (!refs.tailList.querySelector('.tail-empty')) {
-        refs.tailList.innerHTML = `<div class="muted-note tail-empty">No events captured for this filter yet.</div>`;
+        refs.tailList.innerHTML = `<div class="muted-note tail-empty" style="padding:0.75rem">No events.</div>`;
       }
       return;
     }
@@ -1526,27 +1214,23 @@ export class BridgeRenderer {
       this.inspectorCache.renderedEventKeys.add(key);
 
       const det = document.createElement('details');
-      det.className = `inspector-event-card${hadExisting ? ' tail-enter' : ''}`;
+      const animate = store.highlightEffectsEnabled && hadExisting;
+      det.className = `inspector-event-card${animate ? ' tail-enter' : ''}`;
       det.dataset.eventKey = key;
-      const tagsHtml = (ev.tags || [])
-        .map((t) => `<span class="mini-tag">${escapeHtml(t)}</span>`)
-        .join('');
-      const pathsHtml = (ev.affectedPaths || [])
-        .map((p) => `<code>${escapeHtml(p)}</code>`)
-        .join(', ');
+      const pathsHtml = (ev.affectedPaths || []).map((p) => `<code>${escapeHtml(p)}</code>`).join(', ');
 
       det.innerHTML = `
         <summary class="inspector-event-summary">
           <div class="wire-top">
             <span class="wire-type-wrap">
-              <span class="cat-dot cat-${escapeHtml(ev.category || 'workspace')}" aria-hidden="true"></span>
+              <span class="cat-dot cat-${escapeHtml(ev.category || 'workspace')}"></span>
               <span class="wire-type">${escapeHtml(ev.type)}</span>
             </span>
-            <span class="wire-seq">src #${ev.sourceSeq} · ${formatBytes(ev.totalBytes)} · ${formatClockTime(ev.ingestedAt)}</span>
+            <span class="wire-seq">#${ev.sourceSeq} · ${formatBytes(ev.totalBytes)} · ${formatClockTime(ev.ingestedAt)}</span>
           </div>
           <div class="wire-summary">${escapeHtml(ev.summary)}</div>
           <div class="wire-meta">
-            <span>${escapeHtml(ev.harness)} · ${escapeHtml(ev.actor?.kind || 'n1')}:${escapeHtml(ev.actor?.id || '?')}</span>
+            <span>${escapeHtml(ev.harness)} · ${escapeHtml(ev.actor?.id || '?')}</span>
             <span class="chain-${escapeHtml(ev.chainStatus)}">${escapeHtml(shortHash(ev.sourceHash, 12))}</span>
           </div>
         </summary>
@@ -1555,10 +1239,8 @@ export class BridgeRenderer {
           <div class="detail-kv"><span>Session</span><code>${escapeHtml(ev.sessionId)}</code></div>
           <div class="detail-kv"><span>Source Hash</span><code>${escapeHtml(ev.sourceHash)}</code></div>
           <div class="detail-kv"><span>Prev Hash</span><code>${escapeHtml(ev.sourcePrevHash)}</code></div>
-          <div class="detail-kv"><span>Chain Check</span><code class="chain-${escapeHtml(ev.chainStatus)}">${escapeHtml(ev.chainStatus)}</code></div>
-          <div class="detail-kv"><span>Payload / Blobs</span><code>${formatBytes(ev.payloadBytes)} / ${ev.blobCount} (${formatBytes(ev.blobBytes)})</code></div>
-          ${pathsHtml ? `<div class="detail-kv"><span>Affected Paths</span><span>${pathsHtml}</span></div>` : ''}
-          ${tagsHtml ? `<div class="detail-tags">${tagsHtml}</div>` : ''}
+          <div class="detail-kv"><span>Chain</span><code class="chain-${escapeHtml(ev.chainStatus)}">${escapeHtml(ev.chainStatus)}</code></div>
+          ${pathsHtml ? `<div class="detail-kv"><span>Paths</span><span>${pathsHtml}</span></div>` : ''}
         </div>
       `;
       refs.tailList.insertBefore(det, refs.tailList.firstChild);
@@ -1571,7 +1253,7 @@ export class BridgeRenderer {
     }
   }
 
-  // ---- Signature-Checked Selector Updates (Zero Dropdown Clobbering!) ----
+  // ---- Signature-Checked Selector Sync ----
 
   _updateSelectIfChanged(id, optionsHtml, selectedValue) {
     const el = $(id);
@@ -1586,54 +1268,41 @@ export class BridgeRenderer {
   }
 
   syncSelectors(store) {
-    // 1. Principals switcher (populated purely from SSE snapshot!)
     const principals = Array.from(store.principalsById.values()).sort((a, b) =>
       a.principalId.localeCompare(b.principalId)
     );
     const principalOpts = [
-      `<option value="system:admin">System Admin (All Tenants)</option>`,
+      `<option value="system:admin">System Admin</option>`,
       ...principals.map((p) => {
-        const label = DEMO_ROLE_HINTS[p.principalId] || `${p.displayName} (${p.principalId})`;
+        const label = DEMO_ROLE_HINTS[p.principalId] || p.displayName;
         return `<option value="${escapeHtml(p.principalId)}">${escapeHtml(label)}</option>`;
       })
     ].join('');
     this._updateSelectIfChanged('principal-select', principalOpts, store.actor?.principalId);
 
-    // 2. Tenants
     const activeTenants = Array.from(store.tenantsById.values())
       .filter((t) => t.status === 'active')
       .sort((a, b) => a.name.localeCompare(b.name));
     const tenantOpts = activeTenants
-      .map((t) => `<option value="${escapeHtml(t.tenantId)}">${escapeHtml(t.name)} (${escapeHtml(t.slug)})</option>`)
+      .map((t) => `<option value="${escapeHtml(t.tenantId)}">${escapeHtml(t.name)}</option>`)
       .join('');
-    this._updateSelectIfChanged('filter-tenant', `<option value="">All Visible Tenants</option>${tenantOpts}`, store.tenantFilter);
+    this._updateSelectIfChanged('filter-tenant', `<option value="">All Tenants</option>${tenantOpts}`, store.tenantFilter);
     this._updateSelectIfChanged('cmd-group-tenant', `<option value="">Select Tenant…</option>${tenantOpts}`);
 
-    // 3. Groups (filter-group respects active tenantFilter!)
     const allActiveGroups = Array.from(store.groupsById.values())
       .filter((g) => g.status === 'active')
       .sort((a, b) => a.name.localeCompare(b.name));
-    const formatGroupOpt = (g) => {
+    const fmtG = (g) => {
       const tName = store.tenantsById.get(g.tenantId)?.name || g.tenantId;
       return `<option value="${escapeHtml(g.groupId)}">${escapeHtml(tName)} / ${escapeHtml(g.name)}</option>`;
     };
-    const filteredGroupOpts = allActiveGroups
-      .filter((g) => !store.tenantFilter || g.tenantId === store.tenantFilter)
-      .map(formatGroupOpt)
-      .join('');
-    const allGroupOpts = allActiveGroups.map(formatGroupOpt).join('');
-
-    this._updateSelectIfChanged('filter-group', `<option value="">All Visible Groups</option>${filteredGroupOpts}`, store.groupFilter);
+    const allGroupOpts = allActiveGroups.map(fmtG).join('');
     this._updateSelectIfChanged('cmd-repo-group', `<option value="">Select Group…</option>${allGroupOpts}`);
     this._updateSelectIfChanged('cmd-role-group', `<option value="">Select Group…</option>${allGroupOpts}`);
 
-    // 4. Repos
     const allStreams = Array.from(store.streamsById.values()).sort((a, b) => a.name.localeCompare(b.name));
     const repoOpts = allStreams
-      .map(
-        (s) =>
-          `<option value="${escapeHtml(s.repoId)}">${escapeHtml(s.tenantName)} / ${escapeHtml(s.groupName)} / ${escapeHtml(s.name)}</option>`
-      )
+      .map((s) => `<option value="${escapeHtml(s.repoId)}">${escapeHtml(s.tenantName)} / ${escapeHtml(s.name)}</option>`)
       .join('');
     this._updateSelectIfChanged('cmd-role-repo', `<option value="">Select Repo…</option>${repoOpts}`);
   }

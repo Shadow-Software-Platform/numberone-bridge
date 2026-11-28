@@ -3,386 +3,390 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Number One Bridge — Real-Time SSE Distributed Stream Control Plane</title>
+  <title>Number One Bridge — Cinematic SSE Stream HUD</title>
   <meta
     name="description"
-    content="Fully SSE-driven, non-blocking real-time control plane for distributed Number One streams — grouped by Tenant, Group, and Owner with hierarchical RBAC and cryptographic hash-chain telemetry."
+    content="Cinematic, 100% SSE-driven real-time streaming interface and collapsible Tenant telemetry dashboard for distributed Number One streams."
   />
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link
-    href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600&family=Newsreader:ital,opsz,wght@0,6..72,500;0,6..72,600;1,6..72,400&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap"
+    href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600&family=Newsreader:opsz,wght@6..72,500;6..72,600&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap"
     rel="stylesheet"
   />
   <link rel="stylesheet" href="/styles.css" />
 </head>
 <body>
-  <header class="topbar" id="topbar">
-    <div class="topbar-inner">
-      <div class="brand-cluster">
-        <div class="brand-mark" aria-hidden="true">N1</div>
-        <div class="brand-copy">
+  <div class="app-viewport" id="app-viewport">
+    <!-- Minimal Cinematic HUD Topbar -->
+    <header class="topbar" id="topbar">
+      <div class="topbar-inner">
+        <div class="brand-cluster">
+          <span class="brand-mark" aria-hidden="true">N1</span>
           <h1 class="brand-title">Number One Bridge</h1>
-          <p class="brand-subtitle">Distributed Stream Control Plane · 100% SSE-Driven</p>
         </div>
-      </div>
 
-      <button
-        type="button"
-        class="sse-status-strip"
-        id="sse-status-strip"
-        aria-expanded="false"
-        aria-controls="sse-diagnostics-panel"
-        title="Inspect live SSE transport telemetry & backpressure diagnostics"
-      >
-        <span class="status-dot" id="sse-dot"></span>
-        <span class="status-label" id="sse-state-label">Connecting SSE…</span>
-        <span class="status-sep" aria-hidden="true">·</span>
-        <span class="mono-stat" id="journal-seq-stat">seq #0</span>
-        <span class="status-sep" aria-hidden="true">·</span>
-        <span class="mono-stat" id="sse-fps-stat">0.0 f/s</span>
-        <span class="status-sep" aria-hidden="true">·</span>
-        <span class="mono-stat" id="loop-lag-stat">lag 0.0ms</span>
-        <span class="strip-caret" aria-hidden="true">▾</span>
-      </button>
-
-      <div class="topbar-controls">
-        <label class="control-group" id="principal-switcher-wrap" hidden>
-          <span class="control-label">Act As</span>
-          <select id="principal-select" class="select-input" aria-label="Switch authenticated principal">
-            <option value="system:admin">System Admin (All Tenants)</option>
-          </select>
-        </label>
-
-        <button type="button" id="auth-token-btn" class="btn btn-ghost" title="Configure API Bearer Token">
-          Token
+        <button
+          type="button"
+          class="sse-status-strip"
+          id="sse-status-strip"
+          aria-expanded="false"
+          aria-controls="sse-diagnostics-panel"
+          title="Toggle live SSE transport diagnostics"
+        >
+          <span class="status-dot" id="sse-dot"></span>
+          <span id="sse-state-label">SYNC</span>
+          <span class="sep" aria-hidden="true">·</span>
+          <span class="mono-stat" id="journal-seq-stat">#0</span>
+          <span class="sep" aria-hidden="true">·</span>
+          <span class="mono-stat" id="sse-fps-stat">0.0/s</span>
+          <span class="sep" aria-hidden="true">·</span>
+          <span class="mono-stat" id="loop-lag-stat">0.0ms</span>
         </button>
 
-        <div class="sim-controls" id="sim-controls" hidden>
-          <button type="button" id="sim-toggle-btn" class="btn btn-subtle" aria-pressed="false">Pause Feed</button>
-          <button type="button" id="sim-burst-btn" class="btn btn-accent">Burst +6</button>
-          <button type="button" id="sim-stress-btn" class="btn btn-ghost" title="Emit 24 rapid events across distributed streams to verify 60fps non-blocking SSE rendering">
-            +24
+        <div class="topbar-controls">
+          <label class="control-group" id="principal-switcher-wrap" hidden title="Switch authenticated principal">
+            <select id="principal-select" class="select-input select-hud" aria-label="Switch authenticated principal">
+              <option value="system:admin">System Admin</option>
+            </select>
+          </label>
+
+          <!-- New Event Highlight FX Toggle (Default OFF) -->
+          <button
+            type="button"
+            id="fx-toggle-btn"
+            class="btn btn-hud"
+            aria-pressed="false"
+            title="Enable or disable new event highlight effect (default off)"
+          >
+            <svg class="glyph glyph-xs" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" aria-hidden="true">
+              <circle cx="8" cy="8" r="2.1"/>
+              <path d="M8 2v2M8 12v2M2 8h2M12 8h2M3.8 3.8l1.4 1.4M10.8 10.8l1.4 1.4M12.2 3.8l-1.4 1.4M5.2 10.8l-1.4 1.4"/>
+            </svg>
+            <span id="fx-toggle-label" class="mono-stat">FX OFF</span>
           </button>
-        </div>
 
-        <button type="button" id="theme-toggle-btn" class="btn btn-ghost" aria-label="Toggle color theme">
-          Light
-        </button>
-      </div>
-    </div>
+          <div class="sim-controls" id="sim-controls" hidden>
+            <button type="button" id="sim-toggle-btn" class="icon-btn" aria-pressed="false" title="Pause or resume live feed">
+              <svg class="glyph glyph-sm" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true"><path d="M5.5 3.5v9M10.5 3.5v9"/></svg>
+            </button>
+            <button type="button" id="sim-burst-btn" class="btn btn-hud btn-accent-subtle mono-stat" title="Emit 6 simulated events across streams">+6</button>
+            <button type="button" id="sim-stress-btn" class="btn btn-hud mono-stat" title="Emit 24 rapid events across streams">+24</button>
+          </div>
 
-    <!-- Collapsible Live SSE Transport Diagnostics Strip -->
-    <div class="sse-diagnostics-panel" id="sse-diagnostics-panel" hidden>
-      <div class="sse-diagnostics-inner">
-        <div class="diag-cell">
-          <span class="diag-label">Transport</span>
-          <strong class="diag-val mono-stat" id="diag-state">CONNECTING</strong>
-        </div>
-        <div class="diag-cell">
-          <span class="diag-label">Last-Event-ID</span>
-          <strong class="diag-val mono-stat" id="diag-cursor">#0</strong>
-        </div>
-        <div class="diag-cell">
-          <span class="diag-label">SSE Frames</span>
-          <strong class="diag-val mono-stat" id="diag-frames">0 (0.0/s)</strong>
-        </div>
-        <div class="diag-cell">
-          <span class="diag-label">Client rAF Render</span>
-          <strong class="diag-val mono-stat" id="diag-raf">0.00 ms</strong>
-        </div>
-        <div class="diag-cell">
-          <span class="diag-label">Event Loop Lag</span>
-          <strong class="diag-val mono-stat" id="diag-lag">0.0 ms</strong>
-        </div>
-        <div class="diag-cell">
-          <span class="diag-label">SSE Clients</span>
-          <strong class="diag-val mono-stat" id="diag-clients">1</strong>
-        </div>
-        <div class="diag-cell">
-          <span class="diag-label">Backpressure</span>
-          <strong class="diag-val mono-stat" id="diag-dropped">0 dropped · 0 resync</strong>
-        </div>
-        <div class="diag-cell">
-          <span class="diag-label">Write Queue</span>
-          <strong class="diag-val mono-stat" id="diag-queue">0</strong>
-        </div>
-        <div class="diag-cell">
-          <span class="diag-label">Live Read Mode</span>
-          <strong class="diag-val mono-stat diag-good" id="diag-rest-reads">0 REST reads</strong>
-        </div>
-        <div class="diag-cell">
-          <span class="diag-label">Last Frame</span>
-          <strong class="diag-val mono-stat" id="diag-last-frame">awaiting</strong>
-        </div>
-        <div class="diag-actions">
-          <button type="button" id="diag-resync-btn" class="btn btn-xs btn-subtle">Force Resync</button>
+          <button type="button" id="auth-token-btn" class="icon-btn" title="Bearer Token Authentication" aria-label="Configure API Bearer Token">
+            <svg class="glyph glyph-sm" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <rect x="3.5" y="7" width="9" height="6.5" rx="1.2"/>
+              <path d="M5.5 7V5.2a2.5 2.5 0 0 1 5 0V7"/>
+            </svg>
+          </button>
+
+          <button type="button" id="theme-toggle-btn" class="icon-btn" aria-label="Toggle color theme" title="Toggle theme"></button>
         </div>
       </div>
-    </div>
-  </header>
 
-  <main class="shell">
+      <!-- Collapsible SSE Transport Diagnostics Bar -->
+      <div class="sse-diagnostics-panel" id="sse-diagnostics-panel" hidden>
+        <div class="sse-diagnostics-inner">
+          <div class="diag-cell"><span class="diag-label">SSE</span><strong class="diag-val mono-stat" id="diag-state">SYNC</strong></div>
+          <div class="diag-cell"><span class="diag-label">Cursor</span><strong class="diag-val mono-stat" id="diag-cursor">#0</strong></div>
+          <div class="diag-cell"><span class="diag-label">Frames</span><strong class="diag-val mono-stat" id="diag-frames">0</strong></div>
+          <div class="diag-cell"><span class="diag-label">rAF</span><strong class="diag-val mono-stat" id="diag-raf">0.00 ms</strong></div>
+          <div class="diag-cell"><span class="diag-label">Lag</span><strong class="diag-val mono-stat" id="diag-lag">0.0 ms</strong></div>
+          <div class="diag-cell"><span class="diag-label">Clients</span><strong class="diag-val mono-stat" id="diag-clients">1</strong></div>
+          <div class="diag-cell"><span class="diag-label">Queue</span><strong class="diag-val mono-stat" id="diag-queue">0</strong></div>
+          <div class="diag-cell"><span class="diag-label">Backpressure</span><strong class="diag-val mono-stat" id="diag-dropped">0 drop · 0 sync</strong></div>
+          <div class="diag-cell"><span class="diag-label">Reads</span><strong class="diag-val mono-stat diag-good" id="diag-rest-reads">0 REST</strong></div>
+          <div class="diag-cell"><span class="diag-label">Last</span><strong class="diag-val mono-stat" id="diag-last-frame">—</strong></div>
+          <button type="button" id="diag-resync-btn" class="btn btn-xs btn-hud" style="margin-left:auto">Resync</button>
+        </div>
+      </div>
+    </header>
+
     <!-- Auth Required Notice (Production Token-Only Mode) -->
-    <section class="auth-banner" id="auth-required-banner" hidden role="alert">
-      <div class="auth-banner-copy">
-        <strong>Authentication Required</strong>
-        <span id="auth-banner-msg">Provide an API or Admin Bearer token to open the live SSE stream.</span>
-      </div>
-      <button type="button" id="auth-banner-open-btn" class="btn btn-accent">Configure Token</button>
-    </section>
+    <div class="auth-banner" id="auth-required-banner" hidden role="alert">
+      <span id="auth-banner-msg">Bearer token required for SSE connection.</span>
+      <button type="button" id="auth-banner-open-btn" class="btn btn-xs btn-accent">Set Token</button>
+    </div>
 
-    <!-- Summary Telemetry Bar -->
-    <section class="telemetry-bar" aria-label="Aggregated stream telemetry">
-      <div class="metric-tile">
-        <span class="metric-label">Distributed Streams</span>
-        <div class="metric-value-row">
-          <strong class="metric-value" id="stat-streams">0</strong>
-          <span class="metric-meta" id="stat-hot-streams">0 hot · 0 active</span>
-        </div>
-      </div>
-      <div class="metric-tile">
-        <span class="metric-label">Total Ingested Events</span>
-        <div class="metric-value-row">
-          <strong class="metric-value" id="stat-events">0</strong>
-          <span class="metric-meta" id="stat-velocity">0 ev/min</span>
-        </div>
-      </div>
-      <div class="metric-tile">
-        <span class="metric-label">Stream Growth Footprint</span>
-        <div class="metric-value-row">
-          <strong class="metric-value" id="stat-bytes">0 B</strong>
-          <span class="metric-meta" id="stat-bytes-rate">0 B/min</span>
-        </div>
-      </div>
-      <div class="metric-tile">
-        <span class="metric-label">Topology &amp; Integrity</span>
-        <div class="metric-value-row">
-          <strong class="metric-value" id="stat-topology">0T / 0G / 0O</strong>
-          <span class="metric-meta" id="stat-verified">100% chain verified</span>
-        </div>
-      </div>
-      <div class="metric-tile metric-tile-spark">
-        <span class="metric-label">Global Growth Pulse (4m)</span>
-        <div class="global-sparkline-wrap" id="global-sparkline"></div>
-      </div>
-    </section>
+    <!-- UPPER HALF: Karen-Inspired Cinematic Optical Stream Stage -->
+    <section class="karen-stage" id="karen-stage" aria-label="Real-time optical stream visualization">
+      <span class="hud-corner tl" aria-hidden="true"></span>
+      <span class="hud-corner tr" aria-hidden="true"></span>
+      <span class="hud-corner bl" aria-hidden="true"></span>
+      <span class="hud-corner br" aria-hidden="true"></span>
 
-    <!-- Instant Client-Side Perspective, View Mode & Filter Toolbar (0ms, zero SSE reconnects) -->
-    <section class="toolbar" aria-label="View mode, grouping, and instant stream filters">
-      <div class="toolbar-left">
-        <div class="segmented-control" id="view-mode-control" role="tablist" aria-label="Workspace view mode">
-          <button
-            type="button"
-            class="seg-btn active"
-            data-viewmode="deck"
-            role="tab"
-            aria-selected="true"
-            id="tab-view-deck"
-          >
-            Grouped Deck
-          </button>
-          <button
-            type="button"
-            class="seg-btn"
-            data-viewmode="wall"
-            role="tab"
-            aria-selected="false"
-            id="tab-view-wall"
-          >
-            Live Stream Wall
-          </button>
-        </div>
-
-        <div class="segmented-control" id="groupby-control" role="tablist" aria-label="Group streams by">
-          <button type="button" class="seg-btn active" data-groupby="tenant" role="tab" aria-selected="true" id="tab-group-tenant">
-            By Tenant
-          </button>
-          <button type="button" class="seg-btn" data-groupby="group" role="tab" aria-selected="false" id="tab-group-group">
-            By Group
-          </button>
-          <button type="button" class="seg-btn" data-groupby="owner" role="tab" aria-selected="false" id="tab-group-owner">
-            By Owner
-          </button>
-        </div>
-      </div>
-
-      <div class="filter-bar">
-        <select id="filter-tenant" class="select-input" aria-label="Filter by tenant">
-          <option value="">All Visible Tenants</option>
-        </select>
-        <select id="filter-group" class="select-input" aria-label="Filter by group">
-          <option value="">All Visible Groups</option>
-        </select>
-        <select id="filter-status" class="select-input" aria-label="Filter by activity status">
-          <option value="all">All Status</option>
-          <option value="hot">Hot (≤30s)</option>
-          <option value="active">Active (≤5m)</option>
-          <option value="idle">Idle / Dormant</option>
-          <option value="pinned">Pinned Only</option>
-        </select>
-        <select id="filter-sort" class="select-input" aria-label="Stream sort order">
-          <option value="stable">Sort: Stable</option>
-          <option value="velocity">Sort: Velocity</option>
-          <option value="recent">Sort: Latest</option>
-          <option value="events">Sort: Volume</option>
-        </select>
-        <input
-          type="search"
-          id="filter-search"
-          class="text-input"
-          placeholder="Instant filter: stream, owner, harness, tag…"
-          aria-label="Search streams"
-        />
-      </div>
-    </section>
-
-    <!-- Pinned Distributed Streams Side-by-Side Live Strip -->
-    <section class="pinned-strip-section" id="pinned-strip-section" hidden aria-label="Pinned live streams">
-      <div class="pinned-strip-head">
-        <div class="pinned-strip-title">
-          <span>Pinned Live Streams</span>
-          <span class="mono-stat pinned-badge" id="pinned-count-badge">0 pinned</span>
-        </div>
-        <button type="button" id="pinned-clear-btn" class="btn btn-xs btn-ghost">Unpin All</button>
-      </div>
-      <div class="pinned-strip-grid" id="pinned-strip-grid"></div>
-    </section>
-
-    <!-- Main Split Workspace -->
-    <div class="workspace-grid">
-      <!-- Primary Column: Keyed Non-Blocking Distributed Stream Deck / Live Wall -->
-      <section class="primary-pane" aria-label="Distributed Number One streams">
-        <div id="buckets-container" class="buckets-stack">
-          <div class="empty-state">Connecting to Number One Bridge SSE stream…</div>
-        </div>
-      </section>
-
-      <!-- Secondary Rail: Live SSE Wire, Event-Sourced Governance, Live Hash-Chained Audit -->
-      <aside class="rail-pane" aria-label="Live telemetry and governance">
-        <nav class="rail-tabs" role="tablist">
-          <button type="button" class="rail-tab active" data-rail="wire" role="tab" aria-selected="true" id="rail-tab-wire">
-            Live SSE Wire
-          </button>
-          <button type="button" class="rail-tab" data-rail="governance" role="tab" aria-selected="false" id="rail-tab-governance">
-            Topology &amp; RBAC
-          </button>
-          <button type="button" class="rail-tab" data-rail="audit" role="tab" aria-selected="false" id="rail-tab-audit">
-            Live Journal
-          </button>
-        </nav>
-
-        <!-- Rail Panel 1: Live SSE Wire -->
-        <div class="rail-panel active" id="rail-panel-wire">
-          <div class="rail-subbar">
-            <span class="subbar-meta" id="wire-count-label">0 live frames</span>
-            <div class="subbar-actions">
-              <select id="wire-filter-select" class="select-input select-xs" aria-label="Filter SSE frame type">
-                <option value="all">All</option>
-                <option value="growth">Streams</option>
-                <option value="topology">Topology</option>
-                <option value="system">System</option>
-              </select>
-              <button type="button" id="wire-pause-btn" class="btn btn-xs btn-ghost">Pause</button>
-              <button type="button" id="wire-clear-btn" class="btn btn-xs btn-ghost">Clear</button>
-            </div>
+      <!-- Left Peripheral Telemetry Wing -->
+      <aside class="hud-wing hud-wing-left" id="hud-left-wing" aria-label="Global stream telemetry">
+        <div class="hud-ring-cluster">
+          <svg class="hud-ring-svg" viewBox="0 0 64 64" aria-hidden="true">
+            <circle cx="32" cy="32" r="26" class="ring-track" />
+            <circle cx="32" cy="32" r="26" class="ring-verify" id="hud-ring-verify" />
+            <circle cx="32" cy="32" r="19" class="ring-track" />
+            <circle cx="32" cy="32" r="19" class="ring-hot" id="hud-ring-hot" />
+          </svg>
+          <div class="hud-ring-readout">
+            <strong class="mono-stat" id="hud-ring-pct">100%</strong>
+            <span class="mono-stat" id="hud-hot-count" title="Hot / Total streams">0/0</span>
           </div>
-          <div id="sse-wire-list" class="wire-list"></div>
         </div>
 
-        <!-- Rail Panel 2: Event-Sourced Commands & RBAC -->
-        <div class="rail-panel" id="rail-panel-governance">
-          <div class="rbac-legend">
-            <div class="legend-title">Authority Precedence</div>
-            <p class="legend-line"><strong>Tenant:</strong> Owner &gt; Member</p>
-            <p class="legend-line"><strong>Group:</strong> Group Owner &gt; Collaborator &gt; Reader</p>
-            <p class="legend-line"><strong>Repo:</strong> Owner &gt; Reader</p>
+        <div class="hud-kv-stack mono-stat">
+          <div class="hud-kv" title="Velocity & total events">
+            <span class="hud-k">
+              <svg class="glyph glyph-2xs" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><path d="M9 1.5L3.8 8.8H8L7 14.5l5.2-7.3H8l1-5.7z"/></svg>
+              VEL
+            </span>
+            <strong id="hud-velocity">0/m</strong>
           </div>
-
-          <div class="cmd-feedback" id="cmd-feedback" hidden></div>
-
-          <form id="form-create-tenant" class="cmd-form">
-            <h3 class="cmd-heading">Create Tenant</h3>
-            <div class="form-row">
-              <input name="name" class="text-input" placeholder="Tenant name (e.g. Acme Cloud)" required />
-              <input name="slug" class="text-input" placeholder="slug (e.g. acme-cloud)" required />
-            </div>
-            <input name="description" class="text-input" placeholder="Description (optional)" />
-            <button type="submit" class="btn btn-accent btn-full">Append tenant.created</button>
-          </form>
-
-          <form id="form-create-group" class="cmd-form">
-            <h3 class="cmd-heading">Create Group inside Tenant</h3>
-            <select name="tenantId" id="cmd-group-tenant" class="select-input" required>
-              <option value="">Select Tenant…</option>
-            </select>
-            <div class="form-row">
-              <input name="name" class="text-input" placeholder="Group name" required />
-              <input name="slug" class="text-input" placeholder="group-slug" required />
-            </div>
-            <input name="ownerId" class="text-input" placeholder="Group Owner ID (optional, defaults to you)" />
-            <button type="submit" class="btn btn-accent btn-full">Append group.created</button>
-          </form>
-
-          <form id="form-register-repo" class="cmd-form">
-            <h3 class="cmd-heading">Register Repo Stream</h3>
-            <select name="groupId" id="cmd-repo-group" class="select-input" required>
-              <option value="">Select Group…</option>
-            </select>
-            <div class="form-row">
-              <input name="name" class="text-input" placeholder="Repo name" required />
-              <input name="slug" class="text-input" placeholder="repo-slug" required />
-            </div>
-            <input name="ownerId" class="text-input" placeholder="Repo Owner ID (optional, defaults to you)" />
-            <button type="submit" class="btn btn-accent btn-full">Append repo.registered</button>
-          </form>
-
-          <form id="form-grant-group-role" class="cmd-form">
-            <h3 class="cmd-heading">Grant Group Role</h3>
-            <select name="groupId" id="cmd-role-group" class="select-input" required>
-              <option value="">Select Group…</option>
-            </select>
-            <div class="form-row">
-              <input name="principalId" class="text-input" placeholder="user:alex" required />
-              <select name="role" class="select-input" required>
-                <option value="group_owner">Group Owner</option>
-                <option value="collaborator">Collaborator</option>
-                <option value="reader">Reader</option>
-              </select>
-            </div>
-            <button type="submit" class="btn btn-subtle btn-full">Append group.role.granted</button>
-          </form>
-
-          <form id="form-grant-repo-role" class="cmd-form">
-            <h3 class="cmd-heading">Grant Repo Role</h3>
-            <select name="repoId" id="cmd-role-repo" class="select-input" required>
-              <option value="">Select Repo…</option>
-            </select>
-            <div class="form-row">
-              <input name="principalId" class="text-input" placeholder="user:alex" required />
-              <select name="role" class="select-input" required>
-                <option value="owner">Owner</option>
-                <option value="reader">Reader</option>
-              </select>
-            </div>
-            <button type="submit" class="btn btn-subtle btn-full">Append repo.role.granted</button>
-          </form>
+          <div class="hud-kv" title="Total ingested events">
+            <span class="hud-k">EV</span>
+            <span id="hud-total-events">0</span>
+          </div>
+          <div class="hud-kv" title="Stream footprint & growth rate">
+            <span class="hud-k">MEM</span>
+            <strong id="hud-bytes">0 B</strong>
+          </div>
+          <div class="hud-kv" title="Bytes per minute">
+            <span class="hud-k">RATE</span>
+            <span id="hud-bytes-rate">0 B/m</span>
+          </div>
+          <div class="hud-kv" title="Mean event ingest latency (downwards red bars)">
+            <span class="hud-k">LAT</span>
+            <span id="hud-latency" class="hud-lat-val">0ms</span>
+          </div>
+          <div class="hud-kv" title="Tenants · Groups · Owners">
+            <span class="hud-k">NET</span>
+            <span id="hud-topology">0T·0G·0O</span>
+          </div>
         </div>
 
-        <!-- Rail Panel 3: 100% SSE-Driven Live Event Journal & Chain Verification -->
-        <div class="rail-panel" id="rail-panel-audit">
-          <div class="rail-subbar">
-            <span class="subbar-meta" id="audit-count-meta">SHA-256 Live Journal</span>
-            <div class="subbar-actions">
-              <button type="button" id="verify-chain-btn" class="btn btn-xs btn-accent">Verify Chain</button>
-            </div>
-          </div>
-          <div id="integrity-banner" class="integrity-banner" hidden></div>
-          <div id="audit-event-list" class="wire-list"></div>
+        <div class="hud-section-mini">
+          <div class="hud-mini-title">HARNESS</div>
+          <div id="hud-harnesses-list" class="hud-bars"></div>
         </div>
       </aside>
+
+      <!-- Center Widescreen Flowing Stream Canvas -->
+      <div class="karen-canvas-wrap" id="karen-canvas-wrap">
+        <div class="karen-legend mono-stat" aria-hidden="true">
+          <span title="Upwards vertical green bar = event size (bytes)"><i class="leg-vbar leg-vbar-up"></i>SIZE</span>
+          <span title="Downwards vertical red bar = ingest latency (ms)"><i class="leg-vbar leg-vbar-down"></i>LAT</span>
+          <span class="leg-sep">|</span>
+          <span title="Authority / Directive"><i class="leg-sym leg-auth">◆</i>DIR</span>
+          <span title="Memory / Lesson"><i class="leg-sym leg-mem">✦</i>LSN</span>
+          <span title="Bridge Crew"><i class="leg-sym leg-crew">⬡</i>CRW</span>
+          <span title="Officer KPI"><i class="leg-sym leg-kpi">◎</i>KPI</span>
+          <span title="Issue / Alert"><i class="leg-sym leg-iss">▲</i>ISS</span>
+          <span title="Git"><i class="leg-sym leg-git">●</i>GIT</span>
+          <span title="Filesystem"><i class="leg-sym leg-fs">▪</i>FS</span>
+        </div>
+        <canvas id="karen-stream-canvas" aria-label="Distributed Number One streams optical timeline"></canvas>
+      </div>
+
+      <!-- Right Peripheral Telemetry Wing -->
+      <aside class="hud-wing hud-wing-right" id="hud-right-wing" aria-label="Point of interest and spectral telemetry">
+        <div class="hud-poi-panel" id="hud-poi-panel">
+          <div class="poi-empty">Hover or click any point on a stream</div>
+        </div>
+
+        <div class="hud-intel-strip mono-stat" aria-label="Aggregated intelligence counts">
+          <span class="intel-cell" title="Lessons captured">
+            <svg class="glyph glyph-2xs" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true"><path d="M8 1.8l1.6 4.6L14.2 8l-4.6 1.6L8 14.2l-1.6-4.6L1.8 8l4.6-1.6L8 1.8z"/></svg>
+            <strong id="hud-intel-lessons">0</strong>
+          </span>
+          <span class="intel-cell" title="Directives issued">
+            <svg class="glyph glyph-2xs" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true"><path d="M8 2l5.5 6L8 14 2.5 8 8 2z"/></svg>
+            <strong id="hud-intel-directives">0</strong>
+          </span>
+          <span class="intel-cell" title="Crew activity">
+            <svg class="glyph glyph-2xs" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true"><path d="M8 1.8l5.2 3v6.4L8 14.2l-5.2-3V4.8L8 1.8z"/></svg>
+            <strong id="hud-intel-crew">0</strong>
+          </span>
+          <span class="intel-cell" title="Open issues">
+            <svg class="glyph glyph-2xs" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true"><path d="M8 2.2L14 13H2L8 2.2z"/></svg>
+            <strong id="hud-intel-issues">0</strong>
+          </span>
+          <span class="intel-cell" title="Crashes">
+            <svg class="glyph glyph-2xs" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true"><path d="M9 1.5L3.8 8.8H8L7 14.5l5.2-7.3H8l1-5.7z"/></svg>
+            <strong id="hud-intel-crashes">0</strong>
+          </span>
+        </div>
+
+        <div class="hud-section-mini">
+          <div class="hud-mini-title">SPECTRUM</div>
+          <div id="hud-category-bars" class="hud-bars"></div>
+        </div>
+      </aside>
+    </section>
+
+    <!-- LOWER HALF: Collapsible Glyph-First Tenant Dashboard -->
+    <section class="tenant-dashboard" id="tenant-dashboard-section" aria-label="Collapsible Tenant Dashboard">
+      <div class="dashboard-bar" id="dashboard-bar">
+        <div class="dash-bar-left">
+          <button
+            type="button"
+            id="dashboard-collapse-btn"
+            class="dash-collapse-btn"
+            aria-expanded="true"
+            aria-controls="tenant-dashboard-body"
+            title="Collapse or expand Tenant dashboard"
+          >
+            <span id="dashboard-collapse-icon"></span>
+            <span class="dash-bar-title">TENANT DASHBOARD</span>
+            <span class="mono-stat dash-scope-meta" id="dash-scope-meta">0T · 0G · 0S</span>
+          </button>
+
+          <div class="hairline-tabs" role="tablist" aria-label="Group perspective">
+            <button type="button" class="htab active" data-groupby="tenant" role="tab" aria-selected="true" id="tab-group-tenant">Tenant</button>
+            <button type="button" class="htab" data-groupby="group" role="tab" aria-selected="false" id="tab-group-group">Group</button>
+            <button type="button" class="htab" data-groupby="owner" role="tab" aria-selected="false" id="tab-group-owner">Owner</button>
+          </div>
+        </div>
+
+        <div class="dash-bar-right">
+          <select id="filter-tenant" class="select-input select-hud" aria-label="Filter by tenant">
+            <option value="">All Tenants</option>
+          </select>
+          <select id="filter-status" class="select-input select-hud" aria-label="Filter by status">
+            <option value="all">All</option>
+            <option value="hot">Hot</option>
+            <option value="active">Active</option>
+            <option value="idle">Idle</option>
+          </select>
+          <input
+            type="search"
+            id="filter-search"
+            class="text-input text-hud"
+            placeholder="Filter…"
+            aria-label="Filter streams"
+          />
+
+          <span class="bar-divider" aria-hidden="true"></span>
+
+          <button type="button" class="btn btn-hud" data-blade-toggle="wire" aria-pressed="false" id="btn-blade-wire" title="Toggle Live SSE Wire">
+            <svg class="glyph glyph-xs" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M1.5 8h3l1.7-4 2.4 8 1.8-4h4.1"/></svg>
+            <span class="mono-stat" id="blade-wire-badge">0</span>
+          </button>
+          <button type="button" class="btn btn-hud" data-blade-toggle="governance" aria-pressed="false" id="btn-blade-rbac" title="Topology & RBAC Commands">
+            <svg class="glyph glyph-xs" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2.5 11.5L1.5 4.5l3.5 2.5L8 3l3 4 3.5-2.5-1 7H2.5z"/></svg>
+            <span>RBAC</span>
+          </button>
+          <button type="button" class="btn btn-hud" data-blade-toggle="audit" aria-pressed="false" id="btn-blade-audit" title="Live Hash-Chained Journal & Verify">
+            <svg class="glyph glyph-xs" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 1.5l5 2v4c0 3.2-2.1 5.6-5 7-2.9-1.4-5-3.8-5-7v-4l5-2z"/><path d="M5.7 8l1.6 1.6 3-3.2"/></svg>
+            <span>Chain</span>
+          </button>
+        </div>
+      </div>
+
+      <div class="tenant-dashboard-body" id="tenant-dashboard-body">
+        <div id="buckets-container" class="tenant-matrix"></div>
+      </div>
+    </section>
+  </div>
+
+  <!-- On-Demand Slide-Over Utility Blade (Wire / RBAC / Journal) -->
+  <aside class="utility-blade" id="utility-blade" aria-label="Telemetry and governance panel" hidden>
+    <div class="blade-header">
+      <div class="blade-tabs" role="tablist" aria-label="Utility panel views">
+        <button type="button" class="htab" data-blade-tab="wire" role="tab" aria-selected="false" id="blade-tab-wire">Wire</button>
+        <button type="button" class="htab" data-blade-tab="governance" role="tab" aria-selected="false" id="blade-tab-rbac">RBAC</button>
+        <button type="button" class="htab" data-blade-tab="audit" role="tab" aria-selected="false" id="blade-tab-audit">Chain</button>
+      </div>
+      <button type="button" id="blade-close-btn" class="icon-btn" aria-label="Close panel">
+        <svg class="glyph glyph-sm" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true"><path d="M4 4l8 8M12 4l-8 8"/></svg>
+      </button>
     </div>
-  </main>
+
+    <div class="rail-panel" id="rail-panel-wire">
+      <div class="rail-subbar">
+        <span class="subbar-meta" id="wire-count-label">0 frames</span>
+        <div class="subbar-actions">
+          <select id="wire-filter-select" class="select-input select-xs" aria-label="Filter frame type">
+            <option value="all">All</option>
+            <option value="growth">Streams</option>
+            <option value="topology">Topology</option>
+            <option value="system">System</option>
+          </select>
+          <button type="button" id="wire-pause-btn" class="btn btn-xs btn-ghost">Pause</button>
+          <button type="button" id="wire-clear-btn" class="btn btn-xs btn-ghost">Clear</button>
+        </div>
+      </div>
+      <div id="sse-wire-list" class="wire-list"></div>
+    </div>
+
+    <div class="rail-panel" id="rail-panel-governance">
+      <div class="cmd-feedback" id="cmd-feedback" hidden></div>
+
+      <form id="form-create-tenant" class="cmd-form">
+        <h3 class="cmd-heading">Create Tenant</h3>
+        <div class="form-row">
+          <input name="name" class="text-input" placeholder="Tenant name" required />
+          <input name="slug" class="text-input" placeholder="slug" required />
+        </div>
+        <input name="description" class="text-input" placeholder="Description (optional)" />
+        <button type="submit" class="btn btn-accent btn-full">tenant.created</button>
+      </form>
+
+      <form id="form-create-group" class="cmd-form">
+        <h3 class="cmd-heading">Create Group</h3>
+        <select name="tenantId" id="cmd-group-tenant" class="select-input" required><option value="">Select Tenant…</option></select>
+        <div class="form-row">
+          <input name="name" class="text-input" placeholder="Group name" required />
+          <input name="slug" class="text-input" placeholder="group-slug" required />
+        </div>
+        <input name="ownerId" class="text-input" placeholder="Owner ID (optional)" />
+        <button type="submit" class="btn btn-accent btn-full">group.created</button>
+      </form>
+
+      <form id="form-register-repo" class="cmd-form">
+        <h3 class="cmd-heading">Register Stream</h3>
+        <select name="groupId" id="cmd-repo-group" class="select-input" required><option value="">Select Group…</option></select>
+        <div class="form-row">
+          <input name="name" class="text-input" placeholder="Repo name" required />
+          <input name="slug" class="text-input" placeholder="repo-slug" required />
+        </div>
+        <input name="ownerId" class="text-input" placeholder="Owner ID (optional)" />
+        <button type="submit" class="btn btn-accent btn-full">repo.registered</button>
+      </form>
+
+      <form id="form-grant-group-role" class="cmd-form">
+        <h3 class="cmd-heading">Grant Group Role</h3>
+        <select name="groupId" id="cmd-role-group" class="select-input" required><option value="">Select Group…</option></select>
+        <div class="form-row">
+          <input name="principalId" class="text-input" placeholder="user:alex" required />
+          <select name="role" class="select-input" required>
+            <option value="group_owner">Group Owner</option>
+            <option value="collaborator">Collaborator</option>
+            <option value="reader">Reader</option>
+          </select>
+        </div>
+        <button type="submit" class="btn btn-subtle btn-full">group.role.granted</button>
+      </form>
+
+      <form id="form-grant-repo-role" class="cmd-form">
+        <h3 class="cmd-heading">Grant Repo Role</h3>
+        <select name="repoId" id="cmd-role-repo" class="select-input" required><option value="">Select Repo…</option></select>
+        <div class="form-row">
+          <input name="principalId" class="text-input" placeholder="user:alex" required />
+          <select name="role" class="select-input" required>
+            <option value="owner">Owner</option>
+            <option value="reader">Reader</option>
+          </select>
+        </div>
+        <button type="submit" class="btn btn-subtle btn-full">repo.role.granted</button>
+      </form>
+    </div>
+
+    <div class="rail-panel" id="rail-panel-audit">
+      <div class="rail-subbar">
+        <span class="subbar-meta" id="audit-count-meta">SHA-256 Journal</span>
+        <button type="button" id="verify-chain-btn" class="btn btn-xs btn-accent">Verify</button>
+      </div>
+      <div id="integrity-banner" class="integrity-banner" hidden></div>
+      <div id="audit-event-list" class="wire-list"></div>
+    </div>
+  </aside>
 
   <!-- Non-Blocking Stream Inspector Drawer -->
   <div class="drawer-backdrop" id="inspector-backdrop" hidden></div>
@@ -392,7 +396,9 @@
         <div class="drawer-breadcrumb" id="inspector-breadcrumb"></div>
         <h2 class="drawer-title" id="inspector-title">Stream Inspector</h2>
       </div>
-      <button type="button" id="inspector-close-btn" class="btn btn-ghost">Close</button>
+      <button type="button" id="inspector-close-btn" class="icon-btn" aria-label="Close inspector">
+        <svg class="glyph glyph-sm" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true"><path d="M4 4l8 8M12 4l-8 8"/></svg>
+      </button>
     </div>
     <div class="drawer-body" id="inspector-body"></div>
   </aside>
@@ -402,19 +408,12 @@
     <form method="dialog" id="token-form" class="modal-form">
       <h2 class="modal-title">Bridge Bearer Authentication</h2>
       <p class="modal-desc">
-        Provide an API token (<code>n1b_...</code>) or Admin token for production Bridge instances.
-        Leave empty to use dev principal switching when enabled.
+        Provide an API token (<code>n1b_...</code>) or Admin token. Leave empty for dev principal switching when enabled.
       </p>
-      <input
-        type="password"
-        id="token-input"
-        class="text-input"
-        placeholder="Bearer token (stored in sessionStorage only)"
-        autocomplete="off"
-      />
+      <input type="password" id="token-input" class="text-input" placeholder="Bearer token (sessionStorage only)" autocomplete="off" />
       <div class="modal-actions">
         <button type="button" id="token-clear-btn" class="btn btn-ghost">Clear</button>
-        <button type="submit" class="btn btn-accent">Apply &amp; Reconnect SSE</button>
+        <button type="submit" class="btn btn-accent">Apply</button>
       </div>
     </form>
   </dialog>

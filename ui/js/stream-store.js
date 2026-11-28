@@ -6,6 +6,7 @@ const MAX_EVENTS_PER_STREAM = 150;
 const MAX_PAUSED_BUFFER = 250;
 const MAX_WIRE_FRAMES = 200;
 const MAX_AUDIT_EVENTS = 120;
+const MAX_ARRIVAL_RIPPLES = 48;
 
 function createEmptyCategoryCounts() {
   const out = {};
@@ -76,6 +77,7 @@ function mergeGrowthSeries(streams, nowMs) {
 
 function computeRollup(streams, nowMs) {
   const categoryTotals = createEmptyCategoryCounts();
+  const harnessTotals = new Map();
   let hotStreamCount = 0;
   let activeStreamCount = 0;
   let totalEvents = 0;
@@ -84,10 +86,14 @@ function computeRollup(streams, nowMs) {
   let bytesPerMinute = 0;
   let verifiedChainCount = 0;
   let lessonsCount = 0;
+  let decisionsCount = 0;
   let directivesCount = 0;
   let openIssuesCount = 0;
   let crashesCount = 0;
+  let partySessionsCount = 0;
   let lastActivityAt = null;
+  let latencySum = 0;
+  let latencyCount = 0;
 
   for (const s of streams) {
     const m = s.displayMetrics;
@@ -102,17 +108,35 @@ function computeRollup(streams, nowMs) {
       verifiedChainCount++;
     }
     lessonsCount += m.lessonsCount || 0;
+    decisionsCount += m.decisionsCount || 0;
     directivesCount += m.directivesCount || 0;
     openIssuesCount += m.openIssuesCount || 0;
     crashesCount += m.crashesCount || 0;
+    partySessionsCount += m.partySessionsCount || 0;
+
+    for (const ev of (s.displayEvents || []).slice(-16)) {
+      const lat = computeEventLatencyMs(ev);
+      if (lat > 0) {
+        latencySum += lat;
+        latencyCount++;
+      }
+    }
 
     for (const cat of CATEGORY_ORDER) {
       categoryTotals[cat] += m.eventCountsByCategory?.[cat] || 0;
+    }
+    for (const [h, info] of Object.entries(m.harnesses || {})) {
+      harnessTotals.set(h, (harnessTotals.get(h) || 0) + (info.count || 0));
     }
     if (m.lastActivityAt && (!lastActivityAt || m.lastActivityAt > lastActivityAt)) {
       lastActivityAt = m.lastActivityAt;
     }
   }
+
+  const topHarnesses = Array.from(harnessTotals.entries())
+    .sort((a, b) => b[1] - a[1])
+    .slice(0, 6)
+    .map(([harness, count]) => ({ harness, count }));
 
   return {
     streamCount: streams.length,
@@ -122,15 +146,32 @@ function computeRollup(streams, nowMs) {
     totalBytes,
     eventsPerMinute: Math.round(eventsPerMinute * 100) / 100,
     bytesPerMinute: Math.round(bytesPerMinute),
+    avgLatencyMs: latencyCount > 0 ? Math.round(latencySum / latencyCount) : 0,
     verifiedChainCount,
     lessonsCount,
+    decisionsCount,
     directivesCount,
     openIssuesCount,
     crashesCount,
+    partySessionsCount,
+    topHarnesses,
     categoryTotals,
     growthSeries: mergeGrowthSeries(streams, nowMs),
     lastActivityAt
   };
+}
+
+export function computeEventLatencyMs(ev) {
+  if (!ev) return 0;
+  if (typeof ev.latencyMs === 'number' && Number.isFinite(ev.latencyMs)) {
+    return Math.max(0, Math.round(ev.latencyMs));
+  }
+  const ing = Date.parse(ev.ingestedAt || '');
+  const src = Date.parse(ev.sourceTimestamp || '');
+  if (Number.isFinite(ing) && Number.isFinite(src)) {
+    return Math.max(0, Math.min(60_000, Math.round(ing - src)));
+  }
+  return 0;
 }
 
 function mergeEventHistory(existing, incoming) {
@@ -155,19 +196,28 @@ function mergeEventHistory(existing, incoming) {
 /**
  * Pure client-side reactive CQRS read model & per-stream demultiplexer.
  * Hydrated and updated 100% by SSE frames, with requestAnimationFrame coalescing
- * so high-throughput bursts never block UI responsiveness or drop frames.
+ * and Karen HUD stage state (point-of-interest lock, arrival FX toggle default OFF,
+ * collapsible Tenant dashboard).
  */
 export class BridgeStreamStore {
   constructor(onFlush) {
     this.onFlush = onFlush;
 
+    // Karen HUD & collapsible Tenant dashboard state
+    this.highlightEffectsEnabled = false; // Default OFF per user specification
+    this.dashboardCollapsed = false;
+    this.focusedRepoId = null;
+    this.hoveredPoint = null; // { repoId, event }
+    this.lockedPoint = null; // { repoId, event }
+    this.activeBlade = null; // null | 'wire' | 'governance' | 'audit'
+    this.arrivalRipples = [];
+
     // View & filter preferences (100% client-side, 0ms latency, zero SSE reconnects)
-    this.viewMode = 'deck'; // 'deck' | 'wall'
     this.groupBy = 'tenant'; // 'tenant' | 'group' | 'owner'
     this.sortBy = 'stable'; // 'stable' | 'velocity' | 'recent' | 'events'
     this.tenantFilter = '';
     this.groupFilter = '';
-    this.statusFilter = 'all'; // 'all' | 'hot' | 'active' | 'idle' | 'pinned'
+    this.statusFilter = 'all'; // 'all' | 'hot' | 'active' | 'idle'
     this.search = '';
 
     // Session & runtime state hydrated from SSE
@@ -191,7 +241,7 @@ export class BridgeStreamStore {
 
     // Live multiplexed wire & live audit journal (both 100% SSE-driven)
     this.wirePaused = false;
-    this.wireFilter = 'all'; // 'all' | 'growth' | 'topology' | 'system'
+    this.wireFilter = 'all';
     this.wireFrames = [];
     this.wirePausedQueue = [];
     this.auditEvents = [];
@@ -211,10 +261,11 @@ export class BridgeStreamStore {
   _createEmptyDirty() {
     return {
       telemetry: false,
+      hudChrome: false,
+      poi: false,
       structure: false,
       rollups: false,
       dirtyRepoIds: new Set(),
-      pinned: false,
       wire: false,
       wireFullReset: false,
       audit: false,
@@ -286,13 +337,17 @@ export class BridgeStreamStore {
     this.wireFrames = [];
     this.wirePausedQueue = [];
     this.auditEvents = [];
+    this.arrivalRipples = [];
     this.selectedRepoId = null;
+    this.focusedRepoId = null;
+    this.hoveredPoint = null;
+    this.lockedPoint = null;
     this.tenantFilter = '';
     this.groupFilter = '';
 
     this._dirty.structure = true;
     this._dirty.telemetry = true;
-    this._dirty.pinned = true;
+    this._dirty.poi = true;
     this._dirty.wire = true;
     this._dirty.wireFullReset = true;
     this._dirty.audit = true;
@@ -321,37 +376,23 @@ export class BridgeStreamStore {
       this._dirty.runtime = true;
     }
 
-    // Update tenants
     this.tenantsById.clear();
-    for (const t of payload.tenants || []) {
-      this.tenantsById.set(t.tenantId, t);
-    }
+    for (const t of payload.tenants || []) this.tenantsById.set(t.tenantId, t);
 
-    // Update groups
     this.groupsById.clear();
-    for (const g of payload.groups || []) {
-      this.groupsById.set(g.groupId, g);
-    }
+    for (const g of payload.groups || []) this.groupsById.set(g.groupId, g);
 
-    // Update principals (only overwrite when provided)
     if (Array.isArray(payload.principals)) {
       this.principalsById.clear();
-      for (const p of payload.principals) {
-        this.principalsById.set(p.principalId, p);
-      }
+      for (const p of payload.principals) this.principalsById.set(p.principalId, p);
     }
 
-    // Extract all streams from aggregated snapshot buckets while preserving per-stream client UI state
     const incomingStreams = new Map();
     const buckets = payload.aggregated?.buckets || [];
     for (const b of buckets) {
-      for (const s of b.streams || []) {
-        incomingStreams.set(s.repoId, s);
-      }
+      for (const s of b.streams || []) incomingStreams.set(s.repoId, s);
       for (const sg of b.subgroups || []) {
-        for (const s of sg.streams || []) {
-          incomingStreams.set(s.repoId, s);
-        }
+        for (const s of sg.streams || []) incomingStreams.set(s.repoId, s);
       }
     }
 
@@ -360,7 +401,7 @@ export class BridgeStreamStore {
       const prev = this.streamsById.get(repoId);
       const mergedEvents = mergeEventHistory(prev?.liveEvents, incoming.recentEvents);
       const paused = prev ? prev.paused : false;
-      const entry = {
+      nextStreams.set(repoId, {
         ...incoming,
         liveMetrics: incoming.metrics,
         liveEvents: mergedEvents,
@@ -369,23 +410,20 @@ export class BridgeStreamStore {
         paused,
         pausedBuffer: paused && prev ? prev.pausedBuffer : [],
         pinned: prev ? prev.pinned : false,
-        wallCategoryFilter: prev ? prev.wallCategoryFilter : 'all',
         lastArrivalMs: prev ? prev.lastArrivalMs : 0,
         lastArrivalSeq: prev ? prev.lastArrivalSeq : 0
-      };
-      nextStreams.set(repoId, entry);
+      });
     }
     this.streamsById = nextStreams;
 
-    // Reconcile audit journal from snapshot ring buffer (zero REST GETs!)
+    if (this.focusedRepoId && !this.streamsById.has(this.focusedRepoId)) {
+      this.focusedRepoId = null;
+    }
+
     if (Array.isArray(payload.recentAuditEvents)) {
       const bySeq = new Map();
-      for (const ev of this.auditEvents) {
-        bySeq.set(ev.globalSeq, ev);
-      }
-      for (const ev of payload.recentAuditEvents) {
-        bySeq.set(ev.globalSeq, ev);
-      }
+      for (const ev of this.auditEvents) bySeq.set(ev.globalSeq, ev);
+      for (const ev of payload.recentAuditEvents) bySeq.set(ev.globalSeq, ev);
       this.auditEvents = Array.from(bySeq.values())
         .sort((a, b) => b.globalSeq - a.globalSeq)
         .slice(0, MAX_AUDIT_EVENTS);
@@ -393,13 +431,8 @@ export class BridgeStreamStore {
       this._dirty.auditFullReset = true;
     }
 
-    // Validate active filters against visible entities
-    if (this.tenantFilter && !this.tenantsById.has(this.tenantFilter)) {
-      this.tenantFilter = '';
-    }
-    if (this.groupFilter && !this.groupsById.has(this.groupFilter)) {
-      this.groupFilter = '';
-    }
+    if (this.tenantFilter && !this.tenantsById.has(this.tenantFilter)) this.tenantFilter = '';
+    if (this.groupFilter && !this.groupsById.has(this.groupFilter)) this.groupFilter = '';
 
     if (kind === 'resync') {
       this._pushWireFrame({
@@ -430,7 +463,7 @@ export class BridgeStreamStore {
     this._dirty.structure = true;
     this._dirty.telemetry = true;
     this._dirty.rollups = true;
-    this._dirty.pinned = true;
+    this._dirty.poi = true;
     this._dirty.selectors = true;
     this._dirty.transport = true;
     if (this.selectedRepoId) {
@@ -451,7 +484,6 @@ export class BridgeStreamStore {
     const repoId = payload.repoId;
     const stream = this.streamsById.get(repoId);
 
-    // Push into multiplexed SSE wire
     this._pushWireFrame({
       id: `growth-${payload.bridgeSeq}-${payload.bridgeEventId || ''}`,
       kind: 'growth',
@@ -465,7 +497,6 @@ export class BridgeStreamStore {
       repoId
     });
 
-    // Live-append to hash-chained Audit Journal (zero REST GETs!)
     this._prependAuditEvent({
       globalSeq: payload.bridgeSeq,
       id: payload.bridgeEventId || `ev-${payload.bridgeSeq}`,
@@ -479,43 +510,44 @@ export class BridgeStreamStore {
       hash: payload.bridgeHash || ''
     });
 
-    if (!stream) {
-      // Unknown repo arrived before snapshot; caller may trigger resync
-      return false;
-    }
+    if (!stream) return false;
 
-    // Always update live underlying state
-    if (payload.metrics) {
-      stream.liveMetrics = payload.metrics;
-    }
-    if (ev) {
-      stream.liveEvents = mergeEventHistory(stream.liveEvents, [ev]);
-    }
+    if (payload.metrics) stream.liveMetrics = payload.metrics;
+    if (ev) stream.liveEvents = mergeEventHistory(stream.liveEvents, [ev]);
 
     if (stream.paused) {
-      // Buffer non-blockingly for JUST this paused stream
       stream.pausedBuffer.push(payload);
-      if (stream.pausedBuffer.length > MAX_PAUSED_BUFFER) {
-        stream.pausedBuffer.shift();
-      }
+      if (stream.pausedBuffer.length > MAX_PAUSED_BUFFER) stream.pausedBuffer.shift();
       this._dirty.dirtyRepoIds.add(repoId);
-      if (stream.pinned) this._dirty.pinned = true;
       if (this.selectedRepoId === repoId) this._dirty.inspector = true;
     } else {
       stream.displayMetrics = stream.liveMetrics;
       stream.displayEvents = stream.liveEvents;
-      stream.lastArrivalMs = Date.now();
+      const now = Date.now();
+      stream.lastArrivalMs = now;
       stream.lastArrivalSeq = payload.bridgeSeq || 0;
+
+      // Record visual arrival ripple ONLY when highlight FX toggle is explicitly enabled
+      if (this.highlightEffectsEnabled) {
+        this.arrivalRipples.push({
+          repoId,
+          bridgeSeq: payload.bridgeSeq || 0,
+          category: ev?.category || 'workspace',
+          createdAtMs: now
+        });
+        if (this.arrivalRipples.length > MAX_ARRIVAL_RIPPLES) {
+          this.arrivalRipples.shift();
+        }
+      }
 
       this._dirty.dirtyRepoIds.add(repoId);
       this._dirty.telemetry = true;
       this._dirty.rollups = true;
-      if (stream.pinned) this._dirty.pinned = true;
-      if (this.selectedRepoId === repoId) this._dirty.inspector = true;
-      // Only trigger full structural re-order if user explicitly chose a dynamic sort mode
-      if (this.sortBy !== 'stable') {
-        this._dirty.structure = true;
+      if (!this.hoveredPoint && !this.lockedPoint) {
+        this._dirty.poi = true;
       }
+      if (this.selectedRepoId === repoId) this._dirty.inspector = true;
+      if (this.sortBy !== 'stable') this._dirty.structure = true;
     }
 
     this._dirty.transport = true;
@@ -610,12 +642,65 @@ export class BridgeStreamStore {
 
   // ---- Pure Client-Side Controls (0ms, zero HTTP requests) ----
 
-  setViewMode(mode) {
-    if (mode !== 'deck' && mode !== 'wall') return;
-    if (this.viewMode === mode) return;
-    this.viewMode = mode;
+  setHighlightEffects(enabled) {
+    this.highlightEffectsEnabled = Boolean(enabled);
+    if (!this.highlightEffectsEnabled) {
+      this.arrivalRipples = [];
+    }
+    this._dirty.hudChrome = true;
+    this.scheduleFlush();
+  }
+
+  toggleHighlightEffects() {
+    this.setHighlightEffects(!this.highlightEffectsEnabled);
+  }
+
+  setDashboardCollapsed(collapsed) {
+    this.dashboardCollapsed = Boolean(collapsed);
+    this._dirty.hudChrome = true;
+    this.scheduleFlush();
+  }
+
+  toggleDashboardCollapsed() {
+    this.setDashboardCollapsed(!this.dashboardCollapsed);
+  }
+
+  setFocusedRepo(repoId) {
+    this.focusedRepoId = this.focusedRepoId === repoId ? null : repoId || null;
+    if (this.focusedRepoId) {
+      const s = this.streamsById.get(this.focusedRepoId);
+      const latest = s?.displayEvents?.[s.displayEvents.length - 1] || null;
+      this.lockedPoint = latest ? { repoId: this.focusedRepoId, event: latest } : null;
+    } else {
+      this.lockedPoint = null;
+    }
+    this._dirty.poi = true;
     this._dirty.structure = true;
-    this._dirty.pinned = true;
+    this.scheduleFlush();
+  }
+
+  setHoveredPoint(point) {
+    const prevKey = this.hoveredPoint
+      ? `${this.hoveredPoint.repoId}:${this.hoveredPoint.event?.bridgeSeq || 0}`
+      : '';
+    const nextKey = point ? `${point.repoId}:${point.event?.bridgeSeq || 0}` : '';
+    if (prevKey === nextKey) return;
+    this.hoveredPoint = point;
+    this._dirty.poi = true;
+    this.scheduleFlush();
+  }
+
+  setLockedPoint(point) {
+    this.lockedPoint = point;
+    this.focusedRepoId = point ? point.repoId : null;
+    this._dirty.poi = true;
+    this._dirty.structure = true;
+    this.scheduleFlush();
+  }
+
+  toggleBlade(blade) {
+    this.activeBlade = this.activeBlade === blade ? null : blade;
+    this._dirty.hudChrome = true;
     this.scheduleFlush();
   }
 
@@ -685,7 +770,6 @@ export class BridgeStreamStore {
     if (!stream) return;
     stream.paused = !stream.paused;
     if (!stream.paused) {
-      // Flush buffered frames atomically into display state
       stream.displayMetrics = stream.liveMetrics;
       stream.displayEvents = stream.liveEvents;
       stream.pausedBuffer = [];
@@ -694,7 +778,6 @@ export class BridgeStreamStore {
     this._dirty.dirtyRepoIds.add(repoId);
     this._dirty.telemetry = true;
     this._dirty.rollups = true;
-    if (stream.pinned) this._dirty.pinned = true;
     if (this.selectedRepoId === repoId) this._dirty.inspector = true;
     this.scheduleFlush();
   }
@@ -703,23 +786,7 @@ export class BridgeStreamStore {
     const stream = this.streamsById.get(repoId);
     if (!stream) return;
     stream.pinned = !stream.pinned;
-    this._dirty.dirtyRepoIds.add(repoId);
-    this._dirty.pinned = true;
-    if (this.statusFilter === 'pinned') {
-      this._dirty.structure = true;
-      this._dirty.telemetry = true;
-    }
-    if (this.selectedRepoId === repoId) this._dirty.inspector = true;
-    this.scheduleFlush();
-  }
-
-  setStreamWallCategoryFilter(repoId, category) {
-    const stream = this.streamsById.get(repoId);
-    if (!stream) return;
-    stream.wallCategoryFilter = category || 'all';
-    this._dirty.dirtyRepoIds.add(repoId);
-    if (stream.pinned) this._dirty.pinned = true;
-    this.scheduleFlush();
+    this.setFocusedRepo(stream.pinned ? repoId : null);
   }
 
   selectStream(repoId) {
@@ -800,17 +867,6 @@ export class BridgeStreamStore {
     this._dirty.audit = true;
   }
 
-  // ---- Pure In-Memory Projection & Multi-Dimensional Aggregation ----
-
-  getPinnedStreams() {
-    const out = [];
-    for (const s of this.streamsById.values()) {
-      if (s.pinned) out.push(s);
-    }
-    out.sort((a, b) => a.name.localeCompare(b.name));
-    return out;
-  }
-
   _sortStreams(streams) {
     const list = [...streams];
     if (this.sortBy === 'velocity') {
@@ -833,7 +889,6 @@ export class BridgeStreamStore {
           a.name.localeCompare(b.name)
       );
     } else {
-      // Stable deterministic order so stream cards never jump under the operator's cursor
       list.sort((a, b) => a.name.localeCompare(b.name) || a.repoId.localeCompare(b.repoId));
     }
     return list;
@@ -851,7 +906,6 @@ export class BridgeStreamStore {
       if (this.statusFilter === 'hot' && status !== 'hot') continue;
       if (this.statusFilter === 'active' && status !== 'hot' && status !== 'active') continue;
       if (this.statusFilter === 'idle' && status !== 'idle' && status !== 'dormant') continue;
-      if (this.statusFilter === 'pinned' && !stream.pinned) continue;
 
       if (needle) {
         const harnesses = Object.keys(stream.displayMetrics.harnesses || {}).join(' ');
@@ -928,7 +982,7 @@ export class BridgeStreamStore {
           key: `tenant:${tenantId}`,
           groupBy: 'tenant',
           label: tenant?.name || tenantStreams[0]?.tenantName || tenantId,
-          subtitle: tenant ? `${tenant.slug} · Owner: ${ownerName}` : tenantId,
+          subtitle: tenant ? `${tenant.slug} · ${ownerName}` : tenantId,
           tenantId,
           roles: tenant?.members || {},
           rollup: computeRollup(tenantStreams, nowMs),
@@ -966,7 +1020,6 @@ export class BridgeStreamStore {
         });
       }
     } else {
-      // groupBy === 'owner'
       for (const ownerId of seenOwners) {
         const oStreams = sortedVisible.filter((s) => s.ownerId === ownerId);
         const ownerDisplay =
@@ -976,7 +1029,7 @@ export class BridgeStreamStore {
           key: `owner:${ownerId}`,
           groupBy: 'owner',
           label: ownerDisplay,
-          subtitle: `${ownerId} · Tenants: ${tenantNames.join(', ')}`,
+          subtitle: `${ownerId} · ${tenantNames.join(', ')}`,
           ownerId,
           rollup: computeRollup(oStreams, nowMs),
           streams: oStreams
@@ -984,18 +1037,7 @@ export class BridgeStreamStore {
       }
     }
 
-    if (this.sortBy === 'velocity') {
-      buckets.sort(
-        (a, b) =>
-          b.rollup.eventsPerMinute - a.rollup.eventsPerMinute || a.label.localeCompare(b.label)
-      );
-    } else if (this.sortBy === 'events') {
-      buckets.sort(
-        (a, b) => b.rollup.totalEvents - a.rollup.totalEvents || a.label.localeCompare(b.label)
-      );
-    } else {
-      buckets.sort((a, b) => a.label.localeCompare(b.label));
-    }
+    buckets.sort((a, b) => a.label.localeCompare(b.label));
 
     const overallRollup = computeRollup(sortedVisible, nowMs);
 
@@ -1016,5 +1058,57 @@ export class BridgeStreamStore {
 
   getAlignedSparklineSeries(stream, nowMs = Date.now()) {
     return alignGrowthSeries(stream.displayMetrics?.growthSeries, nowMs);
+  }
+
+  /**
+   * Returns 12 rolling 15-second buckets of upwards size (bytes) and downwards latency (ms)
+   * computed directly from SSE-hydrated stream events (with growthSeries bytes fallback).
+   */
+  getAlignedTelemetryBars(stream, nowMs = Date.now()) {
+    const bucketMs = 15_000;
+    const count = 12;
+    const endBucket = Math.floor(nowMs / bucketMs) * bucketMs;
+    const startBucket = endBucket - (count - 1) * bucketMs;
+    const buckets = Array.from({ length: count }, (_, idx) => ({
+      bucketStartMs: startBucket + idx * bucketMs,
+      sizeBytes: 0,
+      latencySum: 0,
+      latencyCount: 0,
+      latencyMs: 0
+    }));
+
+    const events = stream?.displayEvents || [];
+    for (const ev of events) {
+      const ts = Date.parse(ev.ingestedAt || ev.sourceTimestamp || '');
+      if (!Number.isFinite(ts) || ts < startBucket || ts > endBucket + bucketMs) continue;
+      const idx = Math.min(count - 1, Math.max(0, Math.floor((ts - startBucket) / bucketMs)));
+      const b = buckets[idx];
+      const sz = ev.totalBytes || ev.payloadBytes || 0;
+      const lat = computeEventLatencyMs(ev);
+      if (sz > b.sizeBytes) b.sizeBytes = sz;
+      if (lat > 0) {
+        b.latencySum += lat;
+        b.latencyCount++;
+      }
+    }
+
+    for (const b of buckets) {
+      b.latencyMs = b.latencyCount > 0 ? Math.round(b.latencySum / b.latencyCount) : 0;
+    }
+    return buckets;
+  }
+
+  getStreamAvgLatencyMs(stream) {
+    const recent = (stream?.displayEvents || []).slice(-12);
+    let sum = 0;
+    let cnt = 0;
+    for (const ev of recent) {
+      const lat = computeEventLatencyMs(ev);
+      if (lat > 0) {
+        sum += lat;
+        cnt++;
+      }
+    }
+    return cnt > 0 ? Math.round(sum / cnt) : 0;
   }
 }

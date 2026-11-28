@@ -1,3 +1,5 @@
+import { svgGlyph } from './js/formatters.js';
+import { KarenStreamCanvas } from './js/karen-canvas.js';
 import { BridgeRenderer } from './js/renderers.js';
 import { SseTransport } from './js/sse-transport.js';
 import { BridgeStreamStore } from './js/stream-store.js';
@@ -21,7 +23,7 @@ function commandHeaders() {
 
 /**
  * Strictly for event-sourced CQRS write commands (POST / PUT / PATCH / DELETE).
- * All reads flow exclusively over Server-Sent Events (SSE).
+ * All live reads flow exclusively over Server-Sent Events (SSE).
  */
 async function sendCommand(path, method, bodyObj = {}) {
   const res = await fetch(path, {
@@ -47,24 +49,12 @@ function showCommandFeedback(message, isError = false) {
 }
 
 const renderer = new BridgeRenderer({
-  onInspectStream: (repoId) => {
-    store.selectStream(repoId);
-  },
-  onToggleStreamPause: (repoId) => {
-    store.toggleStreamPause(repoId);
-  },
-  onToggleStreamPin: (repoId) => {
-    store.toggleStreamPin(repoId);
-  },
-  onToggleBucketCollapse: (bucketKey) => {
-    store.toggleBucketCollapse(bucketKey);
-  },
-  onStreamWallCategoryChange: (repoId, category) => {
-    store.setStreamWallCategoryFilter(repoId, category);
-  },
-  onInspectorCategoryChange: (category) => {
-    store.setInspectorCategoryFilter(category);
-  },
+  onInspectStream: (repoId) => store.selectStream(repoId),
+  onToggleStreamPause: (repoId) => store.toggleStreamPause(repoId),
+  onFocusStream: (repoId) => store.setFocusedRepo(repoId),
+  onUnlockPoint: () => store.setLockedPoint(null),
+  onToggleBucketCollapse: (bucketKey) => store.toggleBucketCollapse(bucketKey),
+  onInspectorCategoryChange: (category) => store.setInspectorCategoryFilter(category),
   onEmitStreamEvent: async (repoId, { type, harness, summary }) => {
     try {
       await sendCommand(`/api/v1/repos/${encodeURIComponent(repoId)}/streams/events`, 'POST', {
@@ -72,15 +62,15 @@ const renderer = new BridgeRenderer({
         harness,
         summary,
         tags: ['manual-ui'],
-        payload: { triggeredFrom: 'bridge-ui-sse' }
+        payload: { triggeredFrom: 'bridge-ui-karen' }
       });
-      return { ok: true, message: '202 Accepted — streaming back over SSE' };
+      return { ok: true, message: '202 Accepted — streaming via SSE' };
     } catch (err) {
       return { ok: false, message: err.message };
     }
   },
   onGrantRepoRole: async (repoId, principalId, role) => {
-    if (!principalId) return { ok: false, message: 'Principal ID is required.' };
+    if (!principalId) return { ok: false, message: 'Principal ID required.' };
     try {
       await sendCommand(
         `/api/v1/repos/${encodeURIComponent(repoId)}/members/${encodeURIComponent(principalId)}`,
@@ -93,13 +83,13 @@ const renderer = new BridgeRenderer({
     }
   },
   onTransferRepoOwnership: async (repoId, newOwnerId) => {
-    if (!newOwnerId) return { ok: false, message: 'New owner principal ID is required.' };
+    if (!newOwnerId) return { ok: false, message: 'New owner ID required.' };
     try {
       await sendCommand(`/api/v1/repos/${encodeURIComponent(repoId)}/transfer-ownership`, 'POST', {
         newOwnerId,
         previousOwnerRole: 'reader'
       });
-      return { ok: true, message: `Transferred ownership to ${newOwnerId}` };
+      return { ok: true, message: `Transferred to ${newOwnerId}` };
     } catch (err) {
       return { ok: false, message: err.message };
     }
@@ -110,35 +100,20 @@ const store = new BridgeStreamStore((dirty, s) => {
   renderer.flush(dirty, s, transport.getMetrics());
 });
 
+let karenCanvas = null;
+
 const transport = new SseTransport({
-  onTransportChange: () => {
-    store.markTransportDirty();
-  },
-  onSnapshot: (payload, kind) => {
-    store.applySnapshot(payload, kind);
-  },
+  onTransportChange: () => store.markTransportDirty(),
+  onSnapshot: (payload, kind) => store.applySnapshot(payload, kind),
   onStreamGrowth: (payload) => {
     const applied = store.applyStreamGrowth(payload);
-    if (!applied) {
-      // Unknown repo arrived before snapshot — request clean resync via SSE
-      transport.reconnectFresh();
-    }
+    if (!applied) transport.reconnectFresh();
   },
-  onTopologyChanged: (payload) => {
-    store.applyTopologyChanged(payload);
-  },
-  onHeartbeat: (payload) => {
-    store.applyHeartbeat(payload);
-  },
-  onRuntimeStatus: (payload) => {
-    store.applyRuntimeStatus(payload);
-  },
-  onIntegrityVerified: (report) => {
-    store.applyIntegrityReport(report);
-  },
-  onAuthRequired: () => {
-    store.markTransportDirty();
-  }
+  onTopologyChanged: (payload) => store.applyTopologyChanged(payload),
+  onHeartbeat: (payload) => store.applyHeartbeat(payload),
+  onRuntimeStatus: (payload) => store.applyRuntimeStatus(payload),
+  onIntegrityVerified: (report) => store.applyIntegrityReport(report),
+  onAuthRequired: () => store.markTransportDirty()
 });
 
 function connectActiveSse({ resumeCursor = true } = {}) {
@@ -149,24 +124,43 @@ function connectActiveSse({ resumeCursor = true } = {}) {
   });
 }
 
+function updateThemeButton(theme) {
+  const btn = $('theme-toggle-btn');
+  if (!btn) return;
+  btn.innerHTML = svgGlyph(theme === 'dark' ? 'sun' : 'moon', 'glyph glyph-sm');
+  btn.title = theme === 'dark' ? 'Switch to light blueprint theme' : 'Switch to dark optical HUD theme';
+}
+
 function initTheme() {
   const saved = localStorage.getItem('n1b_theme');
   const initial = saved === 'light' || saved === 'dark' ? saved : 'dark';
   document.documentElement.dataset.theme = initial;
-  $('theme-toggle-btn').textContent = initial === 'dark' ? 'Light' : 'Dark';
+  updateThemeButton(initial);
 }
 
 function wireEvents() {
-  // Theme toggle (persisted)
+  // Theme toggle
   $('theme-toggle-btn').addEventListener('click', () => {
     const html = document.documentElement;
     const next = html.dataset.theme === 'dark' ? 'light' : 'dark';
     html.dataset.theme = next;
     localStorage.setItem('n1b_theme', next);
-    $('theme-toggle-btn').textContent = next === 'dark' ? 'Light' : 'Dark';
+    updateThemeButton(next);
   });
 
-  // SSE Transport Diagnostics drawer toggle
+  // New Event Highlight Effect toggle (default OFF)
+  $('fx-toggle-btn').addEventListener('click', () => {
+    store.toggleHighlightEffects();
+  });
+
+  // Lower-half Collapsible Tenant Dashboard toggle
+  $('dashboard-collapse-btn').addEventListener('click', () => {
+    store.toggleDashboardCollapsed();
+    // Allow layout transition then re-measure canvas cleanly
+    setTimeout(() => karenCanvas?.resize(), 50);
+  });
+
+  // SSE Transport Diagnostics drawer
   const sseStrip = $('sse-status-strip');
   const diagPanel = $('sse-diagnostics-panel');
   sseStrip.addEventListener('click', () => {
@@ -174,34 +168,17 @@ function wireEvents() {
     diagPanel.hidden = !opening;
     sseStrip.setAttribute('aria-expanded', String(opening));
     store.markTransportDirty();
+    setTimeout(() => karenCanvas?.resize(), 40);
   });
+  $('diag-resync-btn').addEventListener('click', () => transport.reconnectFresh());
 
-  $('diag-resync-btn').addEventListener('click', () => {
-    transport.reconnectFresh();
-  });
-
-  // Auth required quick-open button
+  // Auth banner
   $('auth-banner-open-btn').addEventListener('click', () => {
     $('token-input').value = authState.token;
     $('token-dialog').showModal();
   });
 
-  // View Mode Switcher (Grouped Deck vs Live Stream Wall — 0ms client-side!)
-  document.querySelectorAll('[data-viewmode]').forEach((btn) => {
-    btn.addEventListener('click', () => {
-      document.querySelectorAll('[data-viewmode]').forEach((b) => {
-        b.classList.remove('active');
-        b.setAttribute('aria-selected', 'false');
-      });
-      btn.classList.add('active');
-      btn.setAttribute('aria-selected', 'true');
-      const mode = btn.dataset.viewmode;
-      $('groupby-control').hidden = mode === 'wall';
-      store.setViewMode(mode);
-    });
-  });
-
-  // GroupBy perspective tabs (0ms client-side, ZERO SSE reconnects!)
+  // Grouping tabs (Tenant / Group / Owner — 0ms client-side)
   document.querySelectorAll('[data-groupby]').forEach((btn) => {
     btn.addEventListener('click', () => {
       document.querySelectorAll('[data-groupby]').forEach((b) => {
@@ -214,31 +191,25 @@ function wireEvents() {
     });
   });
 
-  // Instant 0ms client-side filters & sort
-  $('filter-tenant').addEventListener('change', (e) => {
-    store.setTenantFilter(e.target.value);
-  });
-  $('filter-group').addEventListener('change', (e) => {
-    store.setGroupFilter(e.target.value);
-  });
-  $('filter-status').addEventListener('change', (e) => {
-    store.setStatusFilter(e.target.value);
-  });
-  $('filter-sort').addEventListener('change', (e) => {
-    store.setSortBy(e.target.value);
-  });
-  $('filter-search').addEventListener('input', (e) => {
-    store.setSearch(e.target.value);
-  });
+  // Instant 0ms filters
+  $('filter-tenant').addEventListener('change', (e) => store.setTenantFilter(e.target.value));
+  $('filter-status').addEventListener('change', (e) => store.setStatusFilter(e.target.value));
+  $('filter-search').addEventListener('input', (e) => store.setSearch(e.target.value));
 
-  // Clear all pinned streams
-  $('pinned-clear-btn').addEventListener('click', () => {
-    for (const s of store.getPinnedStreams()) {
-      store.toggleStreamPin(s.repoId);
-    }
+  // On-demand right utility blade toggles (Wire / RBAC / Journal)
+  document.querySelectorAll('[data-blade-toggle]').forEach((btn) => {
+    btn.addEventListener('click', () => store.toggleBlade(btn.dataset.bladeToggle));
   });
+  document.querySelectorAll('[data-blade-tab]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      if (store.activeBlade !== btn.dataset.bladeTab) {
+        store.toggleBlade(btn.dataset.bladeTab);
+      }
+    });
+  });
+  $('blade-close-btn').addEventListener('click', () => store.toggleBlade(store.activeBlade));
 
-  // Principal switcher (only switches SSE auth identity)
+  // Principal switcher
   $('principal-select').addEventListener('change', (e) => {
     authState.principal = e.target.value;
     renderer.resetCaches();
@@ -246,32 +217,12 @@ function wireEvents() {
     connectActiveSse({ resumeCursor: false });
   });
 
-  // Rail tabs
-  document.querySelectorAll('.rail-tab').forEach((tab) => {
-    tab.addEventListener('click', () => {
-      document.querySelectorAll('.rail-tab').forEach((t) => {
-        t.classList.remove('active');
-        t.setAttribute('aria-selected', 'false');
-      });
-      document.querySelectorAll('.rail-panel').forEach((p) => p.classList.remove('active'));
-      tab.classList.add('active');
-      tab.setAttribute('aria-selected', 'true');
-      $(`rail-panel-${tab.dataset.rail}`).classList.add('active');
-    });
-  });
-
   // Wire controls
-  $('wire-pause-btn').addEventListener('click', () => {
-    store.toggleWirePause();
-  });
-  $('wire-clear-btn').addEventListener('click', () => {
-    store.clearWire();
-  });
-  $('wire-filter-select').addEventListener('change', (e) => {
-    store.setWireFilter(e.target.value);
-  });
+  $('wire-pause-btn').addEventListener('click', () => store.toggleWirePause());
+  $('wire-clear-btn').addEventListener('click', () => store.clearWire());
+  $('wire-filter-select').addEventListener('change', (e) => store.setWireFilter(e.target.value));
 
-  // Simulator write commands (UI reflects server state back over SSE runtime.status!)
+  // Simulator write controls
   $('sim-toggle-btn').addEventListener('click', async () => {
     try {
       const endpoint = store.server.simulatorRunning
@@ -283,7 +234,6 @@ function wireEvents() {
       showCommandFeedback(err.message, true);
     }
   });
-
   $('sim-burst-btn').addEventListener('click', async () => {
     try {
       await sendCommand('/api/v1/simulator/burst', 'POST', { count: 6 });
@@ -291,7 +241,6 @@ function wireEvents() {
       showCommandFeedback(err.message, true);
     }
   });
-
   $('sim-stress-btn').addEventListener('click', async () => {
     try {
       await sendCommand('/api/v1/simulator/burst', 'POST', { count: 24 });
@@ -300,35 +249,34 @@ function wireEvents() {
     }
   });
 
-  // Cryptographic SHA-256 Chain Verify write command (also broadcasts over SSE integrity.verified)
+  // Chain verify write command
   $('verify-chain-btn').addEventListener('click', async () => {
     const btn = $('verify-chain-btn');
     btn.disabled = true;
-    btn.textContent = 'Verifying…';
+    btn.textContent = '…';
     try {
       const report = await sendCommand('/api/v1/integrity/verify', 'POST', {});
       store.applyIntegrityReport(report);
     } catch (err) {
-      store.applyIntegrityReport({
-        valid: false,
-        errors: [err.message]
-      });
+      store.applyIntegrityReport({ valid: false, errors: [err.message] });
     } finally {
       btn.disabled = false;
-      btn.textContent = 'Verify Chain';
+      btn.textContent = 'Verify';
     }
   });
 
-  // Inspector close + Escape key
+  // Inspector close + Escape
   $('inspector-close-btn').addEventListener('click', () => store.closeInspector());
   $('inspector-backdrop').addEventListener('click', () => store.closeInspector());
   document.addEventListener('keydown', (e) => {
     if (e.key === 'Escape') {
-      if (store.selectedRepoId) {
-        store.closeInspector();
-      } else if (!diagPanel.hidden) {
+      if (store.selectedRepoId) store.closeInspector();
+      else if (store.activeBlade) store.toggleBlade(store.activeBlade);
+      else if (!diagPanel.hidden) {
         diagPanel.hidden = true;
         sseStrip.setAttribute('aria-expanded', 'false');
+      } else if (store.lockedPoint || store.focusedRepoId) {
+        store.setLockedPoint(null);
       }
     }
   });
@@ -350,17 +298,14 @@ function wireEvents() {
   });
   $('token-form').addEventListener('submit', () => {
     authState.token = $('token-input').value.trim();
-    if (authState.token) {
-      sessionStorage.setItem('n1b_token', authState.token);
-    } else {
-      sessionStorage.removeItem('n1b_token');
-    }
+    if (authState.token) sessionStorage.setItem('n1b_token', authState.token);
+    else sessionStorage.removeItem('n1b_token');
     renderer.resetCaches();
     store.resetForPrincipalSwitch();
     connectActiveSse({ resumeCursor: false });
   });
 
-  // Event-Sourced Governance Command Forms (POST/PUT writes only; SSE pushes resulting topology.changed!)
+  // Event-Sourced Governance Forms
   $('form-create-tenant').addEventListener('submit', async (e) => {
     e.preventDefault();
     const fd = new FormData(e.target);
@@ -370,7 +315,7 @@ function wireEvents() {
         slug: fd.get('slug'),
         description: fd.get('description') || ''
       });
-      showCommandFeedback(`Appended tenant.created for "${res.tenant.name}"`);
+      showCommandFeedback(`tenant.created · ${res.tenant.name}`);
       e.target.reset();
     } catch (err) {
       showCommandFeedback(err.message, true);
@@ -388,7 +333,7 @@ function wireEvents() {
         slug: fd.get('slug'),
         ...(ownerId ? { ownerId } : {})
       });
-      showCommandFeedback(`Appended group.created for "${res.group.name}"`);
+      showCommandFeedback(`group.created · ${res.group.name}`);
       e.target.reset();
     } catch (err) {
       showCommandFeedback(err.message, true);
@@ -406,7 +351,7 @@ function wireEvents() {
         slug: fd.get('slug'),
         ...(ownerId ? { ownerId } : {})
       });
-      showCommandFeedback(`Appended repo.registered for "${res.repo.name}"`);
+      showCommandFeedback(`repo.registered · ${res.repo.name}`);
       e.target.reset();
     } catch (err) {
       showCommandFeedback(err.message, true);
@@ -425,7 +370,7 @@ function wireEvents() {
         'PUT',
         { role }
       );
-      showCommandFeedback(`Granted ${role} to ${principalId}`);
+      showCommandFeedback(`group.role.granted · ${principalId}`);
       e.target.reset();
     } catch (err) {
       showCommandFeedback(err.message, true);
@@ -444,7 +389,7 @@ function wireEvents() {
         'PUT',
         { role }
       );
-      showCommandFeedback(`Granted repo ${role} to ${principalId}`);
+      showCommandFeedback(`repo.role.granted · ${principalId}`);
       e.target.reset();
     } catch (err) {
       showCommandFeedback(err.message, true);
@@ -455,8 +400,21 @@ function wireEvents() {
 function bootstrap() {
   initTheme();
   wireEvents();
+
+  const canvasEl = $('karen-stream-canvas');
+  if (canvasEl) {
+    karenCanvas = new KarenStreamCanvas(canvasEl, store, {
+      onHoverPoint: (pt) => store.setHoveredPoint(pt),
+      onLockPoint: (pt) => store.setLockedPoint(pt),
+      onFocusStream: (repoId) => store.setFocusedRepo(repoId),
+      onInspectStream: (repoId) => store.selectStream(repoId)
+    });
+    karenCanvas.start();
+  }
+
+  // Sync initial HUD chrome (FX OFF, dashboard expanded)
+  renderer.syncHudChrome(store);
   store.startClock();
-  // Pure SSE bootstrap: connect immediately with zero preliminary REST GET calls
   connectActiveSse({ resumeCursor: false });
 }
 
