@@ -204,7 +204,7 @@ export class BridgeStreamSimulator {
       name: 'numberone',
       description: 'Harness-agnostic event-sourced workspace curator & System of Record.',
       ownerId: 'user:raul',
-      remoteUrl: 'https://github.com/onimurasame/numberone',
+      remoteUrl: 'https://github.com/Shadow-Software-Platform/numberone',
       defaultBranch: 'master',
       tags: ['core', 'cli', 'mcp']
     });
@@ -215,7 +215,7 @@ export class BridgeStreamSimulator {
       name: 'numberone-bridge',
       description: 'Non-blocking event-sourced SSE aggregation bridge.',
       ownerId: 'user:maya',
-      remoteUrl: 'https://github.com/onimurasame/numberone-bridge',
+      remoteUrl: 'https://github.com/Shadow-Software-Platform/numberone-bridge',
       defaultBranch: 'master',
       tags: ['bridge', 'sse', 'cqrs']
     });

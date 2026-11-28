@@ -119,7 +119,7 @@ export const GrantRepoRoleInputSchema = z.object({
 });
 
 /**
- * Supports either a canonical signed `@onimurasame/numberone` v1 `StreamEvent` OR a lightweight
+ * Supports either a canonical signed `@shadow-software-platform/numberone` v1 `StreamEvent` OR a lightweight
  * event envelope (which the Bridge signs/chains for local ingestion convenience).
  */
 export const LightweightStreamEventInputSchema = z.object({
@@ -143,8 +143,8 @@ export const IngestStreamPayloadSchema = z.union([
 ]);
 
 /**
- * Recomputes upstream `@onimurasame/numberone` canonical SHA-256 event hash.
- * Mirrors `StreamStore.computeEventHash()` in `@onimurasame/numberone`.
+ * Recomputes upstream `@shadow-software-platform/numberone` canonical SHA-256 event hash.
+ * Mirrors `StreamStore.computeEventHash()` in `@shadow-software-platform/numberone`.
  */
 export function computeNumberOneEventHash(event: Omit<NumberOneStreamEvent, 'hash'>): string {
   return hashObject({

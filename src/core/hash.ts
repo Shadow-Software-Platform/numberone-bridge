@@ -49,7 +49,7 @@ function serializeCanonical(value: unknown, depth: number, inArray: boolean): st
 
 /**
  * Deterministic canonical JSON serialization with recursively sorted object keys.
- * Matches `@onimurasame/numberone` canonicalization so upstream Number One hashes
+ * Matches `@shadow-software-platform/numberone` canonicalization so upstream Number One hashes
  * verify identically inside Number One Bridge.
  */
 export function canonicalJson(value: unknown): string {

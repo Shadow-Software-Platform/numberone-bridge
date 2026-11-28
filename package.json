@@ -1,5 +1,5 @@
 {
-  "name": "@onimurasame/numberone-bridge",
+  "name": "@shadow-software-platform/numberone-bridge",
   "version": "0.1.0",
   "description": "Event-sourced, non-blocking aggregation bridge and real-time SSE control plane for Number One (n1) streams — grouped by Tenant, Group, and Owner with hierarchical RBAC.",
   "type": "module",
@@ -25,11 +25,11 @@
   },
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/onimurasame/numberone-bridge.git"
+    "url": "git+https://github.com/Shadow-Software-Platform/numberone-bridge.git"
   },
-  "homepage": "https://github.com/onimurasame/numberone-bridge",
+  "homepage": "https://github.com/Shadow-Software-Platform/numberone-bridge",
   "bugs": {
-    "url": "https://github.com/onimurasame/numberone-bridge/issues"
+    "url": "https://github.com/Shadow-Software-Platform/numberone-bridge/issues"
   },
   "publishConfig": {
     "access": "public"

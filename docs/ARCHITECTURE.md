@@ -1,6 +1,6 @@
 # Number One Bridge — Architecture Guide
 
-Number One Bridge is a **100% event-sourced, non-blocking aggregation control plane** for [`@onimurasame/numberone`](https://github.com/onimurasame/numberone) streams.
+Number One Bridge is a **100% event-sourced, non-blocking aggregation control plane** for [`@shadow-software-platform/numberone`](https://github.com/Shadow-Software-Platform/numberone) streams.
 
 ## 1. End-to-End Event Sourcing (Zero Mutable State)
 

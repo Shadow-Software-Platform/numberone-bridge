@@ -1,8 +1,8 @@
 # Number One Bridge (`n1-bridge`)
 
-**Event-sourced, non-blocking aggregation bridge and real-time Server-Sent Events (SSE) control plane for [`@onimurasame/numberone`](https://github.com/onimurasame/numberone) streams.**
+**Event-sourced, non-blocking aggregation bridge and real-time Server-Sent Events (SSE) control plane for [`@shadow-software-platform/numberone`](https://github.com/Shadow-Software-Platform/numberone) streams.**
 
-[![CI](https://github.com/onimurasame/numberone-bridge/actions/workflows/ci.yml/badge.svg)](https://github.com/onimurasame/numberone-bridge/actions/workflows/ci.yml)
+[![CI](https://github.com/Shadow-Software-Platform/numberone-bridge/actions/workflows/ci.yml/badge.svg)](https://github.com/Shadow-Software-Platform/numberone-bridge/actions/workflows/ci.yml)
 [![License: AGPL v3](https://img.shields.io/badge/License-AGPL%20v3-059669.svg)](./LICENSE)
 
 ---
@@ -44,7 +44,7 @@ BRIDGE_CORS_ORIGIN="https://vectorux.example.com" \
 node dist/cli.js serve --api-only --host 0.0.0.0 --port 4100 --data-dir /var/lib/numberone-bridge
 ```
 
-### Connect a Live Local `@onimurasame/numberone` Workspace
+### Connect a Live Local `@shadow-software-platform/numberone` Workspace
 
 Stream events non-blockingly from any folder initialized with `n1 attach .`:
 
@@ -82,4 +82,4 @@ npm test
 
 ## License
 
-Licensed under the **[GNU Affero General Public License v3.0 or later (`AGPL-3.0-or-later`)](./LICENSE)** (see [`LICENSE`](./LICENSE) and [`NOTICE`](./NOTICE)), matching [`@onimurasame/numberone`](https://github.com/onimurasame/numberone).
+Licensed under the **[GNU Affero General Public License v3.0 or later (`AGPL-3.0-or-later`)](./LICENSE)** (see [`LICENSE`](./LICENSE) and [`NOTICE`](./NOTICE)), matching [`@shadow-software-platform/numberone`](https://github.com/Shadow-Software-Platform/numberone).

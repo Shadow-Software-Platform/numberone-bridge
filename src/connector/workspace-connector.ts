@@ -53,7 +53,7 @@ export interface WorkspaceConnectorOptions {
 }
 
 /**
- * Non-blocking connector that watches a local `@onimurasame/numberone` workspace's
+ * Non-blocking connector that watches a local `@shadow-software-platform/numberone` workspace's
  * `.numberone/stream/events/` directory and streams new events into Number One Bridge
  * (either directly into an embedded `BridgeEngine` or over HTTP).
  */
