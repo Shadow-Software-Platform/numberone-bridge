@@ -1,0 +1,33 @@
+Number One Bridge (n1-bridge) — Event-sourced, non-blocking aggregation bridge
+and real-time SSE control plane for Number One (n1) streams.
+
+Copyright (C) 2026 Raul Astudillo and Number One Bridge Contributors
+https://github.com/onimurasame/numberone-bridge
+
+This program is free software: you can redistribute it and/or modify
+it under the terms of the GNU Affero General Public License as published
+by the Free Software Foundation, either version 3 of the License, or
+(at your option) any later version.
+
+This program is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+GNU Affero General Public License for more details.
+
+You should have received a copy of the GNU Affero General Public License
+along with this program in the LICENSE file.  If not, see
+<https://www.gnu.org/licenses/>.
+
+SPDX-License-Identifier: AGPL-3.0-or-later
+
+Scope Clarification
+-------------------
+Aggregating or observing `.numberone/` streams through Number One Bridge does
+NOT relicense or impose AGPL-3.0 terms on the user's repositories, source code,
+or event logs. The GNU AGPL-3.0-or-later terms apply solely to Number One Bridge
+itself, derivative works based on Number One Bridge, and modified versions made
+available to users over a computer network (Section 13 of the GNU AGPL v3.0).
+
+Third-Party Notices
+-------------------
+- `zod` (runtime dependency): MIT License.

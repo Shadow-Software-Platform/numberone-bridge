@@ -1,0 +1,72 @@
+{
+  "name": "@onimurasame/numberone-bridge",
+  "version": "0.1.0",
+  "description": "Event-sourced, non-blocking aggregation bridge and real-time SSE control plane for Number One (n1) streams — grouped by Tenant, Group, and Owner with hierarchical RBAC.",
+  "type": "module",
+  "main": "dist/index.js",
+  "types": "dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    },
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "dist",
+    "ui",
+    "README.md",
+    "LICENSE",
+    "NOTICE"
+  ],
+  "bin": {
+    "numberone-bridge": "dist/cli.js",
+    "n1-bridge": "dist/cli.js"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/onimurasame/numberone-bridge.git"
+  },
+  "homepage": "https://github.com/onimurasame/numberone-bridge",
+  "bugs": {
+    "url": "https://github.com/onimurasame/numberone-bridge/issues"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json && node -e \"import('node:fs/promises').then(fs => fs.chmod('dist/cli.js', 0o755))\"",
+    "dev": "tsx src/cli.ts serve --demo",
+    "start": "node dist/cli.js serve",
+    "typecheck": "tsc -p tsconfig.typecheck.json --noEmit",
+    "pretest": "npm run build",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "clean": "rm -rf dist"
+  },
+  "keywords": [
+    "numberone",
+    "event-sourcing",
+    "cqrs",
+    "sse",
+    "server-sent-events",
+    "non-blocking",
+    "multi-tenant",
+    "rbac",
+    "stream-aggregation",
+    "observability"
+  ],
+  "license": "AGPL-3.0-or-later",
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "dependencies": {
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.6",
+    "tsx": "^4.23.15",
+    "typescript": "^7.0.2",
+    "vitest": "^5.1.1"
+  }
+}

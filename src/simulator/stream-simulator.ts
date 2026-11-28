@@ -1,0 +1,362 @@
+import { AuthenticatedPrincipal, NumberOneEventType } from '../core/types.js';
+import { BridgeEngine } from '../engine/bridge-engine.js';
+
+const SYSTEM_ADMIN: AuthenticatedPrincipal = {
+  principalId: 'system:admin',
+  displayName: 'Bridge System Admin',
+  isSystemAdmin: true,
+  authMethod: 'admin_token'
+};
+
+interface EventTemplate {
+  type: NumberOneEventType;
+  harness: string;
+  actorKind: 'human' | 'ai-agent' | 'numberone' | 'officer' | 'watcher' | 'git-hook';
+  summary: (repoName: string, tick: number) => string;
+  tags: string[];
+  paths: string[];
+  buildPayload: (repoName: string, tick: number) => Record<string, unknown>;
+}
+
+const TEMPLATES: EventTemplate[] = [
+  {
+    type: 'fs.modified',
+    harness: 'watcher',
+    actorKind: 'watcher',
+    summary: (r, t) => `Modified non-blocking stream handler in ${r} (rev ${t})`,
+    tags: ['fs', 'non-blocking'],
+    paths: ['src/core/stream-store.ts', 'src/server/http-server.ts'],
+    buildPayload: (_r, t) => ({ linesAdded: 12 + (t % 35), linesRemoved: 4 + (t % 11), diffSnippet: '+ async function flushSegment() {}' })
+  },
+  {
+    type: 'git.commit',
+    harness: 'git-hook',
+    actorKind: 'git-hook',
+    summary: (r, t) => `feat(${r}): commit #${t} hardening hash-chain verification`,
+    tags: ['git', 'release'],
+    paths: ['src/store/async-event-store.ts'],
+    buildPayload: (_r, t) => ({ branch: 'main', commitSha: `a94f${String(t).padStart(4, '0')}c812`, filesChanged: 3 })
+  },
+  {
+    type: 'chat.turn',
+    harness: 'claude-code',
+    actorKind: 'ai-agent',
+    summary: (r) => `Reviewed backpressure queue bounds for ${r} SSE channels`,
+    tags: ['ai-agent', 'sse'],
+    paths: ['src/sse/sse-hub.ts'],
+    buildPayload: () => ({ model: 'claude-sonnet', tokenBudgetRemaining: 64200, consultedLessons: 2 })
+  },
+  {
+    type: 'chat.thinking',
+    harness: 'antigravity',
+    actorKind: 'ai-agent',
+    summary: (r) => `Evaluating multi-tenant RBAC isolation invariants for ${r}`,
+    tags: ['rbac', 'architecture'],
+    paths: ['src/domain/rbac.ts'],
+    buildPayload: () => ({ hypothesis: 'Group owner > collaborator > reader precedence stays monotonic', confidence: 0.96 })
+  },
+  {
+    type: 'exec.completed',
+    harness: 'cli',
+    actorKind: 'human',
+    summary: (r, t) => `vitest run passed (48/48 specs) in ${r} [run #${t}]`,
+    tags: ['tests', 'ci'],
+    paths: ['tests/'],
+    buildPayload: (_r, t) => ({ command: 'npm test', exitCode: 0, durationMs: 420 + (t % 290) })
+  },
+  {
+    type: 'lesson.captured',
+    harness: 'cursor',
+    actorKind: 'numberone',
+    summary: (r) => `Lesson captured in ${r}: coalesce slow SSE consumers to snapshot resync`,
+    tags: ['lesson', 'backpressure', 'sse'],
+    paths: ['src/sse/sse-hub.ts'],
+    buildPayload: () => ({
+      severity: 'high',
+      rootCause: 'Unbounded socket buffer growth under stalled browser tabs',
+      preventionRule: 'Cap per-client queue at 256 frames and emit resync on drain'
+    })
+  },
+  {
+    type: 'directive.issued',
+    harness: 'mcp',
+    actorKind: 'numberone',
+    summary: (r) => `Directive L2 in ${r}: zero synchronous fs.* calls on request path`,
+    tags: ['directive', 'non-blocking'],
+    paths: ['src/'],
+    buildPayload: () => ({ severity: 'blocking', precedence: 'L2_NUMBER_ONE_DIRECTIVE' })
+  },
+  {
+    type: 'crew.consensus',
+    harness: 'codex',
+    actorKind: 'officer',
+    summary: (r) => `BMAD Bridge Crew reached consensus on ${r} release readiness`,
+    tags: ['bmad', 'party-mode'],
+    paths: ['Dockerfile', '.github/workflows/ci.yml'],
+    buildPayload: () => ({ officers: ['engineering', 'security', 'bridge'], consensusReached: true })
+  },
+  {
+    type: 'officer.kpi.measured',
+    harness: 'mcp',
+    actorKind: 'officer',
+    summary: (r, t) => {
+      const roles = ['engineering', 'security', 'bridge'];
+      const role = roles[t % roles.length]!;
+      return `Measured ${role} KPI score in ${r}`;
+    },
+    tags: ['kpi', 'evolution'],
+    paths: ['src/'],
+    buildPayload: (_r, t) => {
+      const roles = ['engineering', 'security', 'bridge'];
+      const officer = roles[t % roles.length]!;
+      const score = 84 + ((t * 7) % 15);
+      return { officer, score, delta: +1.4 };
+    }
+  },
+  {
+    type: 'issue.opened',
+    harness: 'github',
+    actorKind: 'human',
+    summary: (r, t) => `Track VectorUX contract compatibility check #${t} in ${r}`,
+    tags: ['issue', 'vectorux'],
+    paths: ['docs/API_AND_SSE_CONTRACT.md'],
+    buildPayload: (_r, t) => ({ issueId: `iss-${t % 5}`, priority: 'medium' })
+  },
+  {
+    type: 'issue.resolved',
+    harness: 'github',
+    actorKind: 'human',
+    summary: (r, t) => `Resolved stream contract verification #${t} in ${r}`,
+    tags: ['issue', 'resolved'],
+    paths: ['docs/API_AND_SSE_CONTRACT.md'],
+    buildPayload: (_r, t) => ({ issueId: `iss-${t % 5}`, resolution: 'Verified by SSE contract test suite' })
+  },
+  {
+    type: 'sync.pushed',
+    harness: 'sync',
+    actorKind: 'numberone',
+    summary: (r, t) => `Mirrored batch #${t} from ${r} to distributed persistence fabric`,
+    tags: ['sync', 'github'],
+    paths: ['.numberone/sync/ledger.json'],
+    buildPayload: (_r, t) => ({ backend: 'github', pushedCount: 3 + (t % 7) })
+  }
+];
+
+/**
+ * Seeds a realistic multi-tenant / multi-group / multi-owner demo workspace and optionally
+ * streams live hash-chained Number One events at a configurable cadence for real-time SSE previews.
+ */
+export class BridgeStreamSimulator {
+  private readonly engine: BridgeEngine;
+  private timer: NodeJS.Timeout | null = null;
+  private tick = 0;
+  private intervalMs = 2200;
+
+  constructor(engine: BridgeEngine) {
+    this.engine = engine;
+  }
+
+  public isRunning(): boolean {
+    return this.timer !== null;
+  }
+
+  public async seedDemoTopologyIfEmpty(): Promise<{ seeded: boolean }> {
+    if (Object.keys(this.engine.projection.tenants).length > 0) {
+      return { seeded: false };
+    }
+
+    // Register demo principals across the entire RBAC hierarchy
+    const principals = [
+      { principalId: 'user:raul', displayName: 'Raul Astudillo', kind: 'human' as const },
+      { principalId: 'user:elena', displayName: 'Elena Vance', kind: 'human' as const },
+      { principalId: 'user:maya', displayName: 'Maya Lin', kind: 'human' as const },
+      { principalId: 'user:sam', displayName: 'Sam Rivera', kind: 'human' as const },
+      { principalId: 'user:liam', displayName: 'Liam O’Connor', kind: 'human' as const },
+      { principalId: 'svc:ci-shipper', displayName: 'CI Stream Shipper', kind: 'service' as const }
+    ];
+    for (const p of principals) {
+      await this.engine.registerPrincipal(SYSTEM_ADMIN, p);
+    }
+
+    // Tenant 1: Starfleet Engineering (Tenant Owner: user:raul)
+    const { tenant: starfleet } = await this.engine.createTenant(SYSTEM_ADMIN, {
+      slug: 'starfleet-engineering',
+      name: 'Starfleet Engineering',
+      description: 'Core Number One runtime, Bridge control plane, and security governance.',
+      ownerId: 'user:raul'
+    });
+    await this.engine.grantTenantRole(SYSTEM_ADMIN, starfleet.tenantId, 'user:elena', 'member');
+    await this.engine.grantTenantRole(SYSTEM_ADMIN, starfleet.tenantId, 'user:maya', 'member');
+    await this.engine.grantTenantRole(SYSTEM_ADMIN, starfleet.tenantId, 'user:liam', 'member');
+
+    // Group 1A: Core Platform (Group Owner: user:raul, Collaborator: user:maya, Reader: user:liam)
+    const { group: corePlatform } = await this.engine.createGroup(SYSTEM_ADMIN, starfleet.tenantId, {
+      slug: 'core-platform',
+      name: 'Core Platform',
+      description: 'Primary Number One CLI, Bridge server, and VectorUX frontend.',
+      ownerId: 'user:raul'
+    });
+    await this.engine.grantGroupRole(SYSTEM_ADMIN, corePlatform.groupId, 'user:maya', 'collaborator');
+    await this.engine.grantGroupRole(SYSTEM_ADMIN, corePlatform.groupId, 'user:liam', 'reader');
+
+    const { repo: repoN1 } = await this.engine.registerRepo(SYSTEM_ADMIN, corePlatform.groupId, {
+      slug: 'numberone',
+      name: 'numberone',
+      description: 'Harness-agnostic event-sourced workspace curator & System of Record.',
+      ownerId: 'user:raul',
+      remoteUrl: 'https://github.com/onimurasame/numberone',
+      defaultBranch: 'master',
+      tags: ['core', 'cli', 'mcp']
+    });
+    await this.engine.grantRepoRole(SYSTEM_ADMIN, repoN1.repoId, 'user:sam', 'reader');
+
+    const { repo: repoBridge } = await this.engine.registerRepo(SYSTEM_ADMIN, corePlatform.groupId, {
+      slug: 'numberone-bridge',
+      name: 'numberone-bridge',
+      description: 'Non-blocking event-sourced SSE aggregation bridge.',
+      ownerId: 'user:maya',
+      remoteUrl: 'https://github.com/onimurasame/numberone-bridge',
+      defaultBranch: 'master',
+      tags: ['bridge', 'sse', 'cqrs']
+    });
+    await this.engine.grantRepoRole(SYSTEM_ADMIN, repoBridge.repoId, 'user:liam', 'reader');
+
+    const { repo: repoVector } = await this.engine.registerRepo(SYSTEM_ADMIN, corePlatform.groupId, {
+      slug: 'vector-ux',
+      name: 'vector-ux',
+      description: 'Next-generation realtime telemetry interface for Number One Bridge.',
+      ownerId: 'user:raul',
+      defaultBranch: 'main',
+      tags: ['ui', 'vectorux', 'sse']
+    });
+
+    // Group 1B: Security & Governance (Group Owner: user:elena, Collaborator: user:maya, Reader: user:liam)
+    const { group: secGov } = await this.engine.createGroup(SYSTEM_ADMIN, starfleet.tenantId, {
+      slug: 'security-governance',
+      name: 'Security & Governance',
+      description: 'DevSecOps guardrails, policy enforcement, and cryptographic audit trails.',
+      ownerId: 'user:elena'
+    });
+    await this.engine.grantGroupRole(SYSTEM_ADMIN, secGov.groupId, 'user:maya', 'collaborator');
+    await this.engine.grantGroupRole(SYSTEM_ADMIN, secGov.groupId, 'user:liam', 'reader');
+
+    const { repo: repoPolicy } = await this.engine.registerRepo(SYSTEM_ADMIN, secGov.groupId, {
+      slug: 'policy-guard',
+      name: 'policy-guard',
+      description: 'L1/L2/L3 authoritative policy gate engine.',
+      ownerId: 'user:elena',
+      defaultBranch: 'main',
+      tags: ['security', 'opa', 'directives']
+    });
+    await this.engine.grantRepoRole(SYSTEM_ADMIN, repoPolicy.repoId, 'user:sam', 'reader');
+
+    // Tenant 2: Robotics Academy (Tenant Owner: user:elena)
+    const { tenant: robotics } = await this.engine.createTenant(SYSTEM_ADMIN, {
+      slug: 'robotics-academy',
+      name: 'Robotics Academy',
+      description: 'Student STEM telemetry streams and autonomous rover arenas.',
+      ownerId: 'user:elena'
+    });
+
+    const { group: rovers } = await this.engine.createGroup(SYSTEM_ADMIN, robotics.tenantId, {
+      slug: 'autonomous-rovers',
+      name: 'Autonomous Rovers',
+      description: 'Safety-gated rover navigation and aerodynamics flight lab.',
+      ownerId: 'user:maya'
+    });
+    await this.engine.grantGroupRole(SYSTEM_ADMIN, rovers.groupId, 'user:sam', 'collaborator');
+    await this.engine.grantGroupRole(SYSTEM_ADMIN, rovers.groupId, 'user:liam', 'reader');
+
+    const { repo: repoRover } = await this.engine.registerRepo(SYSTEM_ADMIN, rovers.groupId, {
+      slug: 'robohawks-arena',
+      name: 'robohawks-arena',
+      description: 'Autonomous rover L2 laser safety gate simulation stream.',
+      ownerId: 'user:sam',
+      defaultBranch: 'main',
+      tags: ['robotics', 'stem', 'threejs']
+    });
+
+    const { repo: repoGlider } = await this.engine.registerRepo(SYSTEM_ADMIN, rovers.groupId, {
+      slug: 'science-fair-glider',
+      name: 'science-fair-glider',
+      description: 'Paper glider aerodynamics experiment notebook stream.',
+      ownerId: 'user:maya',
+      defaultBranch: 'main',
+      tags: ['science-fair', 'telemetry']
+    });
+
+    // Seed initial baseline Number One events across all 6 streams so sparklines & KPIs render immediately
+    const initialRepos = [repoN1, repoBridge, repoVector, repoPolicy, repoRover, repoGlider];
+    for (const r of initialRepos) {
+      await this.emitBurstForRepo(r.repoId, r.name, 4);
+    }
+
+    return { seeded: true };
+  }
+
+  public start(intervalMs = 2200): void {
+    this.intervalMs = Math.max(400, intervalMs);
+    if (this.timer) return;
+    this.timer = setInterval(() => {
+      void this.emitNextEvent().catch(() => {
+        // Non-fatal simulation tick
+      });
+    }, this.intervalMs);
+    this.timer.unref();
+  }
+
+  public stop(): void {
+    if (this.timer) {
+      clearInterval(this.timer);
+      this.timer = null;
+    }
+  }
+
+  public async emitBurst(count = 6): Promise<number> {
+    const activeRepos = Object.values(this.engine.projection.repos).filter(
+      (r) => r.status === 'active'
+    );
+    if (activeRepos.length === 0) return 0;
+
+    let emitted = 0;
+    const bounded = Math.min(40, Math.max(1, count));
+    for (let i = 0; i < bounded; i++) {
+      const repo = activeRepos[(this.tick + i) % activeRepos.length]!;
+      await this.emitBurstForRepo(repo.repoId, repo.name, 1);
+      emitted++;
+    }
+    return emitted;
+  }
+
+  private async emitNextEvent(): Promise<void> {
+    const activeRepos = Object.values(this.engine.projection.repos).filter(
+      (r) => r.status === 'active'
+    );
+    if (activeRepos.length === 0) return;
+    const repo = activeRepos[this.tick % activeRepos.length]!;
+    await this.emitBurstForRepo(repo.repoId, repo.name, 1);
+  }
+
+  private async emitBurstForRepo(repoId: string, repoName: string, count: number): Promise<void> {
+    const batch = [];
+    for (let i = 0; i < count; i++) {
+      this.tick++;
+      const tpl = TEMPLATES[this.tick % TEMPLATES.length]!;
+      batch.push({
+        type: tpl.type,
+        summary: tpl.summary(repoName, this.tick),
+        actor: {
+          kind: tpl.actorKind,
+          id: tpl.actorKind === 'human' ? 'user:maya' : `${tpl.actorKind}:${tpl.harness}`,
+          name: tpl.harness
+        },
+        harness: tpl.harness,
+        sessionId: `sim-session-${repoId.slice(-6)}-${Math.floor(this.tick / 12)}`,
+        tags: tpl.tags,
+        affectedPaths: tpl.paths,
+        payload: tpl.buildPayload(repoName, this.tick)
+      });
+    }
+    await this.engine.ingestStreamEvents(SYSTEM_ADMIN, repoId, { events: batch });
+  }
+}

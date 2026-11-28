@@ -1,0 +1,385 @@
+import type { IncomingMessage, ServerResponse } from 'node:http';
+import { performance } from 'node:perf_hooks';
+import {
+  AuthenticatedPrincipal,
+  BridgeEvent,
+  SseFilter
+} from '../core/types.js';
+import { generateUlid } from '../core/ulid.js';
+import { canReadBridgeEvent } from '../domain/rbac.js';
+import { BridgeProjection } from '../projections/bridge-projection.js';
+import { AsyncEventStore } from '../store/async-event-store.js';
+
+export interface SseHubOptions {
+  heartbeatMs?: number;
+  maxClientQueue?: number;
+  maxReplayCatchupEvents?: number;
+}
+
+interface SseClient {
+  id: string;
+  actor: AuthenticatedPrincipal;
+  filter: SseFilter;
+  res: ServerResponse;
+  pendingFrames: string[];
+  draining: boolean;
+  needsResync: boolean;
+  closed: boolean;
+  connectedAt: string;
+  framesSent: number;
+  droppedFrames: number;
+}
+
+export interface SseHubStats {
+  activeClients: number;
+  totalConnections: number;
+  totalFramesSent: number;
+  totalDroppedFrames: number;
+  eventLoopLagMs: number;
+}
+
+function formatSseFrame(eventName: string, data: unknown, id?: string | number): string {
+  const parts: string[] = [];
+  if (id !== undefined) parts.push(`id: ${id}`);
+  parts.push(`event: ${eventName}`);
+  parts.push(`data: ${JSON.stringify(data)}`);
+  return parts.join('\n') + '\n\n';
+}
+
+/**
+ * Non-blocking, backpressure-aware, RBAC-enforced Server-Sent Events (SSE) fan-out hub.
+ *
+ * - Never blocks the event loop or healthy consumers when a slow client stalls.
+ * - Filters every frame against the client's authenticated RBAC permissions & scope filters.
+ * - Supports `Last-Event-ID` cursor resumption and automatic `resync` coalescing.
+ */
+export class SseHub {
+  private readonly store: AsyncEventStore;
+  private readonly projection: BridgeProjection;
+  private readonly heartbeatMs: number;
+  private readonly maxClientQueue: number;
+  private readonly maxReplayCatchupEvents: number;
+
+  private readonly clients = new Map<string, SseClient>();
+  private heartbeatTimer: NodeJS.Timeout | null = null;
+  private lagProbeTimer: NodeJS.Timeout | null = null;
+  private lastLagCheckMs = performance.now();
+  private measuredLoopLagMs = 0;
+
+  private totalConnections = 0;
+  private totalFramesSent = 0;
+  private totalDroppedFrames = 0;
+
+  constructor(store: AsyncEventStore, projection: BridgeProjection, options: SseHubOptions = {}) {
+    this.store = store;
+    this.projection = projection;
+    this.heartbeatMs = Math.max(2_000, options.heartbeatMs ?? 15_000);
+    this.maxClientQueue = Math.max(16, options.maxClientQueue ?? 256);
+    this.maxReplayCatchupEvents = Math.max(20, options.maxReplayCatchupEvents ?? 200);
+  }
+
+  public start(): void {
+    if (!this.heartbeatTimer) {
+      this.heartbeatTimer = setInterval(() => {
+        this.broadcastHeartbeat();
+      }, this.heartbeatMs);
+      this.heartbeatTimer.unref();
+    }
+
+    if (!this.lagProbeTimer) {
+      this.lastLagCheckMs = performance.now();
+      this.lagProbeTimer = setInterval(() => {
+        const now = performance.now();
+        const drift = Math.max(0, now - this.lastLagCheckMs - 1000);
+        this.measuredLoopLagMs = Math.round(drift * 100) / 100;
+        this.lastLagCheckMs = now;
+      }, 1000);
+      this.lagProbeTimer.unref();
+    }
+  }
+
+  public stop(): void {
+    if (this.heartbeatTimer) {
+      clearInterval(this.heartbeatTimer);
+      this.heartbeatTimer = null;
+    }
+    if (this.lagProbeTimer) {
+      clearInterval(this.lagProbeTimer);
+      this.lagProbeTimer = null;
+    }
+    for (const client of this.clients.values()) {
+      this.closeClient(client);
+    }
+    this.clients.clear();
+  }
+
+  public getStats(): SseHubStats {
+    return {
+      activeClients: this.clients.size,
+      totalConnections: this.totalConnections,
+      totalFramesSent: this.totalFramesSent,
+      totalDroppedFrames: this.totalDroppedFrames,
+      eventLoopLagMs: this.measuredLoopLagMs
+    };
+  }
+
+  public async handleConnection(
+    req: IncomingMessage,
+    res: ServerResponse,
+    actor: AuthenticatedPrincipal,
+    filter: SseFilter,
+    lastEventIdRaw?: string
+  ): Promise<void> {
+    res.statusCode = 200;
+    res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-cache, no-transform');
+    res.setHeader('Connection', 'keep-alive');
+    res.setHeader('X-Accel-Buffering', 'no');
+    res.flushHeaders?.();
+
+    const client: SseClient = {
+      id: `sse_${generateUlid()}`,
+      actor,
+      filter,
+      res,
+      pendingFrames: [],
+      draining: false,
+      needsResync: false,
+      closed: false,
+      connectedAt: new Date().toISOString(),
+      framesSent: 0,
+      droppedFrames: 0
+    };
+
+    this.clients.set(client.id, client);
+    this.totalConnections++;
+
+    const cleanup = () => {
+      if (!client.closed) {
+        client.closed = true;
+        this.clients.delete(client.id);
+      }
+    };
+
+    req.on('close', cleanup);
+    res.on('close', cleanup);
+    res.on('error', cleanup);
+    res.on('drain', () => {
+      this.onClientDrain(client);
+    });
+
+    // Advise reconnect delay
+    this.enqueueFrame(client, 'retry: 3000\n\n');
+
+    const lastSeqParsed = lastEventIdRaw ? Number.parseInt(lastEventIdRaw, 10) : Number.NaN;
+    const currentSeq = this.projection.lastSeq;
+
+    if (
+      Number.isSafeInteger(lastSeqParsed) &&
+      lastSeqParsed > 0 &&
+      lastSeqParsed < currentSeq &&
+      currentSeq - lastSeqParsed <= this.maxReplayCatchupEvents
+    ) {
+      // Stream missed authorized events asynchronously from the event store
+      for await (const ev of this.store.streamEvents(lastSeqParsed + 1)) {
+        if (client.closed) return;
+        this.dispatchEventToClient(client, ev);
+      }
+      // Also push a fresh snapshot so sliding-window metrics align immediately
+      this.sendSnapshotToClient(client, 'snapshot');
+    } else {
+      this.sendSnapshotToClient(client, 'snapshot');
+    }
+  }
+
+  /**
+   * Non-blocking fan-out of newly persisted BridgeEvents to all connected SSE clients.
+   */
+  public publish(events: BridgeEvent[]): void {
+    if (this.clients.size === 0 || events.length === 0) return;
+    // Schedule fan-out on the next turn so ingestion ACK returns without waiting on SSE formatting
+    setImmediate(() => {
+      for (const ev of events) {
+        for (const client of this.clients.values()) {
+          if (client.closed) continue;
+          this.dispatchEventToClient(client, ev);
+        }
+      }
+    });
+  }
+
+  private matchesScopeFilter(event: BridgeEvent, filter: SseFilter): boolean {
+    if (filter.repoId && event.repoId && event.repoId !== filter.repoId) return false;
+    if (filter.groupId && event.groupId && event.groupId !== filter.groupId) return false;
+    if (filter.tenantId && event.tenantId && event.tenantId !== filter.tenantId) return false;
+    if (filter.ownerId && event.ownerId && event.ownerId !== filter.ownerId) return false;
+    return true;
+  }
+
+  private dispatchEventToClient(client: SseClient, event: BridgeEvent): void {
+    // Check if an RBAC revocation directly affected this connected client so we force an authorized resync
+    const affectedPrincipalId =
+      typeof event.payload.principalId === 'string' ? event.payload.principalId : null;
+    const isSelfPermissionChange =
+      affectedPrincipalId === client.actor.principalId &&
+      (event.type === 'tenant.role.revoked' ||
+        event.type === 'tenant.role.granted' ||
+        event.type === 'group.role.revoked' ||
+        event.type === 'group.role.granted' ||
+        event.type === 'repo.role.revoked' ||
+        event.type === 'repo.role.granted');
+
+    if (isSelfPermissionChange) {
+      this.sendSnapshotToClient(client, 'resync');
+      return;
+    }
+
+    if (!canReadBridgeEvent(this.projection, client.actor, event)) return;
+    if (!this.matchesScopeFilter(event, client.filter)) return;
+
+    if (event.type === 'stream.event.ingested' && event.repoId) {
+      const streamView = this.projection.buildRepoStreamView(client.actor, event.repoId);
+      if (!streamView) return;
+      const latestEvent =
+        streamView.recentEvents.find((e) => e.bridgeSeq === event.globalSeq) ??
+        streamView.recentEvents[streamView.recentEvents.length - 1] ??
+        null;
+
+      const payload = {
+        bridgeSeq: event.globalSeq,
+        bridgeEventId: event.id,
+        timestamp: event.timestamp,
+        repoId: streamView.repoId,
+        tenantId: streamView.tenantId,
+        tenantName: streamView.tenantName,
+        groupId: streamView.groupId,
+        groupName: streamView.groupName,
+        ownerId: streamView.ownerId,
+        ownerDisplayName: streamView.ownerDisplayName,
+        streamEvent: latestEvent,
+        metrics: streamView.metrics
+      };
+
+      this.enqueueFrame(client, formatSseFrame('stream.growth', payload, event.globalSeq));
+      return;
+    }
+
+    // Topology / RBAC change: deliver concise event + updated authorized snapshot
+    const topologyPayload = {
+      bridgeSeq: event.globalSeq,
+      bridgeEventId: event.id,
+      timestamp: event.timestamp,
+      type: event.type,
+      actorId: event.actorId,
+      tenantId: event.tenantId,
+      groupId: event.groupId,
+      repoId: event.repoId,
+      ownerId: event.ownerId,
+      payload: event.payload,
+      snapshot: this.buildClientSnapshotPayload(client)
+    };
+    this.enqueueFrame(client, formatSseFrame('topology.changed', topologyPayload, event.globalSeq));
+  }
+
+  private buildClientSnapshotPayload(client: SseClient) {
+    const aggregated = this.projection.buildAggregatedView(client.actor, {
+      groupBy: client.filter.groupBy,
+      tenantId: client.filter.tenantId,
+      groupId: client.filter.groupId,
+      ownerId: client.filter.ownerId,
+      repoId: client.filter.repoId
+    });
+    return {
+      bridgeSeq: this.projection.lastSeq,
+      bridgeHash: this.projection.lastHash,
+      actor: client.actor,
+      aggregated,
+      tenants: this.projection.listVisibleTenants(client.actor),
+      groups: this.projection.listVisibleGroups(client.actor, client.filter.tenantId)
+    };
+  }
+
+  private sendSnapshotToClient(client: SseClient, eventName: 'snapshot' | 'resync'): void {
+    const payload = this.buildClientSnapshotPayload(client);
+    this.enqueueFrame(client, formatSseFrame(eventName, payload, this.projection.lastSeq));
+  }
+
+  private broadcastHeartbeat(): void {
+    if (this.clients.size === 0) return;
+    const payload = {
+      ts: new Date().toISOString(),
+      bridgeSeq: this.projection.lastSeq,
+      activeClients: this.clients.size,
+      eventLoopLagMs: this.measuredLoopLagMs
+    };
+    const frame = formatSseFrame('heartbeat', payload);
+    for (const client of this.clients.values()) {
+      if (client.closed || client.draining) continue;
+      this.enqueueFrame(client, frame);
+    }
+  }
+
+  private enqueueFrame(client: SseClient, frame: string): void {
+    if (client.closed || client.res.writableEnded || client.res.destroyed) {
+      client.closed = true;
+      this.clients.delete(client.id);
+      return;
+    }
+
+    if (client.draining) {
+      if (client.pendingFrames.length >= this.maxClientQueue) {
+        // Backpressure overflow: coalesce stale deltas into a single fresh resync on drain
+        const dropped = client.pendingFrames.length + 1;
+        client.pendingFrames.length = 0;
+        client.needsResync = true;
+        client.droppedFrames += dropped;
+        this.totalDroppedFrames += dropped;
+        return;
+      }
+      client.pendingFrames.push(frame);
+      return;
+    }
+
+    const ok = client.res.write(frame);
+    client.framesSent++;
+    this.totalFramesSent++;
+    if (!ok) {
+      client.draining = true;
+    }
+  }
+
+  private onClientDrain(client: SseClient): void {
+    if (client.closed) return;
+    client.draining = false;
+
+    if (client.needsResync) {
+      client.needsResync = false;
+      client.pendingFrames.length = 0;
+      this.sendSnapshotToClient(client, 'resync');
+      return;
+    }
+
+    while (client.pendingFrames.length > 0 && !client.draining && !client.closed) {
+      const next = client.pendingFrames.shift()!;
+      const ok = client.res.write(next);
+      client.framesSent++;
+      this.totalFramesSent++;
+      if (!ok) {
+        client.draining = true;
+        break;
+      }
+    }
+  }
+
+  private closeClient(client: SseClient): void {
+    if (client.closed) return;
+    client.closed = true;
+    try {
+      if (!client.res.writableEnded) {
+        client.res.end();
+      }
+    } catch {
+      // Ignore already-closed sockets
+    }
+  }
+}

@@ -1,0 +1,1132 @@
+import { GENESIS_HASH } from '../core/hash.js';
+import { isSafeRecordKey } from '../core/redactor.js';
+import {
+  ActivityStatus,
+  AggregatedBucket,
+  AggregatedView,
+  AggregationGroupBy,
+  ApiTokenRecord,
+  AuthenticatedPrincipal,
+  BridgeEvent,
+  ChainIntegrityStatus,
+  GroupRecord,
+  GroupRole,
+  GrowthBucket,
+  IngestedStreamEventView,
+  NumberOneActor,
+  NumberOneEventType,
+  PrincipalRecord,
+  RepoRole,
+  RepoStreamRecord,
+  RepoStreamSummaryView,
+  RollupMetrics,
+  STREAM_EVENT_CATEGORIES,
+  StreamEventCategory,
+  StreamMetrics,
+  TenantRecord,
+  TenantRole
+} from '../core/types.js';
+import { canReadGroup, canReadRepo, canReadTenant, evaluateRepoAuthority, RbacReadState } from '../domain/rbac.js';
+
+const MAX_RECENT_EVENTS_PER_REPO = 80;
+const MAX_INGESTED_IDS_SNAPSHOT = 50_000;
+const BUCKET_WINDOW_MS = 10_000; // 10s buckets for responsive realtime growth sparklines
+const BUCKET_COUNT = 24; // 4-minute rolling sparkline window
+const SLIDING_SAMPLE_MAX_AGE_MS = 5 * 60_000; // 5 minutes for 1m/5m velocity
+
+interface SlidingSample {
+  tsMs: number;
+  bytes: number;
+}
+
+interface InternalRepoTracking {
+  ingestedIds: Set<string>;
+  sessionIds: Set<string>;
+  openIssueIds: Set<string>;
+  samples: SlidingSample[];
+  bucketMap: Map<number, { events: number; bytes: number }>;
+}
+
+function createEmptyCategoryCounts(): Record<StreamEventCategory, number> {
+  return {
+    workspace: 0,
+    filesystem: 0,
+    git: 0,
+    execution: 0,
+    chat: 0,
+    issues: 0,
+    memory: 0,
+    authority: 0,
+    crew: 0,
+    kpi: 0,
+    sync: 0
+  };
+}
+
+export function createEmptyStreamMetrics(): StreamMetrics {
+  return {
+    totalEvents: 0,
+    totalPayloadBytes: 0,
+    totalBlobBytes: 0,
+    totalBytes: 0,
+    lastSourceSeq: 0,
+    lastSourceEventId: null,
+    lastSourceHash: GENESIS_HASH,
+    chainIntegrity: 'empty',
+    chainDiscontinuities: 0,
+    eventsLast1m: 0,
+    eventsLast5m: 0,
+    bytesLast1m: 0,
+    eventsPerMinute: 0,
+    bytesPerMinute: 0,
+    growthSeries: [],
+    eventCountsByCategory: createEmptyCategoryCounts(),
+    eventCountsByType: {},
+    harnesses: {},
+    actorKinds: {},
+    activeSessionsCount: 0,
+    lastSessionId: null,
+    lessonsCount: 0,
+    decisionsCount: 0,
+    directivesCount: 0,
+    openIssuesCount: 0,
+    crashesCount: 0,
+    partySessionsCount: 0,
+    officerKpis: {
+      engineering: null,
+      security: null,
+      bridge: null
+    },
+    firstActivityAt: null,
+    lastActivityAt: null,
+    activityStatus: 'dormant'
+  };
+}
+
+function computeActivityStatus(lastActivityAt: string | null, nowMs: number): ActivityStatus {
+  if (!lastActivityAt) return 'dormant';
+  const ts = Date.parse(lastActivityAt);
+  if (!Number.isFinite(ts)) return 'dormant';
+  const ageMs = Math.max(0, nowMs - ts);
+  if (ageMs <= 30_000) return 'hot';
+  if (ageMs <= 5 * 60_000) return 'active';
+  if (ageMs <= 60 * 60_000) return 'idle';
+  return 'dormant';
+}
+
+function buildGrowthSeries(
+  bucketMap: Map<number, { events: number; bytes: number }>,
+  nowMs: number
+): GrowthBucket[] {
+  const currentBucket = Math.floor(nowMs / BUCKET_WINDOW_MS) * BUCKET_WINDOW_MS;
+  const startBucket = currentBucket - (BUCKET_COUNT - 1) * BUCKET_WINDOW_MS;
+  const series: GrowthBucket[] = [];
+
+  for (let i = 0; i < BUCKET_COUNT; i++) {
+    const bMs = startBucket + i * BUCKET_WINDOW_MS;
+    const hit = bucketMap.get(bMs);
+    series.push({
+      bucketStartMs: bMs,
+      bucketIso: new Date(bMs).toISOString(),
+      events: hit?.events ?? 0,
+      bytes: hit?.bytes ?? 0
+    });
+  }
+
+  return series;
+}
+
+function mergeGrowthSeries(streams: RepoStreamSummaryView[], nowMs: number): GrowthBucket[] {
+  const currentBucket = Math.floor(nowMs / BUCKET_WINDOW_MS) * BUCKET_WINDOW_MS;
+  const startBucket = currentBucket - (BUCKET_COUNT - 1) * BUCKET_WINDOW_MS;
+  const merged = new Map<number, { events: number; bytes: number }>();
+
+  for (const s of streams) {
+    for (const b of s.metrics.growthSeries) {
+      const existing = merged.get(b.bucketStartMs) ?? { events: 0, bytes: 0 };
+      existing.events += b.events;
+      existing.bytes += b.bytes;
+      merged.set(b.bucketStartMs, existing);
+    }
+  }
+
+  const out: GrowthBucket[] = [];
+  for (let i = 0; i < BUCKET_COUNT; i++) {
+    const bMs = startBucket + i * BUCKET_WINDOW_MS;
+    const hit = merged.get(bMs);
+    out.push({
+      bucketStartMs: bMs,
+      bucketIso: new Date(bMs).toISOString(),
+      events: hit?.events ?? 0,
+      bytes: hit?.bytes ?? 0
+    });
+  }
+  return out;
+}
+
+function computeRollup(streams: RepoStreamSummaryView[], nowMs: number): RollupMetrics {
+  const categoryTotals = createEmptyCategoryCounts();
+  const harnessCounts = new Map<string, number>();
+
+  let hotStreamCount = 0;
+  let activeStreamCount = 0;
+  let totalEvents = 0;
+  let totalBytes = 0;
+  let eventsPerMinute = 0;
+  let bytesPerMinute = 0;
+  let verifiedChainCount = 0;
+  let lessonsCount = 0;
+  let directivesCount = 0;
+  let openIssuesCount = 0;
+  let crashesCount = 0;
+  let lastActivityAt: string | null = null;
+
+  for (const s of streams) {
+    const m = s.metrics;
+    if (m.activityStatus === 'hot') hotStreamCount++;
+    if (m.activityStatus === 'hot' || m.activityStatus === 'active') activeStreamCount++;
+    totalEvents += m.totalEvents;
+    totalBytes += m.totalBytes;
+    eventsPerMinute += m.eventsPerMinute;
+    bytesPerMinute += m.bytesPerMinute;
+    if (m.chainIntegrity === 'verified' || m.chainIntegrity === 'empty') {
+      verifiedChainCount++;
+    }
+    lessonsCount += m.lessonsCount;
+    directivesCount += m.directivesCount;
+    openIssuesCount += m.openIssuesCount;
+    crashesCount += m.crashesCount;
+
+    for (const cat of STREAM_EVENT_CATEGORIES) {
+      categoryTotals[cat] += m.eventCountsByCategory[cat] ?? 0;
+    }
+
+    for (const [h, info] of Object.entries(m.harnesses)) {
+      harnessCounts.set(h, (harnessCounts.get(h) ?? 0) + info.count);
+    }
+
+    if (m.lastActivityAt && (!lastActivityAt || m.lastActivityAt > lastActivityAt)) {
+      lastActivityAt = m.lastActivityAt;
+    }
+  }
+
+  const topHarnesses = Array.from(harnessCounts.entries())
+    .sort((a, b) => b[1] - a[1])
+    .slice(0, 8)
+    .map(([harness, count]) => ({ harness, count }));
+
+  return {
+    streamCount: streams.length,
+    hotStreamCount,
+    activeStreamCount,
+    totalEvents,
+    totalBytes,
+    eventsPerMinute: Math.round(eventsPerMinute * 100) / 100,
+    bytesPerMinute: Math.round(bytesPerMinute),
+    verifiedChainCount,
+    lessonsCount,
+    directivesCount,
+    openIssuesCount,
+    crashesCount,
+    topHarnesses,
+    categoryTotals,
+    growthSeries: mergeGrowthSeries(streams, nowMs),
+    lastActivityAt
+  };
+}
+
+export interface SerializedBridgeProjection {
+  lastSeq: number;
+  lastHash: string;
+  principals: Record<string, PrincipalRecord>;
+  tokens: Record<string, ApiTokenRecord>;
+  tenants: Record<string, TenantRecord>;
+  groups: Record<string, GroupRecord>;
+  repos: Record<string, RepoStreamRecord>;
+}
+
+/**
+ * Deterministic, incrementally updated CQRS Read Model for Number One Bridge.
+ * Every field is derived purely from applying ordered `BridgeEvent`s — zero mutable
+ * out-of-band state. Can be completely deleted and rebuilt from the event journal at any time.
+ */
+export class BridgeProjection implements RbacReadState {
+  public lastSeq = 0;
+  public lastHash = GENESIS_HASH;
+  public principals: Record<string, PrincipalRecord> = {};
+  public tokens: Record<string, ApiTokenRecord> = {};
+  public tenants: Record<string, TenantRecord> = {};
+  public groups: Record<string, GroupRecord> = {};
+  public repos: Record<string, RepoStreamRecord> = {};
+
+  private readonly tokensByHash = new Map<string, ApiTokenRecord>();
+  private readonly repoTracking = new Map<string, InternalRepoTracking>();
+
+  public reset(): void {
+    this.lastSeq = 0;
+    this.lastHash = GENESIS_HASH;
+    this.principals = {};
+    this.tokens = {};
+    this.tenants = {};
+    this.groups = {};
+    this.repos = {};
+    this.tokensByHash.clear();
+    this.repoTracking.clear();
+  }
+
+  public toSnapshot(): SerializedBridgeProjection {
+    const reposCopy: Record<string, RepoStreamRecord> = {};
+    for (const [id, repo] of Object.entries(this.repos)) {
+      const tracking = this.repoTracking.get(id);
+      const ids = tracking
+        ? Array.from(tracking.ingestedIds).slice(-MAX_INGESTED_IDS_SNAPSHOT)
+        : repo.ingestedSourceEventIds;
+      reposCopy[id] = {
+        ...repo,
+        ingestedSourceEventIds: ids
+      };
+    }
+
+    return {
+      lastSeq: this.lastSeq,
+      lastHash: this.lastHash,
+      principals: structuredClone(this.principals),
+      tokens: structuredClone(this.tokens),
+      tenants: structuredClone(this.tenants),
+      groups: structuredClone(this.groups),
+      repos: structuredClone(reposCopy)
+    };
+  }
+
+  public loadFromSnapshot(snap: SerializedBridgeProjection): void {
+    this.reset();
+    this.lastSeq = snap.lastSeq;
+    this.lastHash = snap.lastHash;
+    this.principals = structuredClone(snap.principals);
+    this.tokens = structuredClone(snap.tokens);
+    this.tenants = structuredClone(snap.tenants);
+    this.groups = structuredClone(snap.groups);
+    this.repos = structuredClone(snap.repos);
+
+    for (const token of Object.values(this.tokens)) {
+      if (token.active) {
+        this.tokensByHash.set(token.tokenHash, token);
+      }
+    }
+
+    for (const repo of Object.values(this.repos)) {
+      const tracking = this.getOrCreateTracking(repo.repoId);
+      for (const sourceId of repo.ingestedSourceEventIds) {
+        tracking.ingestedIds.add(sourceId);
+      }
+      for (const ev of repo.recentEvents) {
+        tracking.sessionIds.add(ev.sessionId);
+        const tsMs = Date.parse(ev.ingestedAt);
+        if (Number.isFinite(tsMs)) {
+          tracking.samples.push({ tsMs, bytes: ev.totalBytes });
+          const bMs = Math.floor(tsMs / BUCKET_WINDOW_MS) * BUCKET_WINDOW_MS;
+          const b = tracking.bucketMap.get(bMs) ?? { events: 0, bytes: 0 };
+          b.events += 1;
+          b.bytes += ev.totalBytes;
+          tracking.bucketMap.set(bMs, b);
+        }
+      }
+    }
+  }
+
+  public findActiveTokenByHash(tokenHash: string): ApiTokenRecord | null {
+    const token = this.tokensByHash.get(tokenHash);
+    if (!token || !token.active) return null;
+    return token;
+  }
+
+  public hasIngestedSourceEvent(repoId: string, sourceEventId: string): boolean {
+    return this.repoTracking.get(repoId)?.ingestedIds.has(sourceEventId) ?? false;
+  }
+
+  public getPrincipalDisplayName(principalId: string): string {
+    return this.principals[principalId]?.displayName ?? principalId;
+  }
+
+  public applyEvent(event: BridgeEvent): void {
+    if (event.globalSeq <= this.lastSeq) return;
+    this.lastSeq = event.globalSeq;
+    this.lastHash = event.hash;
+
+    const p = event.payload;
+    switch (event.type) {
+      case 'principal.registered': {
+        const principalId = String(p.principalId ?? '');
+        if (!isSafeRecordKey(principalId)) return;
+        const existing = this.principals[principalId];
+        this.principals[principalId] = {
+          principalId,
+          displayName: String(p.displayName ?? existing?.displayName ?? principalId),
+          kind: (p.kind as PrincipalRecord['kind']) ?? existing?.kind ?? 'human',
+          email: typeof p.email === 'string' ? p.email : existing?.email,
+          createdAt: existing?.createdAt ?? event.timestamp,
+          updatedAt: event.timestamp
+        };
+        break;
+      }
+
+      case 'principal.token.issued': {
+        const tokenId = String(p.tokenId ?? '');
+        const principalId = String(p.principalId ?? '');
+        const tokenHash = String(p.tokenHash ?? '');
+        if (!isSafeRecordKey(tokenId) || !tokenHash) return;
+        const record: ApiTokenRecord = {
+          tokenId,
+          principalId,
+          label: String(p.label ?? 'default'),
+          tokenHash,
+          prefix: String(p.prefix ?? 'n1b_'),
+          scopes: Array.isArray(p.scopes) ? p.scopes.map(String) : ['*'],
+          createdAt: event.timestamp,
+          active: true
+        };
+        this.tokens[tokenId] = record;
+        this.tokensByHash.set(tokenHash, record);
+        break;
+      }
+
+      case 'principal.token.revoked': {
+        const tokenId = String(p.tokenId ?? '');
+        const existing = this.tokens[tokenId];
+        if (!existing) return;
+        existing.active = false;
+        existing.revokedAt = event.timestamp;
+        this.tokensByHash.delete(existing.tokenHash);
+        break;
+      }
+
+      case 'tenant.created': {
+        const tenantId = String(event.tenantId ?? p.tenantId ?? '');
+        const ownerId = String(p.ownerId ?? event.actorId);
+        if (!isSafeRecordKey(tenantId)) return;
+        this.ensurePrincipalPlaceholder(ownerId, event.timestamp);
+        this.tenants[tenantId] = {
+          tenantId,
+          slug: String(p.slug ?? tenantId),
+          name: String(p.name ?? tenantId),
+          description: String(p.description ?? ''),
+          ownerId,
+          status: 'active',
+          members: { [ownerId]: 'owner' },
+          createdAt: event.timestamp,
+          updatedAt: event.timestamp
+        };
+        break;
+      }
+
+      case 'tenant.updated': {
+        const tenantId = String(event.tenantId ?? p.tenantId ?? '');
+        const t = this.tenants[tenantId];
+        if (!t) return;
+        if (typeof p.name === 'string') t.name = p.name;
+        if (typeof p.description === 'string') t.description = p.description;
+        t.updatedAt = event.timestamp;
+        break;
+      }
+
+      case 'tenant.archived': {
+        const tenantId = String(event.tenantId ?? p.tenantId ?? '');
+        const t = this.tenants[tenantId];
+        if (!t) return;
+        t.status = 'archived';
+        t.updatedAt = event.timestamp;
+        break;
+      }
+
+      case 'tenant.role.granted': {
+        const tenantId = String(event.tenantId ?? p.tenantId ?? '');
+        const principalId = String(p.principalId ?? '');
+        const role = p.role as TenantRole;
+        const t = this.tenants[tenantId];
+        if (!t || !isSafeRecordKey(principalId)) return;
+        this.ensurePrincipalPlaceholder(principalId, event.timestamp);
+        t.members[principalId] = role;
+        t.updatedAt = event.timestamp;
+        break;
+      }
+
+      case 'tenant.role.revoked': {
+        const tenantId = String(event.tenantId ?? p.tenantId ?? '');
+        const principalId = String(p.principalId ?? '');
+        const t = this.tenants[tenantId];
+        if (!t || !isSafeRecordKey(principalId)) return;
+        delete t.members[principalId];
+        t.updatedAt = event.timestamp;
+        break;
+      }
+
+      case 'group.created': {
+        const groupId = String(event.groupId ?? p.groupId ?? '');
+        const tenantId = String(event.tenantId ?? p.tenantId ?? '');
+        const ownerId = String(p.ownerId ?? event.actorId);
+        if (!isSafeRecordKey(groupId) || !this.tenants[tenantId]) return;
+        this.ensurePrincipalPlaceholder(ownerId, event.timestamp);
+        this.groups[groupId] = {
+          groupId,
+          tenantId,
+          slug: String(p.slug ?? groupId),
+          name: String(p.name ?? groupId),
+          description: String(p.description ?? ''),
+          status: 'active',
+          members: { [ownerId]: 'group_owner' },
+          createdAt: event.timestamp,
+          updatedAt: event.timestamp
+        };
+        break;
+      }
+
+      case 'group.updated': {
+        const groupId = String(event.groupId ?? p.groupId ?? '');
+        const g = this.groups[groupId];
+        if (!g) return;
+        if (typeof p.name === 'string') g.name = p.name;
+        if (typeof p.description === 'string') g.description = p.description;
+        g.updatedAt = event.timestamp;
+        break;
+      }
+
+      case 'group.archived': {
+        const groupId = String(event.groupId ?? p.groupId ?? '');
+        const g = this.groups[groupId];
+        if (!g) return;
+        g.status = 'archived';
+        g.updatedAt = event.timestamp;
+        break;
+      }
+
+      case 'group.role.granted': {
+        const groupId = String(event.groupId ?? p.groupId ?? '');
+        const principalId = String(p.principalId ?? '');
+        const role = p.role as GroupRole;
+        const g = this.groups[groupId];
+        if (!g || !isSafeRecordKey(principalId)) return;
+        this.ensurePrincipalPlaceholder(principalId, event.timestamp);
+        g.members[principalId] = role;
+        g.updatedAt = event.timestamp;
+        break;
+      }
+
+      case 'group.role.revoked': {
+        const groupId = String(event.groupId ?? p.groupId ?? '');
+        const principalId = String(p.principalId ?? '');
+        const g = this.groups[groupId];
+        if (!g || !isSafeRecordKey(principalId)) return;
+        delete g.members[principalId];
+        g.updatedAt = event.timestamp;
+        break;
+      }
+
+      case 'repo.registered': {
+        const repoId = String(event.repoId ?? p.repoId ?? '');
+        const tenantId = String(event.tenantId ?? p.tenantId ?? '');
+        const groupId = String(event.groupId ?? p.groupId ?? '');
+        const ownerId = String(event.ownerId ?? p.ownerId ?? event.actorId);
+        if (!isSafeRecordKey(repoId) || !this.tenants[tenantId] || !this.groups[groupId]) return;
+        this.ensurePrincipalPlaceholder(ownerId, event.timestamp);
+        this.repos[repoId] = {
+          repoId,
+          tenantId,
+          groupId,
+          ownerId,
+          slug: String(p.slug ?? repoId),
+          name: String(p.name ?? repoId),
+          description: String(p.description ?? ''),
+          remoteUrl: typeof p.remoteUrl === 'string' ? p.remoteUrl : undefined,
+          workspaceId: typeof p.workspaceId === 'string' ? p.workspaceId : undefined,
+          defaultBranch: String(p.defaultBranch ?? 'main'),
+          tags: Array.isArray(p.tags) ? p.tags.map(String) : [],
+          status: 'active',
+          members: { [ownerId]: 'owner' },
+          createdAt: event.timestamp,
+          updatedAt: event.timestamp,
+          ingestedSourceEventIds: [],
+          metrics: createEmptyStreamMetrics(),
+          recentEvents: []
+        };
+        this.getOrCreateTracking(repoId);
+        break;
+      }
+
+      case 'repo.updated': {
+        const repoId = String(event.repoId ?? p.repoId ?? '');
+        const r = this.repos[repoId];
+        if (!r) return;
+        if (typeof p.name === 'string') r.name = p.name;
+        if (typeof p.description === 'string') r.description = p.description;
+        if (typeof p.remoteUrl === 'string') r.remoteUrl = p.remoteUrl;
+        if (typeof p.defaultBranch === 'string') r.defaultBranch = p.defaultBranch;
+        if (Array.isArray(p.tags)) r.tags = p.tags.map(String);
+        r.updatedAt = event.timestamp;
+        break;
+      }
+
+      case 'repo.ownership.transferred': {
+        const repoId = String(event.repoId ?? p.repoId ?? '');
+        const newOwnerId = String(p.newOwnerId ?? '');
+        const previousOwnerRole = p.previousOwnerRole as RepoRole | 'none' | undefined;
+        const r = this.repos[repoId];
+        if (!r || !isSafeRecordKey(newOwnerId)) return;
+        const oldOwnerId = r.ownerId;
+        this.ensurePrincipalPlaceholder(newOwnerId, event.timestamp);
+        r.ownerId = newOwnerId;
+        r.members[newOwnerId] = 'owner';
+        if (oldOwnerId !== newOwnerId) {
+          if (previousOwnerRole === 'none') {
+            delete r.members[oldOwnerId];
+          } else if (previousOwnerRole === 'reader') {
+            r.members[oldOwnerId] = 'reader';
+          } else if (previousOwnerRole === 'owner') {
+            r.members[oldOwnerId] = 'owner';
+          }
+        }
+        r.updatedAt = event.timestamp;
+        break;
+      }
+
+      case 'repo.archived': {
+        const repoId = String(event.repoId ?? p.repoId ?? '');
+        const r = this.repos[repoId];
+        if (!r) return;
+        r.status = 'archived';
+        r.updatedAt = event.timestamp;
+        break;
+      }
+
+      case 'repo.role.granted': {
+        const repoId = String(event.repoId ?? p.repoId ?? '');
+        const principalId = String(p.principalId ?? '');
+        const role = p.role as RepoRole;
+        const r = this.repos[repoId];
+        if (!r || !isSafeRecordKey(principalId)) return;
+        this.ensurePrincipalPlaceholder(principalId, event.timestamp);
+        r.members[principalId] = role;
+        r.updatedAt = event.timestamp;
+        break;
+      }
+
+      case 'repo.role.revoked': {
+        const repoId = String(event.repoId ?? p.repoId ?? '');
+        const principalId = String(p.principalId ?? '');
+        const r = this.repos[repoId];
+        if (!r || !isSafeRecordKey(principalId)) return;
+        delete r.members[principalId];
+        r.updatedAt = event.timestamp;
+        break;
+      }
+
+      case 'stream.event.ingested': {
+        this.applyStreamEventIngested(event);
+        break;
+      }
+    }
+  }
+
+  private applyStreamEventIngested(event: BridgeEvent): void {
+    const repoId = String(event.repoId ?? event.payload.repoId ?? '');
+    const repo = this.repos[repoId];
+    if (!repo) return;
+
+    const p = event.payload;
+    const tracking = this.getOrCreateTracking(repoId);
+    const sourceEventId = String(p.sourceEventId ?? '');
+    if (sourceEventId && tracking.ingestedIds.has(sourceEventId)) {
+      return;
+    }
+    if (sourceEventId) {
+      tracking.ingestedIds.add(sourceEventId);
+    }
+
+    const sourceSeq = Number(p.sourceSeq ?? repo.metrics.lastSourceSeq + 1);
+    const sourceTimestamp = String(p.sourceTimestamp ?? event.timestamp);
+    const eventType = String(p.sourceType ?? 'workspace.snapshot') as NumberOneEventType;
+    const category = String(p.category ?? 'workspace') as StreamEventCategory;
+    const actor = (p.sourceActor as NumberOneActor | undefined) ?? {
+      kind: 'numberone',
+      id: event.actorId
+    };
+    const harness = String(p.harness ?? 'cli');
+    const sessionId = String(p.sessionId ?? 'default');
+    const summary = String(p.summary ?? '');
+    const tags = Array.isArray(p.tags) ? p.tags.map(String) : [];
+    const affectedPaths = Array.isArray(p.affectedPaths) ? p.affectedPaths.map(String) : [];
+    const payloadBytes = Number(p.payloadBytes ?? 0);
+    const blobCount = Number(p.blobCount ?? 0);
+    const blobBytes = Number(p.blobBytes ?? 0);
+    const totalBytes = payloadBytes + blobBytes;
+    const sourceHash = String(p.sourceHash ?? GENESIS_HASH);
+    const sourcePrevHash = String(p.sourcePrevHash ?? GENESIS_HASH);
+    const chainVerified = Boolean(p.chainVerified);
+    const chainStatus = (p.chainStatus as ChainIntegrityStatus | undefined) ??
+      (chainVerified ? 'verified' : 'gap_detected');
+
+    const m = repo.metrics;
+    m.totalEvents += 1;
+    m.totalPayloadBytes += payloadBytes;
+    m.totalBlobBytes += blobBytes;
+    m.totalBytes += totalBytes;
+
+    if (sourceSeq >= m.lastSourceSeq) {
+      m.lastSourceSeq = sourceSeq;
+      m.lastSourceEventId = sourceEventId || event.id;
+      m.lastSourceHash = sourceHash;
+    }
+
+    if (chainStatus === 'hash_mismatch') {
+      m.chainIntegrity = 'hash_mismatch';
+      m.chainDiscontinuities += 1;
+    } else if (chainStatus === 'gap_detected') {
+      if (m.chainIntegrity !== 'hash_mismatch') {
+        m.chainIntegrity = 'gap_detected';
+      }
+      m.chainDiscontinuities += 1;
+    } else if (m.chainIntegrity === 'empty') {
+      m.chainIntegrity = 'verified';
+    }
+
+    if (category in m.eventCountsByCategory) {
+      m.eventCountsByCategory[category] = (m.eventCountsByCategory[category] ?? 0) + 1;
+    }
+    if (isSafeRecordKey(eventType)) {
+      m.eventCountsByType[eventType] = (m.eventCountsByType[eventType] ?? 0) + 1;
+    }
+    if (isSafeRecordKey(harness)) {
+      const existingHarness = m.harnesses[harness];
+      m.harnesses[harness] = {
+        count: (existingHarness?.count ?? 0) + 1,
+        lastSeenAt: event.timestamp
+      };
+    }
+    if (isSafeRecordKey(actor.kind)) {
+      m.actorKinds[actor.kind] = (m.actorKinds[actor.kind] ?? 0) + 1;
+    }
+
+    tracking.sessionIds.add(sessionId);
+    m.activeSessionsCount = tracking.sessionIds.size;
+    m.lastSessionId = sessionId;
+
+    // Extract Number One domain intelligence signals
+    if (eventType === 'lesson.captured') m.lessonsCount += 1;
+    if (eventType === 'decision.recorded') m.decisionsCount += 1;
+    if (eventType === 'directive.issued') m.directivesCount += 1;
+    if (eventType === 'exec.crashed') m.crashesCount += 1;
+    if (eventType === 'crew.assembled') m.partySessionsCount += 1;
+
+    const issueId = typeof p.issueId === 'string' ? p.issueId : sourceEventId;
+    if (eventType === 'issue.opened' || eventType === 'issue.reopened') {
+      tracking.openIssueIds.add(issueId);
+      m.openIssuesCount = tracking.openIssueIds.size;
+    } else if (eventType === 'issue.resolved') {
+      tracking.openIssueIds.delete(issueId);
+      m.openIssuesCount = tracking.openIssueIds.size;
+    }
+
+    if (eventType === 'officer.kpi.measured') {
+      const officerRole = p.officerRole;
+      const score = typeof p.kpiScore === 'number' ? p.kpiScore : null;
+      if (
+        score !== null &&
+        Number.isFinite(score) &&
+        (officerRole === 'engineering' || officerRole === 'security' || officerRole === 'bridge')
+      ) {
+        m.officerKpis[officerRole] = Math.max(0, Math.min(100, Math.round(score * 10) / 10));
+      }
+    }
+
+    if (!m.firstActivityAt) m.firstActivityAt = event.timestamp;
+    m.lastActivityAt = event.timestamp;
+
+    const tsMs = Date.parse(event.timestamp);
+    if (Number.isFinite(tsMs)) {
+      tracking.samples.push({ tsMs, bytes: totalBytes });
+      const bMs = Math.floor(tsMs / BUCKET_WINDOW_MS) * BUCKET_WINDOW_MS;
+      const b = tracking.bucketMap.get(bMs) ?? { events: 0, bytes: 0 };
+      b.events += 1;
+      b.bytes += totalBytes;
+      tracking.bucketMap.set(bMs, b);
+
+      // Trim expired buckets (> 10 minutes old) to bound memory
+      const cutoffBucket = bMs - BUCKET_COUNT * BUCKET_WINDOW_MS * 2;
+      if (tracking.bucketMap.size > BUCKET_COUNT * 3) {
+        for (const key of tracking.bucketMap.keys()) {
+          if (key < cutoffBucket) tracking.bucketMap.delete(key);
+        }
+      }
+      // Trim sliding samples (> 5m old)
+      const sampleCutoff = tsMs - SLIDING_SAMPLE_MAX_AGE_MS;
+      while (tracking.samples.length > 0 && tracking.samples[0]!.tsMs < sampleCutoff) {
+        tracking.samples.shift();
+      }
+    }
+
+    const view: IngestedStreamEventView = {
+      bridgeSeq: event.globalSeq,
+      bridgeEventId: event.id,
+      ingestedAt: event.timestamp,
+      repoId,
+      tenantId: repo.tenantId,
+      groupId: repo.groupId,
+      ownerId: repo.ownerId,
+      sourceEventId,
+      sourceSeq,
+      sourceTimestamp,
+      type: eventType,
+      category,
+      actor,
+      harness,
+      sessionId,
+      summary,
+      tags,
+      affectedPaths,
+      payloadBytes,
+      blobCount,
+      blobBytes,
+      totalBytes,
+      sourceHash,
+      sourcePrevHash,
+      chainVerified,
+      chainStatus
+    };
+
+    repo.recentEvents.push(view);
+    if (repo.recentEvents.length > MAX_RECENT_EVENTS_PER_REPO) {
+      repo.recentEvents.splice(0, repo.recentEvents.length - MAX_RECENT_EVENTS_PER_REPO);
+    }
+    repo.updatedAt = event.timestamp;
+  }
+
+  /**
+   * Computes fresh sliding-window metrics (`eventsPerMinute`, `bytesPerMinute`, `growthSeries`,
+   * `activityStatus`) at `nowMs` without mutating historical event state.
+   */
+  public computeLiveMetrics(repoId: string, nowMs = Date.now()): StreamMetrics {
+    const repo = this.repos[repoId];
+    if (!repo) return createEmptyStreamMetrics();
+
+    const tracking = this.repoTracking.get(repoId);
+    const m = repo.metrics;
+
+    let eventsLast1m = 0;
+    let eventsLast5m = 0;
+    let bytesLast1m = 0;
+
+    if (tracking) {
+      const cutoff5m = nowMs - 5 * 60_000;
+      const cutoff1m = nowMs - 60_000;
+      while (tracking.samples.length > 0 && tracking.samples[0]!.tsMs < cutoff5m) {
+        tracking.samples.shift();
+      }
+      for (const sample of tracking.samples) {
+        if (sample.tsMs >= cutoff5m) {
+          eventsLast5m++;
+          if (sample.tsMs >= cutoff1m) {
+            eventsLast1m++;
+            bytesLast1m += sample.bytes;
+          }
+        }
+      }
+    }
+
+    return {
+      ...m,
+      eventsLast1m,
+      eventsLast5m,
+      bytesLast1m,
+      eventsPerMinute: eventsLast1m,
+      bytesPerMinute: bytesLast1m,
+      growthSeries: tracking ? buildGrowthSeries(tracking.bucketMap, nowMs) : [],
+      eventCountsByCategory: { ...m.eventCountsByCategory },
+      eventCountsByType: { ...m.eventCountsByType },
+      harnesses: { ...m.harnesses },
+      actorKinds: { ...m.actorKinds },
+      officerKpis: { ...m.officerKpis },
+      activityStatus: computeActivityStatus(m.lastActivityAt, nowMs)
+    };
+  }
+
+  public buildRepoStreamView(
+    actor: AuthenticatedPrincipal,
+    repoId: string,
+    nowMs = Date.now()
+  ): RepoStreamSummaryView | null {
+    const repo = this.repos[repoId];
+    if (!repo) return null;
+    const authority = evaluateRepoAuthority(this, actor, repoId);
+    if (!authority.canRead) return null;
+
+    const tenant = this.tenants[repo.tenantId];
+    const group = this.groups[repo.groupId];
+
+    return {
+      repoId: repo.repoId,
+      tenantId: repo.tenantId,
+      tenantName: tenant?.name ?? repo.tenantId,
+      tenantSlug: tenant?.slug ?? repo.tenantId,
+      groupId: repo.groupId,
+      groupName: group?.name ?? repo.groupId,
+      groupSlug: group?.slug ?? repo.groupId,
+      ownerId: repo.ownerId,
+      ownerDisplayName: this.getPrincipalDisplayName(repo.ownerId),
+      slug: repo.slug,
+      name: repo.name,
+      description: repo.description,
+      remoteUrl: repo.remoteUrl,
+      workspaceId: repo.workspaceId,
+      defaultBranch: repo.defaultBranch,
+      tags: [...repo.tags],
+      status: repo.status,
+      members: { ...repo.members },
+      effectiveAuthority: authority,
+      metrics: this.computeLiveMetrics(repoId, nowMs),
+      recentEvents: repo.recentEvents.slice(-25)
+    };
+  }
+
+  /**
+   * Builds the RBAC-filtered multi-dimensional aggregated view grouped by Tenant, Group, or Owner.
+   */
+  public buildAggregatedView(
+    actor: AuthenticatedPrincipal,
+    options: {
+      groupBy: AggregationGroupBy;
+      tenantId?: string;
+      groupId?: string;
+      ownerId?: string;
+      repoId?: string;
+      search?: string;
+      nowMs?: number;
+    }
+  ): AggregatedView {
+    const nowMs = options.nowMs ?? Date.now();
+    const needle = options.search?.trim().toLowerCase() || '';
+
+    const visibleStreams: RepoStreamSummaryView[] = [];
+    for (const repo of Object.values(this.repos)) {
+      if (repo.status === 'archived') continue;
+      if (options.tenantId && repo.tenantId !== options.tenantId) continue;
+      if (options.groupId && repo.groupId !== options.groupId) continue;
+      if (options.ownerId && repo.ownerId !== options.ownerId) continue;
+      if (options.repoId && repo.repoId !== options.repoId) continue;
+
+      const view = this.buildRepoStreamView(actor, repo.repoId, nowMs);
+      if (!view) continue;
+
+      if (needle) {
+        const hay = `${view.name} ${view.slug} ${view.tenantName} ${view.groupName} ${view.ownerDisplayName} ${view.ownerId} ${view.tags.join(' ')}`.toLowerCase();
+        if (!hay.includes(needle)) continue;
+      }
+
+      visibleStreams.push(view);
+    }
+
+    visibleStreams.sort((a, b) => {
+      const timeA = a.metrics.lastActivityAt ?? '';
+      const timeB = b.metrics.lastActivityAt ?? '';
+      if (timeA !== timeB) return timeB.localeCompare(timeA);
+      return a.name.localeCompare(b.name);
+    });
+
+    const buckets: AggregatedBucket[] = [];
+    const seenTenants = new Set<string>();
+    const seenGroups = new Set<string>();
+    const seenOwners = new Set<string>();
+
+    for (const s of visibleStreams) {
+      seenTenants.add(s.tenantId);
+      seenGroups.add(s.groupId);
+      seenOwners.add(s.ownerId);
+    }
+
+    if (options.groupBy === 'tenant') {
+      // Include authorized active tenants even if they currently have 0 repos (unless filtered out)
+      const tenantIds = new Set<string>(seenTenants);
+      if (!needle && !options.repoId && !options.ownerId && !options.groupId) {
+        for (const tenant of Object.values(this.tenants)) {
+          if (tenant.status !== 'active') continue;
+          if (options.tenantId && tenant.tenantId !== options.tenantId) continue;
+          if (canReadTenant(this, actor, tenant.tenantId)) {
+            tenantIds.add(tenant.tenantId);
+            seenTenants.add(tenant.tenantId);
+          }
+        }
+      }
+
+      for (const tenantId of tenantIds) {
+        const tenant = this.tenants[tenantId];
+        if (!tenant) continue;
+        const tenantStreams = visibleStreams.filter((s) => s.tenantId === tenantId);
+
+        const groupIds = new Set<string>(tenantStreams.map((s) => s.groupId));
+        if (!needle && !options.repoId && !options.ownerId) {
+          for (const g of Object.values(this.groups)) {
+            if (g.tenantId === tenantId && g.status === 'active' && canReadGroup(this, actor, g.groupId)) {
+              if (!options.groupId || options.groupId === g.groupId) {
+                groupIds.add(g.groupId);
+                seenGroups.add(g.groupId);
+              }
+            }
+          }
+        }
+
+        const subgroups = Array.from(groupIds)
+          .map((gid) => {
+            const g = this.groups[gid];
+            if (!g) return null;
+            const gStreams = tenantStreams.filter((s) => s.groupId === gid);
+            return {
+              groupId: g.groupId,
+              name: g.name,
+              slug: g.slug,
+              members: { ...g.members },
+              rollup: computeRollup(gStreams, nowMs),
+              streams: gStreams
+            };
+          })
+          .filter((x): x is NonNullable<typeof x> => x !== null)
+          .sort((a, b) => b.rollup.totalEvents - a.rollup.totalEvents || a.name.localeCompare(b.name));
+
+        buckets.push({
+          key: tenantId,
+          groupBy: 'tenant',
+          label: tenant.name,
+          subtitle: `${tenant.slug} · Owner: ${this.getPrincipalDisplayName(tenant.ownerId)}`,
+          tenantId,
+          ownerId: tenant.ownerId,
+          roles: { ...tenant.members },
+          rollup: computeRollup(tenantStreams, nowMs),
+          subgroups,
+          streams: tenantStreams
+        });
+      }
+    } else if (options.groupBy === 'group') {
+      const groupIds = new Set<string>(seenGroups);
+      if (!needle && !options.repoId && !options.ownerId) {
+        for (const g of Object.values(this.groups)) {
+          if (g.status !== 'active') continue;
+          if (options.tenantId && g.tenantId !== options.tenantId) continue;
+          if (options.groupId && g.groupId !== options.groupId) continue;
+          if (canReadGroup(this, actor, g.groupId)) {
+            groupIds.add(g.groupId);
+            seenGroups.add(g.groupId);
+            seenTenants.add(g.tenantId);
+          }
+        }
+      }
+
+      for (const groupId of groupIds) {
+        const g = this.groups[groupId];
+        if (!g) continue;
+        const tenant = this.tenants[g.tenantId];
+        const groupStreams = visibleStreams.filter((s) => s.groupId === groupId);
+        buckets.push({
+          key: groupId,
+          groupBy: 'group',
+          label: g.name,
+          subtitle: `${tenant?.name ?? g.tenantId} / ${g.slug}`,
+          tenantId: g.tenantId,
+          groupId: g.groupId,
+          roles: { ...g.members },
+          rollup: computeRollup(groupStreams, nowMs),
+          streams: groupStreams
+        });
+      }
+    } else {
+      // groupBy === 'owner'
+      for (const ownerId of seenOwners) {
+        const ownerStreams = visibleStreams.filter((s) => s.ownerId === ownerId);
+        const ownerDisplay = this.getPrincipalDisplayName(ownerId);
+        const tenantNames = Array.from(new Set(ownerStreams.map((s) => s.tenantName)));
+        buckets.push({
+          key: ownerId,
+          groupBy: 'owner',
+          label: ownerDisplay,
+          subtitle: `${ownerId} · Tenants: ${tenantNames.join(', ')}`,
+          ownerId,
+          rollup: computeRollup(ownerStreams, nowMs),
+          streams: ownerStreams
+        });
+      }
+    }
+
+    buckets.sort(
+      (a, b) =>
+        b.rollup.eventsPerMinute - a.rollup.eventsPerMinute ||
+        b.rollup.totalEvents - a.rollup.totalEvents ||
+        a.label.localeCompare(b.label)
+    );
+
+    const overallRollup = computeRollup(visibleStreams, nowMs);
+    return {
+      generatedAt: new Date(nowMs).toISOString(),
+      bridgeSeq: this.lastSeq,
+      bridgeHash: this.lastHash,
+      groupBy: options.groupBy,
+      totals: {
+        ...overallRollup,
+        tenantCount: seenTenants.size,
+        groupCount: seenGroups.size,
+        ownerCount: seenOwners.size
+      },
+      buckets
+    };
+  }
+
+  public listVisibleTenants(actor: AuthenticatedPrincipal): TenantRecord[] {
+    return Object.values(this.tenants)
+      .filter((t) => canReadTenant(this, actor, t.tenantId))
+      .sort((a, b) => a.name.localeCompare(b.name));
+  }
+
+  public listVisibleGroups(actor: AuthenticatedPrincipal, tenantId?: string): GroupRecord[] {
+    return Object.values(this.groups)
+      .filter((g) => (!tenantId || g.tenantId === tenantId) && canReadGroup(this, actor, g.groupId))
+      .sort((a, b) => a.name.localeCompare(b.name));
+  }
+
+  public listVisibleRepos(
+    actor: AuthenticatedPrincipal,
+    filters: { tenantId?: string; groupId?: string; ownerId?: string } = {}
+  ): RepoStreamSummaryView[] {
+    const nowMs = Date.now();
+    const out: RepoStreamSummaryView[] = [];
+    for (const r of Object.values(this.repos)) {
+      if (filters.tenantId && r.tenantId !== filters.tenantId) continue;
+      if (filters.groupId && r.groupId !== filters.groupId) continue;
+      if (filters.ownerId && r.ownerId !== filters.ownerId) continue;
+      if (!canReadRepo(this, actor, r.repoId)) continue;
+      const view = this.buildRepoStreamView(actor, r.repoId, nowMs);
+      if (view) out.push(view);
+    }
+    return out.sort((a, b) => a.name.localeCompare(b.name));
+  }
+
+  private getOrCreateTracking(repoId: string): InternalRepoTracking {
+    let tracking = this.repoTracking.get(repoId);
+    if (!tracking) {
+      tracking = {
+        ingestedIds: new Set<string>(),
+        sessionIds: new Set<string>(),
+        openIssueIds: new Set<string>(),
+        samples: [],
+        bucketMap: new Map()
+      };
+      this.repoTracking.set(repoId, tracking);
+    }
+    return tracking;
+  }
+
+  private ensurePrincipalPlaceholder(principalId: string, timestamp: string): void {
+    if (!isSafeRecordKey(principalId) || this.principals[principalId]) return;
+    this.principals[principalId] = {
+      principalId,
+      displayName: principalId,
+      kind: principalId.startsWith('svc:') ? 'service' : 'human',
+      createdAt: timestamp,
+      updatedAt: timestamp
+    };
+  }
+}
