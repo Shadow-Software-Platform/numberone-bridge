@@ -133,6 +133,8 @@ describe('100% SSE-Driven UI Pipeline & Client Stream Store', () => {
     expect(jsRes.headers.get('content-type')).toContain('application/javascript');
     const transportRes = await fetch(`${url}/js/sse-transport.js`);
     expect(transportRes.status).toBe(200);
+    const canvasRes = await fetch(`${url}/js/karen-canvas.js`);
+    expect(canvasRes.status).toBe(200);
 
     // Connect System Admin SSE and feed real SSE frames into the real browser BridgeStreamStore
     const adminSse = new MiniSseReader();
@@ -145,9 +147,15 @@ describe('100% SSE-Driven UI Pipeline & Client Stream Store', () => {
     expect((snap.data.recentAuditEvents as unknown[]).length).toBeGreaterThan(0);
     expect((snap.data.server as { simulatorAvailable: boolean }).simulatorAvailable).toBe(true);
 
-    // Import real client store module directly
+    // Import real client store & formatter modules directly
     const storeMod = (await import(new URL('../ui/js/stream-store.js', import.meta.url).href)) as {
+      computeEventLatencyMs: (ev: { ingestedAt?: string; sourceTimestamp?: string; latencyMs?: number }) => number;
       BridgeStreamStore: new (onFlush: (dirty: unknown, s: unknown) => void) => {
+        highlightEffectsEnabled: boolean;
+        dashboardCollapsed: boolean;
+        arrivalRipples: unknown[];
+        toggleHighlightEffects: () => void;
+        toggleDashboardCollapsed: () => void;
         applySnapshot: (payload: unknown, kind?: string) => void;
         applyStreamGrowth: (payload: unknown) => boolean;
         applyRuntimeStatus: (payload: unknown) => void;
@@ -157,6 +165,10 @@ describe('100% SSE-Driven UI Pipeline & Client Stream Store', () => {
         toggleStreamPin: (repoId: string) => void;
         setSearch: (q: string) => void;
         stopClock: () => void;
+        getAlignedTelemetryBars: (
+          stream: unknown,
+          nowMs?: number
+        ) => Array<{ sizeBytes: number; latencyMs: number }>;
         streamsById: Map<
           string,
           {
@@ -171,16 +183,38 @@ describe('100% SSE-Driven UI Pipeline & Client Stream Store', () => {
         auditEvents: Array<{ globalSeq: number; hash: string }>;
         server: { simulatorRunning: boolean };
         computeView: () => {
-          totals: { streamCount: number; totalEvents: number };
+          totals: { streamCount: number; totalEvents: number; avgLatencyMs: number };
           buckets: Array<{ key: string; label: string; streams: unknown[] }>;
         };
       };
+    };
+    const fmtMod = (await import(new URL('../ui/js/formatters.js', import.meta.url).href)) as {
+      buildBiDirectionalBarSvg: (
+        series: Array<{ sizeBytes: number; latencyMs: number }>,
+        height?: number
+      ) => string;
     };
 
     let flushCount = 0;
     const store = new storeMod.BridgeStreamStore(() => {
       flushCount++;
     });
+
+    // Verify new event highlight effect is OFF by default and collapsible dashboard toggles cleanly
+    expect(store.highlightEffectsEnabled).toBe(false);
+    expect(store.dashboardCollapsed).toBe(false);
+    store.toggleDashboardCollapsed();
+    expect(store.dashboardCollapsed).toBe(true);
+    store.toggleDashboardCollapsed();
+    expect(store.dashboardCollapsed).toBe(false);
+
+    // Verify latency delta calculation + upwards green (size) & downwards red (latency) bar SVG
+    expect(
+      storeMod.computeEventLatencyMs({
+        sourceTimestamp: '2026-11-28T10:00:00.000Z',
+        ingestedAt: '2026-11-28T10:00:00.145Z'
+      })
+    ).toBe(145);
 
     // 1. Hydrate purely from SSE snapshot
     store.applySnapshot(snap.data, 'snapshot');
@@ -190,7 +224,15 @@ describe('100% SSE-Driven UI Pipeline & Client Stream Store', () => {
     // Instant client-side pivoting across all 3 perspectives (Tenant / Group / Owner)
     const byTenant = store.computeView();
     expect(byTenant.totals.streamCount).toBe(6);
+    expect(byTenant.totals.avgLatencyMs).toBeGreaterThan(0);
     expect(byTenant.buckets.length).toBe(2);
+
+    const firstStream = Array.from(store.streamsById.values())[0]!;
+    const biBars = store.getAlignedTelemetryBars(firstStream);
+    expect(biBars.length).toBe(12);
+    const biSvg = fmtMod.buildBiDirectionalBarSvg(biBars, 24);
+    expect(biSvg).toContain('var(--accent-emerald)');
+    expect(biSvg).toContain('var(--accent-coral)');
 
     store.setGroupBy('group');
     expect(store.computeView().buckets.length).toBe(3);
@@ -233,6 +275,16 @@ describe('100% SSE-Driven UI Pipeline & Client Stream Store', () => {
 
     store.applyStreamGrowth(gPaused.data);
     store.applyStreamGrowth(gLive.data);
+
+    // Highlight FX is OFF by default -> zero arrival ripples created
+    expect(store.arrivalRipples.length).toBe(0);
+    // Toggle FX ON -> subsequent arrival creates a ripple
+    store.toggleHighlightEffects();
+    expect(store.highlightEffectsEnabled).toBe(true);
+    store.applyStreamGrowth(gLive.data);
+    expect(store.arrivalRipples.length).toBe(1);
+    store.toggleHighlightEffects();
+    expect(store.arrivalRipples.length).toBe(0);
 
     // Paused stream freezes its displayMetrics and buffers the frame; sibling updates immediately!
     expect(pausedStream.displayMetrics.totalEvents).toBe(initialPausedCount);
