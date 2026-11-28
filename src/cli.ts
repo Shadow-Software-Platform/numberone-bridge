@@ -217,7 +217,10 @@ async function main(): Promise<void> {
   const serveUi = !boolFlag(flags, 'api-only') && process.env.BRIDGE_SERVE_UI !== 'false';
   const corsOrigin = stringFlag(flags, 'cors-origin', process.env.BRIDGE_CORS_ORIGIN);
   const enableSimulator = demo || boolFlag(flags, 'simulator', 'BRIDGE_ENABLE_SIMULATOR');
-  const heartbeatMs = Number.parseInt(process.env.BRIDGE_SSE_HEARTBEAT_MS ?? '15000', 10);
+  const heartbeatMs = Number.parseInt(
+    process.env.BRIDGE_SSE_HEARTBEAT_MS ?? (demo ? '5000' : '15000'),
+    10
+  );
   const maxClientQueue = Number.parseInt(process.env.BRIDGE_SSE_MAX_CLIENT_QUEUE ?? '256', 10);
   const snapshotInterval = Number.parseInt(process.env.BRIDGE_SNAPSHOT_INTERVAL ?? '500', 10);
 

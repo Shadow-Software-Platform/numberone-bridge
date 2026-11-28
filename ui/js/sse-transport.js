@@ -1,0 +1,267 @@
+/**
+ * Non-blocking, cursor-resumable SSE transport for Number One Bridge.
+ *
+ * Maintains a single persistent multiplexed EventSource per authenticated principal
+ * so the browser never exhausts HTTP/1.1's 6-connection-per-origin pool and command
+ * writes (POST/PUT/DELETE) always execute without head-of-line blocking.
+ */
+export class SseTransport {
+  constructor(handlers) {
+    this.handlers = handlers;
+    this.eventSource = null;
+    this.reconnectTimer = null;
+    this.authProbeInFlight = false;
+
+    this.credentials = {
+      token: '',
+      principal: 'system:admin'
+    };
+
+    this.metrics = {
+      state: 'disconnected', // connecting | live | reconnecting | unauthorized | disconnected
+      lastEventId: 0,
+      connectedAtMs: null,
+      lastFrameAtMs: null,
+      framesReceived: 0,
+      resyncCount: 0,
+      reconnectAttempts: 0,
+      restReadCount: 0, // Proof counter: stays 0 during live SSE operation
+      serverEventLoopLagMs: 0,
+      serverActiveClients: 0,
+      serverTotalFramesSent: 0,
+      serverDroppedFrames: 0,
+      serverWriteQueueDepth: 0,
+      heartbeatMs: 15000,
+      lastErrorDetail: ''
+    };
+
+    this._frameTimestamps = [];
+    this._receivedSnapshotOnCurrentConn = false;
+  }
+
+  getMetrics(nowMs = Date.now()) {
+    const cutoff = nowMs - 5000;
+    while (this._frameTimestamps.length > 0 && this._frameTimestamps[0] < cutoff) {
+      this._frameTimestamps.shift();
+    }
+    const fps = Math.round((this._frameTimestamps.length / 5) * 10) / 10;
+    return {
+      ...this.metrics,
+      framesPerSecond: fps
+    };
+  }
+
+  connect({ token = '', principal = 'system:admin', resumeCursor = true } = {}) {
+    this.disconnect({ resetCursor: !resumeCursor });
+
+    this.credentials = { token, principal };
+    this._receivedSnapshotOnCurrentConn = false;
+    this.metrics.lastErrorDetail = '';
+    this._setState('connecting');
+
+    const params = new URLSearchParams({ groupBy: 'tenant' });
+    if (token) {
+      params.set('token', token);
+    } else if (principal) {
+      params.set('principal', principal);
+    }
+    if (resumeCursor && this.metrics.lastEventId > 0) {
+      params.set('lastEventId', String(this.metrics.lastEventId));
+    }
+
+    const url = `/api/v1/sse?${params.toString()}`;
+    const es = new EventSource(url);
+    this.eventSource = es;
+
+    es.onopen = () => {
+      if (this.eventSource !== es) return;
+      this.metrics.connectedAtMs = Date.now();
+      this.metrics.reconnectAttempts = 0;
+      this.metrics.lastErrorDetail = '';
+      this._setState('live');
+    };
+
+    es.onerror = () => {
+      if (this.eventSource !== es) return;
+      this.metrics.reconnectAttempts += 1;
+
+      if (!this._receivedSnapshotOnCurrentConn) {
+        // Distinguish 401 unauthorized vs transient network failure without polling
+        void this._diagnoseInitialError(es);
+        return;
+      }
+
+      if (es.readyState === EventSource.CLOSED) {
+        this._setState('reconnecting');
+        this._scheduleReconnect();
+      } else {
+        this._setState('reconnecting');
+      }
+    };
+
+    const bindJsonEvent = (eventName, fn) => {
+      es.addEventListener(eventName, (ev) => {
+        if (this.eventSource !== es) return;
+        this._recordFrame(ev.lastEventId);
+        let parsed;
+        try {
+          parsed = JSON.parse(ev.data);
+        } catch {
+          return;
+        }
+        fn(parsed, ev);
+      });
+    };
+
+    bindJsonEvent('snapshot', (payload) => {
+      this._receivedSnapshotOnCurrentConn = true;
+      this._updateServerMetricsFromSnapshot(payload);
+      if (payload.bridgeSeq) this.metrics.lastEventId = Math.max(this.metrics.lastEventId, payload.bridgeSeq);
+      this._setState('live');
+      this.handlers.onSnapshot?.(payload, 'snapshot');
+    });
+
+    bindJsonEvent('resync', (payload) => {
+      this._receivedSnapshotOnCurrentConn = true;
+      this.metrics.resyncCount += 1;
+      this._updateServerMetricsFromSnapshot(payload);
+      if (payload.bridgeSeq) this.metrics.lastEventId = Math.max(this.metrics.lastEventId, payload.bridgeSeq);
+      this._setState('live');
+      this.handlers.onSnapshot?.(payload, 'resync');
+    });
+
+    bindJsonEvent('stream.growth', (payload) => {
+      if (payload.bridgeSeq) this.metrics.lastEventId = Math.max(this.metrics.lastEventId, payload.bridgeSeq);
+      this.handlers.onStreamGrowth?.(payload);
+    });
+
+    bindJsonEvent('topology.changed', (payload) => {
+      if (payload.bridgeSeq) this.metrics.lastEventId = Math.max(this.metrics.lastEventId, payload.bridgeSeq);
+      if (payload.snapshot) {
+        this._updateServerMetricsFromSnapshot(payload.snapshot);
+      }
+      this.handlers.onTopologyChanged?.(payload);
+    });
+
+    bindJsonEvent('heartbeat', (payload) => {
+      this._updateServerMetricsFromPulse(payload);
+      this.handlers.onHeartbeat?.(payload);
+    });
+
+    bindJsonEvent('runtime.status', (payload) => {
+      this._updateServerMetricsFromPulse(payload);
+      this.handlers.onRuntimeStatus?.(payload);
+    });
+
+    bindJsonEvent('integrity.verified', (payload) => {
+      this.handlers.onIntegrityVerified?.(payload);
+    });
+  }
+
+  reconnectFresh() {
+    this.connect({
+      token: this.credentials.token,
+      principal: this.credentials.principal,
+      resumeCursor: false
+    });
+  }
+
+  disconnect({ resetCursor = false } = {}) {
+    if (this.reconnectTimer) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
+    if (this.eventSource) {
+      this.eventSource.close();
+      this.eventSource = null;
+    }
+    if (resetCursor) {
+      this.metrics.lastEventId = 0;
+    }
+    this._setState('disconnected');
+  }
+
+  _recordFrame(rawLastEventId) {
+    const now = Date.now();
+    this.metrics.framesReceived += 1;
+    this.metrics.lastFrameAtMs = now;
+    this._frameTimestamps.push(now);
+    const parsedId = Number.parseInt(rawLastEventId || '', 10);
+    if (Number.isSafeInteger(parsedId) && parsedId > this.metrics.lastEventId) {
+      this.metrics.lastEventId = parsedId;
+    }
+  }
+
+  _updateServerMetricsFromSnapshot(payload) {
+    const srv = payload?.server;
+    if (!srv) return;
+    if (typeof srv.heartbeatMs === 'number') this.metrics.heartbeatMs = srv.heartbeatMs;
+    if (typeof srv.writeQueueDepth === 'number') this.metrics.serverWriteQueueDepth = srv.writeQueueDepth;
+    if (srv.sse) {
+      this.metrics.serverEventLoopLagMs = srv.sse.eventLoopLagMs ?? this.metrics.serverEventLoopLagMs;
+      this.metrics.serverActiveClients = srv.sse.activeClients ?? this.metrics.serverActiveClients;
+      this.metrics.serverTotalFramesSent = srv.sse.totalFramesSent ?? this.metrics.serverTotalFramesSent;
+      this.metrics.serverDroppedFrames = srv.sse.totalDroppedFrames ?? this.metrics.serverDroppedFrames;
+    }
+  }
+
+  _updateServerMetricsFromPulse(payload) {
+    if (!payload) return;
+    if (typeof payload.eventLoopLagMs === 'number') this.metrics.serverEventLoopLagMs = payload.eventLoopLagMs;
+    if (typeof payload.activeClients === 'number') this.metrics.serverActiveClients = payload.activeClients;
+    if (typeof payload.totalFramesSent === 'number') this.metrics.serverTotalFramesSent = payload.totalFramesSent;
+    if (typeof payload.totalDroppedFrames === 'number') this.metrics.serverDroppedFrames = payload.totalDroppedFrames;
+    if (typeof payload.writeQueueDepth === 'number') this.metrics.serverWriteQueueDepth = payload.writeQueueDepth;
+  }
+
+  _setState(next) {
+    this.metrics.state = next;
+    this.handlers.onTransportChange?.(this.getMetrics());
+  }
+
+  _scheduleReconnect() {
+    if (this.reconnectTimer) return;
+    const exp = Math.min(5, this.metrics.reconnectAttempts);
+    const delayMs = Math.min(15000, 1000 * Math.pow(1.6, exp) + Math.random() * 400);
+    this.reconnectTimer = setTimeout(() => {
+      this.reconnectTimer = null;
+      this.connect({
+        token: this.credentials.token,
+        principal: this.credentials.principal,
+        resumeCursor: true
+      });
+    }, delayMs);
+  }
+
+  async _diagnoseInitialError(failedEs) {
+    if (this.authProbeInFlight) return;
+    this.authProbeInFlight = true;
+    try {
+      const res = await fetch('/api/v1/health', { cache: 'no-store' });
+      if (this.eventSource !== failedEs) return;
+      if (res.ok) {
+        const health = await res.json();
+        const devAuth = Boolean(health?.features?.devHeaderAuth);
+        if (!devAuth) {
+          // Server is healthy, so EventSource failed because a Bearer token is required or invalid
+          failedEs.close();
+          this.eventSource = null;
+          this.metrics.lastErrorDetail = this.credentials.token
+            ? 'Bearer token rejected (HTTP 401). Provide a valid API or Admin token.'
+            : 'Authentication required (HTTP 401). Configure a Bearer token to open SSE.';
+          this._setState('unauthorized');
+          this.handlers.onAuthRequired?.(this.metrics.lastErrorDetail);
+          return;
+        }
+      }
+      this.metrics.lastErrorDetail = 'Waiting for Bridge server…';
+      this._setState('reconnecting');
+    } catch {
+      if (this.eventSource !== failedEs) return;
+      this.metrics.lastErrorDetail = 'Bridge server unreachable — retrying SSE…';
+      this._setState('reconnecting');
+    } finally {
+      this.authProbeInFlight = false;
+    }
+  }
+}

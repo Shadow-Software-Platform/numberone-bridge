@@ -3,10 +3,10 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Number One Bridge — Real-Time Event-Sourced Stream Control Plane</title>
+  <title>Number One Bridge — Real-Time SSE Distributed Stream Control Plane</title>
   <meta
     name="description"
-    content="Non-blocking, event-sourced Number One stream aggregation bridge grouped by Tenant, Group, and Owner with hierarchical RBAC and live Server-Sent Events telemetry."
+    content="Fully SSE-driven, non-blocking real-time control plane for distributed Number One streams — grouped by Tenant, Group, and Owner with hierarchical RBAC and cryptographic hash-chain telemetry."
   />
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
@@ -23,18 +23,28 @@
         <div class="brand-mark" aria-hidden="true">N1</div>
         <div class="brand-copy">
           <h1 class="brand-title">Number One Bridge</h1>
-          <p class="brand-subtitle">Event-Sourced Stream Aggregation · Non-Blocking SSE</p>
+          <p class="brand-subtitle">Distributed Stream Control Plane · 100% SSE-Driven</p>
         </div>
       </div>
 
-      <div class="sse-status-strip" id="sse-status-strip" role="status" aria-live="polite">
+      <button
+        type="button"
+        class="sse-status-strip"
+        id="sse-status-strip"
+        aria-expanded="false"
+        aria-controls="sse-diagnostics-panel"
+        title="Inspect live SSE transport telemetry & backpressure diagnostics"
+      >
         <span class="status-dot" id="sse-dot"></span>
         <span class="status-label" id="sse-state-label">Connecting SSE…</span>
         <span class="status-sep" aria-hidden="true">·</span>
         <span class="mono-stat" id="journal-seq-stat">seq #0</span>
         <span class="status-sep" aria-hidden="true">·</span>
+        <span class="mono-stat" id="sse-fps-stat">0.0 f/s</span>
+        <span class="status-sep" aria-hidden="true">·</span>
         <span class="mono-stat" id="loop-lag-stat">lag 0.0ms</span>
-      </div>
+        <span class="strip-caret" aria-hidden="true">▾</span>
+      </button>
 
       <div class="topbar-controls">
         <label class="control-group" id="principal-switcher-wrap" hidden>
@@ -49,8 +59,11 @@
         </button>
 
         <div class="sim-controls" id="sim-controls" hidden>
-          <button type="button" id="sim-toggle-btn" class="btn btn-subtle">Pause Feed</button>
+          <button type="button" id="sim-toggle-btn" class="btn btn-subtle" aria-pressed="false">Pause Feed</button>
           <button type="button" id="sim-burst-btn" class="btn btn-accent">Burst +6</button>
+          <button type="button" id="sim-stress-btn" class="btn btn-ghost" title="Emit 24 rapid events across distributed streams to verify 60fps non-blocking SSE rendering">
+            +24
+          </button>
         </div>
 
         <button type="button" id="theme-toggle-btn" class="btn btn-ghost" aria-label="Toggle color theme">
@@ -58,37 +71,95 @@
         </button>
       </div>
     </div>
+
+    <!-- Collapsible Live SSE Transport Diagnostics Strip -->
+    <div class="sse-diagnostics-panel" id="sse-diagnostics-panel" hidden>
+      <div class="sse-diagnostics-inner">
+        <div class="diag-cell">
+          <span class="diag-label">Transport</span>
+          <strong class="diag-val mono-stat" id="diag-state">CONNECTING</strong>
+        </div>
+        <div class="diag-cell">
+          <span class="diag-label">Last-Event-ID</span>
+          <strong class="diag-val mono-stat" id="diag-cursor">#0</strong>
+        </div>
+        <div class="diag-cell">
+          <span class="diag-label">SSE Frames</span>
+          <strong class="diag-val mono-stat" id="diag-frames">0 (0.0/s)</strong>
+        </div>
+        <div class="diag-cell">
+          <span class="diag-label">Client rAF Render</span>
+          <strong class="diag-val mono-stat" id="diag-raf">0.00 ms</strong>
+        </div>
+        <div class="diag-cell">
+          <span class="diag-label">Event Loop Lag</span>
+          <strong class="diag-val mono-stat" id="diag-lag">0.0 ms</strong>
+        </div>
+        <div class="diag-cell">
+          <span class="diag-label">SSE Clients</span>
+          <strong class="diag-val mono-stat" id="diag-clients">1</strong>
+        </div>
+        <div class="diag-cell">
+          <span class="diag-label">Backpressure</span>
+          <strong class="diag-val mono-stat" id="diag-dropped">0 dropped · 0 resync</strong>
+        </div>
+        <div class="diag-cell">
+          <span class="diag-label">Write Queue</span>
+          <strong class="diag-val mono-stat" id="diag-queue">0</strong>
+        </div>
+        <div class="diag-cell">
+          <span class="diag-label">Live Read Mode</span>
+          <strong class="diag-val mono-stat diag-good" id="diag-rest-reads">0 REST reads</strong>
+        </div>
+        <div class="diag-cell">
+          <span class="diag-label">Last Frame</span>
+          <strong class="diag-val mono-stat" id="diag-last-frame">awaiting</strong>
+        </div>
+        <div class="diag-actions">
+          <button type="button" id="diag-resync-btn" class="btn btn-xs btn-subtle">Force Resync</button>
+        </div>
+      </div>
+    </div>
   </header>
 
   <main class="shell">
+    <!-- Auth Required Notice (Production Token-Only Mode) -->
+    <section class="auth-banner" id="auth-required-banner" hidden role="alert">
+      <div class="auth-banner-copy">
+        <strong>Authentication Required</strong>
+        <span id="auth-banner-msg">Provide an API or Admin Bearer token to open the live SSE stream.</span>
+      </div>
+      <button type="button" id="auth-banner-open-btn" class="btn btn-accent">Configure Token</button>
+    </section>
+
     <!-- Summary Telemetry Bar -->
     <section class="telemetry-bar" aria-label="Aggregated stream telemetry">
       <div class="metric-tile">
-        <span class="metric-label">Aggregated Streams</span>
+        <span class="metric-label">Distributed Streams</span>
         <div class="metric-value-row">
           <strong class="metric-value" id="stat-streams">0</strong>
-          <span class="metric-meta" id="stat-hot-streams">0 hot</span>
+          <span class="metric-meta" id="stat-hot-streams">0 hot · 0 active</span>
         </div>
       </div>
       <div class="metric-tile">
         <span class="metric-label">Total Ingested Events</span>
         <div class="metric-value-row">
           <strong class="metric-value" id="stat-events">0</strong>
-          <span class="metric-meta" id="stat-velocity">0 / min</span>
+          <span class="metric-meta" id="stat-velocity">0 ev/min</span>
         </div>
       </div>
       <div class="metric-tile">
         <span class="metric-label">Stream Growth Footprint</span>
         <div class="metric-value-row">
           <strong class="metric-value" id="stat-bytes">0 B</strong>
-          <span class="metric-meta" id="stat-bytes-rate">0 B / min</span>
+          <span class="metric-meta" id="stat-bytes-rate">0 B/min</span>
         </div>
       </div>
       <div class="metric-tile">
-        <span class="metric-label">Topology Scope</span>
+        <span class="metric-label">Topology &amp; Integrity</span>
         <div class="metric-value-row">
           <strong class="metric-value" id="stat-topology">0T / 0G / 0O</strong>
-          <span class="metric-meta" id="stat-verified">0% verified</span>
+          <span class="metric-meta" id="stat-verified">100% chain verified</span>
         </div>
       </div>
       <div class="metric-tile metric-tile-spark">
@@ -97,18 +168,43 @@
       </div>
     </section>
 
-    <!-- Perspective & Filter Toolbar -->
-    <section class="toolbar" aria-label="Grouping and stream filters">
-      <div class="segmented-control" role="tablist" aria-label="Group streams by">
-        <button type="button" class="seg-btn active" data-groupby="tenant" role="tab" aria-selected="true" id="tab-group-tenant">
-          By Tenant
-        </button>
-        <button type="button" class="seg-btn" data-groupby="group" role="tab" aria-selected="false" id="tab-group-group">
-          By Group
-        </button>
-        <button type="button" class="seg-btn" data-groupby="owner" role="tab" aria-selected="false" id="tab-group-owner">
-          By Owner
-        </button>
+    <!-- Instant Client-Side Perspective, View Mode & Filter Toolbar (0ms, zero SSE reconnects) -->
+    <section class="toolbar" aria-label="View mode, grouping, and instant stream filters">
+      <div class="toolbar-left">
+        <div class="segmented-control" id="view-mode-control" role="tablist" aria-label="Workspace view mode">
+          <button
+            type="button"
+            class="seg-btn active"
+            data-viewmode="deck"
+            role="tab"
+            aria-selected="true"
+            id="tab-view-deck"
+          >
+            Grouped Deck
+          </button>
+          <button
+            type="button"
+            class="seg-btn"
+            data-viewmode="wall"
+            role="tab"
+            aria-selected="false"
+            id="tab-view-wall"
+          >
+            Live Stream Wall
+          </button>
+        </div>
+
+        <div class="segmented-control" id="groupby-control" role="tablist" aria-label="Group streams by">
+          <button type="button" class="seg-btn active" data-groupby="tenant" role="tab" aria-selected="true" id="tab-group-tenant">
+            By Tenant
+          </button>
+          <button type="button" class="seg-btn" data-groupby="group" role="tab" aria-selected="false" id="tab-group-group">
+            By Group
+          </button>
+          <button type="button" class="seg-btn" data-groupby="owner" role="tab" aria-selected="false" id="tab-group-owner">
+            By Owner
+          </button>
+        </div>
       </div>
 
       <div class="filter-bar">
@@ -118,26 +214,51 @@
         <select id="filter-group" class="select-input" aria-label="Filter by group">
           <option value="">All Visible Groups</option>
         </select>
+        <select id="filter-status" class="select-input" aria-label="Filter by activity status">
+          <option value="all">All Status</option>
+          <option value="hot">Hot (≤30s)</option>
+          <option value="active">Active (≤5m)</option>
+          <option value="idle">Idle / Dormant</option>
+          <option value="pinned">Pinned Only</option>
+        </select>
+        <select id="filter-sort" class="select-input" aria-label="Stream sort order">
+          <option value="stable">Sort: Stable</option>
+          <option value="velocity">Sort: Velocity</option>
+          <option value="recent">Sort: Latest</option>
+          <option value="events">Sort: Volume</option>
+        </select>
         <input
           type="search"
           id="filter-search"
           class="text-input"
-          placeholder="Filter streams, owners, tags…"
+          placeholder="Instant filter: stream, owner, harness, tag…"
           aria-label="Search streams"
         />
       </div>
     </section>
 
+    <!-- Pinned Distributed Streams Side-by-Side Live Strip -->
+    <section class="pinned-strip-section" id="pinned-strip-section" hidden aria-label="Pinned live streams">
+      <div class="pinned-strip-head">
+        <div class="pinned-strip-title">
+          <span>Pinned Live Streams</span>
+          <span class="mono-stat pinned-badge" id="pinned-count-badge">0 pinned</span>
+        </div>
+        <button type="button" id="pinned-clear-btn" class="btn btn-xs btn-ghost">Unpin All</button>
+      </div>
+      <div class="pinned-strip-grid" id="pinned-strip-grid"></div>
+    </section>
+
     <!-- Main Split Workspace -->
     <div class="workspace-grid">
-      <!-- Primary Column: Aggregated Buckets & Live Stream Growth -->
-      <section class="primary-pane" aria-label="Aggregated Number One streams">
+      <!-- Primary Column: Keyed Non-Blocking Distributed Stream Deck / Live Wall -->
+      <section class="primary-pane" aria-label="Distributed Number One streams">
         <div id="buckets-container" class="buckets-stack">
           <div class="empty-state">Connecting to Number One Bridge SSE stream…</div>
         </div>
       </section>
 
-      <!-- Secondary Rail: Real-time SSE Wire, RBAC Commands, Integrity Audit -->
+      <!-- Secondary Rail: Live SSE Wire, Event-Sourced Governance, Live Hash-Chained Audit -->
       <aside class="rail-pane" aria-label="Live telemetry and governance">
         <nav class="rail-tabs" role="tablist">
           <button type="button" class="rail-tab active" data-rail="wire" role="tab" aria-selected="true" id="rail-tab-wire">
@@ -147,7 +268,7 @@
             Topology &amp; RBAC
           </button>
           <button type="button" class="rail-tab" data-rail="audit" role="tab" aria-selected="false" id="rail-tab-audit">
-            Journal &amp; Verify
+            Live Journal
           </button>
         </nav>
 
@@ -156,6 +277,12 @@
           <div class="rail-subbar">
             <span class="subbar-meta" id="wire-count-label">0 live frames</span>
             <div class="subbar-actions">
+              <select id="wire-filter-select" class="select-input select-xs" aria-label="Filter SSE frame type">
+                <option value="all">All</option>
+                <option value="growth">Streams</option>
+                <option value="topology">Topology</option>
+                <option value="system">System</option>
+              </select>
               <button type="button" id="wire-pause-btn" class="btn btn-xs btn-ghost">Pause</button>
               <button type="button" id="wire-clear-btn" class="btn btn-xs btn-ghost">Clear</button>
             </div>
@@ -242,13 +369,12 @@
           </form>
         </div>
 
-        <!-- Rail Panel 3: Event-Sourced Journal & Integrity -->
+        <!-- Rail Panel 3: 100% SSE-Driven Live Event Journal & Chain Verification -->
         <div class="rail-panel" id="rail-panel-audit">
           <div class="rail-subbar">
-            <span class="subbar-meta">SHA-256 Hash-Chained Journal</span>
+            <span class="subbar-meta" id="audit-count-meta">SHA-256 Live Journal</span>
             <div class="subbar-actions">
               <button type="button" id="verify-chain-btn" class="btn btn-xs btn-accent">Verify Chain</button>
-              <button type="button" id="refresh-audit-btn" class="btn btn-xs btn-ghost">Refresh</button>
             </div>
           </div>
           <div id="integrity-banner" class="integrity-banner" hidden></div>
@@ -258,7 +384,7 @@
     </div>
   </main>
 
-  <!-- Stream Inspector Drawer -->
+  <!-- Non-Blocking Stream Inspector Drawer -->
   <div class="drawer-backdrop" id="inspector-backdrop" hidden></div>
   <aside class="inspector-drawer" id="inspector-drawer" aria-label="Stream inspector" hidden>
     <div class="drawer-header">

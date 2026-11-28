@@ -320,8 +320,9 @@ export class BridgeStreamSimulator {
 
     let emitted = 0;
     const bounded = Math.min(40, Math.max(1, count));
+    const baseTick = this.tick;
     for (let i = 0; i < bounded; i++) {
-      const repo = activeRepos[(this.tick + i) % activeRepos.length]!;
+      const repo = activeRepos[(baseTick + i) % activeRepos.length]!;
       await this.emitBurstForRepo(repo.repoId, repo.name, 1);
       emitted++;
     }
