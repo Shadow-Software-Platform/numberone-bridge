@@ -17,34 +17,53 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
+      - name: Harden Runner
+        uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
+        with:
+          egress-policy: audit
+
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: '22.22.x'
           cache: npm
+
       - name: Install dependencies
         run: npm ci
+
       - name: Typecheck (src + tests)
         run: npm run typecheck
+
       - name: Build
         run: npm run build
+
       - name: Test
         run: npm test
+
       - name: Dependency Security Audit
         run: npm audit --audit-level=high
+
+      - name: Workflow & Supply-Chain Integrity Check
+        run: npm run verify:workflows
+
       - name: Tarball Install Smoke Test
         run: |
           set -euo pipefail
           PACK_DIR="$(mktemp -d)"
           SMOKE_DIR="$(mktemp -d)"
           trap 'rm -rf "$PACK_DIR" "$SMOKE_DIR"' EXIT
+          PKG_NAME="$(node -p "JSON.parse(require('node:fs').readFileSync('package.json','utf8')).name")"
           PKG_VERSION="$(node -p "JSON.parse(require('node:fs').readFileSync('package.json','utf8')).version")"
           TGZ="$(npm pack --pack-destination "$PACK_DIR" | tail -n 1)"
           npm --prefix "$SMOKE_DIR" install --omit=dev --ignore-scripts "$PACK_DIR/$TGZ"
           test "$("$SMOKE_DIR/node_modules/.bin/n1-bridge" --version)" = "$PKG_VERSION"
+          test "$("$SMOKE_DIR/node_modules/.bin/numberone-bridge" --version)" = "$PKG_VERSION"
           "$SMOKE_DIR/node_modules/.bin/n1-bridge" --help >/dev/null
+          PKG_ENTRY="$SMOKE_DIR/node_modules/$PKG_NAME/dist/index.js" node -e "import(process.env.PKG_ENTRY).then(m => { if (!m.BridgeEngine || !m.BridgeHttpServer) process.exit(1); })"
+
       - name: Hardened Container Build & Runtime Smoke Test
         run: |
           set -euo pipefail
@@ -53,3 +72,32 @@ jobs:
             --entrypoint id numberone-bridge-ci | grep -q 'uid=1000(node)'
           docker run --rm --read-only --tmpfs /tmp --cap-drop=ALL --security-opt=no-new-privileges \
             numberone-bridge-ci --version
+          CID="$(docker run -d --read-only --tmpfs /tmp --tmpfs /data:uid=1000,gid=1000 \
+            --cap-drop=ALL --security-opt=no-new-privileges -p 127.0.0.1:14100:4100 \
+            -e BRIDGE_ADMIN_TOKEN=ci-smoke-token \
+            numberone-bridge-ci serve --api-only --host 0.0.0.0 --port 4100 --data-dir /data)"
+          trap 'docker rm -f "$CID" >/dev/null 2>&1 || true' EXIT
+          for attempt in 1 2 3 4 5 6 7 8 9 10; do
+            if curl -fsS http://127.0.0.1:14100/api/v1/health | grep -q '"status":"ok"'; then
+              break
+            fi
+            if [ "$attempt" -eq 10 ]; then
+              docker logs "$CID" >&2 || true
+              exit 1
+            fi
+            sleep 1
+          done
+          docker stop -t 5 "$CID" >/dev/null
+          docker rm "$CID" >/dev/null
+          trap - EXIT
+
+      - name: Container Image Vulnerability Scan (Trivy)
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          scan-type: image
+          image-ref: numberone-bridge-ci
+          format: table
+          exit-code: '1'
+          ignore-unfixed: true
+          vuln-type: os,library
+          severity: CRITICAL,HIGH

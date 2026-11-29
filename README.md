@@ -3,6 +3,8 @@
 **Event-sourced, non-blocking aggregation bridge and real-time Server-Sent Events (SSE) control plane for [`@shadow-software-platform/numberone`](https://github.com/Shadow-Software-Platform/numberone) streams.**
 
 [![CI](https://github.com/Shadow-Software-Platform/numberone-bridge/actions/workflows/ci.yml/badge.svg)](https://github.com/Shadow-Software-Platform/numberone-bridge/actions/workflows/ci.yml)
+[![CodeQL](https://github.com/Shadow-Software-Platform/numberone-bridge/actions/workflows/codeql.yml/badge.svg)](https://github.com/Shadow-Software-Platform/numberone-bridge/actions/workflows/codeql.yml)
+[![OpenSSF Scorecard](https://api.scorecard.dev/projects/github.com/Shadow-Software-Platform/numberone-bridge/badge)](https://scorecard.dev/viewer/?uri=github.com/Shadow-Software-Platform/numberone-bridge)
 [![License: AGPL v3](https://img.shields.io/badge/License-AGPL%20v3-059669.svg)](./LICENSE)
 
 ---
@@ -69,15 +71,20 @@ node dist/cli.js replay --data-dir ./.bridge-data
 
 - **[Architecture & RBAC Guide (`docs/ARCHITECTURE.md`)](./docs/ARCHITECTURE.md)** — Event-sourcing journal layout, non-blocking pipeline, authority precedence matrix, and SSE backpressure handling.
 - **[REST & SSE API Contract (`docs/API_AND_SSE_CONTRACT.md`)](./docs/API_AND_SSE_CONTRACT.md)** — Complete endpoint and SSE event schema specification for VectorUX and external clients.
+- **[Security Policy & Threat Model (`SECURITY.md`)](./SECURITY.md)** — Threat model, cryptographic integrity, secret redaction, and private vulnerability reporting.
+- **[Platform Security Hardening Blueprint (`docs/PLATFORM_SECURITY_HARDENING.md`)](./docs/PLATFORM_SECURITY_HARDENING.md)** — Organization-wide GitHub, CI/CD, supply-chain, container/IaC, and Number One governance controls across `Shadow-Software-Platform`.
 
 ---
 
 ## Development & Testing
 
 ```bash
+npm ci
+npm run hooks:install       # Wire portable .githooks/ (Number One hooks + pre-push integrity gate)
 npm run typecheck
 npm run build
 npm test
+npm run verify:workflows    # Verify 40-char Action SHA pins, permissions, CodeQL lockstep & Dockerfile digests
 ```
 
 ## License

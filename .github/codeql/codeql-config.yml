@@ -1,0 +1,12 @@
+name: "Number One Bridge CodeQL Config"
+
+paths-ignore:
+  # Exclude compiled output and local ephemeral journal directories.
+  # All first-party TypeScript (src/**, tests/**), UI (ui/**), scripts (scripts/**),
+  # and GitHub Actions workflows (.github/workflows/**) remain fully scanned.
+  - dist
+  - dist/**
+  - coverage
+  - coverage/**
+  - .bridge-data
+  - .bridge-data/**

@@ -1,0 +1,49 @@
+name: Bug / Crash Report
+description: Report a deterministic bug, RBAC isolation defect, SSE backpressure issue, or journal integrity failure in Number One Bridge.
+title: "[Bug]: "
+labels: ["n1:managed", "n1:kind:bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thank you for reporting an issue. Please strip any API tokens (`n1b_*`), `BRIDGE_ADMIN_TOKEN`, or credentials before pasting logs.
+  - type: dropdown
+    id: subsystem
+    attributes:
+      label: Affected Subsystem
+      options:
+        - Async Event Store & Hash-Chain Verification
+        - Hierarchical RBAC & Domain Commands
+        - CQRS Projections & Aggregation
+        - HTTP REST API & Token Authentication
+        - Real-Time SSE Hub & Backpressure
+        - Workspace Connector (`n1-bridge connect`)
+        - Control Plane UI / VectorUX Contract
+        - Container / Deployment / CI & Supply Chain
+    validations:
+      required: true
+  - type: input
+    id: environment
+    attributes:
+      label: Runtime & OS Environment
+      description: e.g. Node v22.22.0 on Ubuntu 24.04 / Docker alpine
+      placeholder: "Node v22.22.0 on Ubuntu 24.04 x86_64"
+    validations:
+      required: true
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Deterministic Reproduction Steps
+      description: Minimal commands or HTTP/SSE requests that trigger the defect.
+      placeholder: |
+        1. Start server with `node dist/cli.js serve --demo`
+        2. Run `node dist/cli.js verify --data-dir ./.bridge-data`
+        3. Observe output...
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected vs. Actual Behavior
+    validations:
+      required: true

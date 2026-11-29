@@ -1,0 +1,31 @@
+name: Feature / Integration Proposal
+description: Propose a new Bridge capability, RBAC enhancement, SSE telemetry metric, or VectorUX / deployment integration.
+title: "[Feature]: "
+labels: ["n1:managed", "n1:kind:story"]
+body:
+  - type: dropdown
+    id: owner_officer
+    attributes:
+      label: Primary Bridge Crew Domain
+      options:
+        - Core Bridge (Event Store / Replay / Projections)
+        - Engineering Officer (Non-Blocking Runtime / SSE / Containers)
+        - Security Officer (RBAC / Auth / Redaction / Supply Chain)
+        - Bridge Officer (CI/CD / Release Automation / Multi-Cloud IaC)
+        - UI / VectorUX & Connector Ecosystem
+    validations:
+      required: true
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem Statement
+      description: What operational or stream-aggregation gap does this solve?
+    validations:
+      required: true
+  - type: textarea
+    id: design
+    attributes:
+      label: Proposed Event / REST / SSE Contract
+      description: Describe how this preserves 100% event sourcing, zero synchronous fs I/O, hierarchical RBAC isolation, and deterministic replay.
+    validations:
+      required: true
