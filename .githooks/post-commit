@@ -1,0 +1,10 @@
+#!/usr/bin/env sh
+# NUMBERONE-MANAGED-HOOK (portable repo-tracked hook)
+set -eu
+
+REPO_ROOT="$(git rev-parse --show-toplevel 2>/dev/null || pwd)"
+if command -v numberone >/dev/null 2>&1; then
+  numberone git-hook post-commit --workspace "$REPO_ROOT" -- "$@" >/dev/null 2>&1 || true
+elif command -v n1 >/dev/null 2>&1; then
+  n1 git-hook post-commit --workspace "$REPO_ROOT" -- "$@" >/dev/null 2>&1 || true
+fi

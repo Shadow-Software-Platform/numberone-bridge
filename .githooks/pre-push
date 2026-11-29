@@ -1,0 +1,17 @@
+#!/usr/bin/env sh
+# NUMBERONE-MANAGED-HOOK (portable repo-tracked hook + local workflow integrity gate)
+set -eu
+
+REPO_ROOT="$(git rev-parse --show-toplevel 2>/dev/null || pwd)"
+
+# 1. Fail-closed supply-chain & workflow integrity check before pushing
+if [ -f "$REPO_ROOT/scripts/verify-workflows.mjs" ] && command -v node >/dev/null 2>&1; then
+  node "$REPO_ROOT/scripts/verify-workflows.mjs" --root "$REPO_ROOT"
+fi
+
+# 2. Record push lifecycle event in Number One System of Record when installed
+if command -v numberone >/dev/null 2>&1; then
+  numberone git-hook pre-push --workspace "$REPO_ROOT" -- "$@" >/dev/null 2>&1 || true
+elif command -v n1 >/dev/null 2>&1; then
+  n1 git-hook pre-push --workspace "$REPO_ROOT" -- "$@" >/dev/null 2>&1 || true
+fi

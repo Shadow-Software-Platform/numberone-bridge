@@ -1,0 +1,16 @@
+# Default owners for everything in the repository
+* @onimurasame
+
+# Core event-sourced journal, RBAC, auth, and SSE primitives
+/src/core/ @onimurasame
+/src/domain/ @onimurasame
+/src/store/ @onimurasame
+/src/server/ @onimurasame
+/src/sse/ @onimurasame
+
+# Supply chain, CI/CD, Git hooks, container & security policy
+/.github/ @onimurasame
+/.githooks/ @onimurasame
+/scripts/ @onimurasame
+/Dockerfile @onimurasame
+/SECURITY.md @onimurasame

@@ -1,0 +1,25 @@
+# zizmor static security configuration for Shadow-Software-Platform/numberone-bridge
+# Enforces an explicit publisher allowlist for all GitHub Actions and documents
+# audited exceptions.
+
+rules:
+  forbidden-uses:
+    config:
+      allow:
+        - actions/*
+        - github/codeql-action/*
+        - dependabot/fetch-metadata
+        - step-security/harden-runner
+        - aquasecurity/trivy-action
+        - ossf/scorecard-action
+        - zizmorcore/zizmor-action
+        - Shadow-Software-Platform/*
+
+  dangerous-triggers:
+    ignore:
+      # Audited exception: dependabot-triage.yml uses pull_request_target solely to
+      # apply labels and post triage comments on Dependabot PRs. It checks out ONLY
+      # the trusted default branch (persist-credentials: false), inspects PR files
+      # exclusively via the GitHub REST/GraphQL API (never executing PR head code),
+      # and gates strictly on dependabot[bot] + same-repo head.
+      - dependabot-triage.yml

@@ -7,3 +7,7 @@ coverage/
 .env
 .env.*
 !.env.example
+.numberone/daemon.pid
+.numberone/daemon.log
+.numberone/projections/
+.mcp.json

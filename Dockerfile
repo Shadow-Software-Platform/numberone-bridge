@@ -6,6 +6,11 @@ RUN npm ci --ignore-scripts
 COPY src ./src
 RUN npm run build
 
+FROM node:22.22-alpine3.24@sha256:e58326d0d441090181ac150dc2078d3e2cf6a0d42e809aebba3ef5880935ffdd AS prod-deps
+WORKDIR /app
+COPY package.json package-lock.json ./
+RUN npm ci --omit=dev --ignore-scripts
+
 FROM node:22.22-alpine3.24@sha256:e58326d0d441090181ac150dc2078d3e2cf6a0d42e809aebba3ef5880935ffdd AS runtime
 LABEL org.opencontainers.image.title="Number One Bridge (n1-bridge)" \
       org.opencontainers.image.description="Event-sourced, non-blocking aggregation bridge and real-time SSE control plane for Number One streams" \
@@ -15,14 +20,17 @@ ENV NODE_ENV=production \
     BRIDGE_HOST=0.0.0.0 \
     BRIDGE_PORT=4100 \
     BRIDGE_DATA_DIR=/data
-RUN apk add --no-cache tini \
+# Apply latest Alpine security patches, install tini, and strip build-time package managers
+# (npm/npx/yarn/corepack) from the runtime image to eliminate unnecessary CVE surface.
+RUN apk upgrade --no-cache \
+    && apk add --no-cache tini \
+    && rm -rf /usr/local/lib/node_modules /usr/local/bin/npm /usr/local/bin/npx \
+              /usr/local/bin/corepack /usr/local/bin/yarn /usr/local/bin/yarnpkg /opt/yarn* /root/.npm \
     && mkdir -p /data \
     && chown node:node /data
-COPY package.json package-lock.json LICENSE NOTICE ./
-RUN npm ci --omit=dev --ignore-scripts \
-    && npm cache clean --force \
-    && rm -rf /root/.npm
+COPY package.json LICENSE NOTICE ./
 # Keep /app owned by root:root (read-only to runtime user `node`)
+COPY --from=prod-deps /app/node_modules ./node_modules
 COPY --from=builder /app/dist ./dist
 COPY ui ./ui
 USER node

@@ -16,6 +16,8 @@
     "dist",
     "ui",
     "README.md",
+    "CHANGELOG.md",
+    "SECURITY.md",
     "LICENSE",
     "NOTICE"
   ],
@@ -42,6 +44,12 @@
     "pretest": "npm run build",
     "test": "vitest run",
     "test:watch": "vitest",
+    "prepublishOnly": "npm run typecheck && npm run build && npm test && npm run verify:workflows",
+    "verify:workflows": "node scripts/verify-workflows.mjs",
+    "pr:triage": "node scripts/pr-automation.mjs sweep --dry-run --verify-remote-tags",
+    "pr:merge": "node scripts/pr-automation.mjs sweep --apply --verify-remote-tags",
+    "hooks:install": "bash scripts/install-n1-hooks.sh",
+    "n1:attach": "bash scripts/install-n1-hooks.sh --attach",
     "clean": "rm -rf dist"
   },
   "keywords": [
