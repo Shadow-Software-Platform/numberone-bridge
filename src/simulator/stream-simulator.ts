@@ -320,8 +320,9 @@ export class BridgeStreamSimulator {
 
     let emitted = 0;
     const bounded = Math.min(40, Math.max(1, count));
+    const baseTick = this.tick;
     for (let i = 0; i < bounded; i++) {
-      const repo = activeRepos[(this.tick + i) % activeRepos.length]!;
+      const repo = activeRepos[(baseTick + i) % activeRepos.length]!;
       await this.emitBurstForRepo(repo.repoId, repo.name, 1);
       emitted++;
     }
@@ -339,10 +340,23 @@ export class BridgeStreamSimulator {
 
   private async emitBurstForRepo(repoId: string, repoName: string, count: number): Promise<void> {
     const batch = [];
+    const nowMs = Date.now();
     for (let i = 0; i < count; i++) {
       this.tick++;
       const tpl = TEMPLATES[this.tick % TEMPLATES.length]!;
+      // Simulate realistic distributed agent-to-bridge transit latency (24ms - 390ms)
+      const baseLat =
+        tpl.type === 'sync.pushed' || tpl.type === 'crew.consensus'
+          ? 165
+          : tpl.type.startsWith('chat.') || tpl.type === 'lesson.captured'
+            ? 110
+            : tpl.type === 'exec.completed'
+              ? 140
+              : 32;
+      const jitter = ((this.tick * 67 + i * 97) % 190);
+      const simulatedLatencyMs = Math.min(440, baseLat + jitter);
       batch.push({
+        timestamp: new Date(nowMs - simulatedLatencyMs).toISOString(),
         type: tpl.type,
         summary: tpl.summary(repoName, this.tick),
         actor: {

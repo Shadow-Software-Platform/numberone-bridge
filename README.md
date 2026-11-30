@@ -20,7 +20,8 @@ Number One Bridge aggregates Number One (`.numberone/`) workspace streams across
   - **Repository / Stream** — Roles in strict order of authority: **`Owner` (`owner`) > `Reader` (`reader`)**.
 - **100% Event-Sourced**: Every tenant, group, repo, RBAC grant/revoke, API token issuance, and ingested Number One stream event is persisted as an immutable, SHA-256 hash-chained `BridgeEvent` in a segmented NDJSON journal. Projections are deterministically rebuildable from seq 1.
 - **100% Non-Blocking**: Zero synchronous filesystem I/O anywhere in `src/`. Uses async promise-serialized writes (`AsyncWriteQueue`), O(1)-memory async streaming replay, and backpressure-safe SSE fan-out (`SseHub`) that coalesces slow clients to snapshot `resync` frames without blocking healthy consumers.
-- **Real-Time SSE Telemetry UI (VectorUX-Ready)**: Ships with a clean zero-build vanilla HTML/CSS/JS live control plane showing per-stream growth sparklines, byte throughput, velocity (`events/min`), category breakdown, active AI harnesses, Officer KPIs, and hash-chain status — decoupled behind `/api/v1/*` and `/api/v1/sse` so **VectorUX** can drop in cleanly via `--api-only`.
+- **Real-Time SSE Telemetry UI (`bridge-main-viewer`)**: Ships with a zero-build, air-gap-safe Karen-inspired optical HUD and smooth collapsible Tenant Dashboard (`bridge-main-viewer`) served automatically on **port `8080`** (default view), runnable natively as a **Linux CLI Terminal HUD** (`bridge-main-viewer --cli`) or **Windows desktop/web/CLI launcher**, and swappable via `--api-only` / `--viewer-dir`.
+- **Full-Spectrum Deployment & Multi-Cloud IaC**: Ready-to-install service packages and IaC modules for **Windows Service** (WinSW/NSSM/IIS), **Linux** (systemd/OpenRC/SysVinit/NGINX/Caddy/HAProxy/Apache/nFPM), **AWS ECS** (Fargate/EC2/CodeDeploy), **Cloud Foundry** (`VCAP` & rolling push), **Docker/Podman**, **Kubernetes/Helm**, **Nomad**, plus **Terraform, OpenTofu, Pulumi, AWS CloudFormation, AWS CDK, Azure Bicep, Ansible, Crossplane, and Packer** across AWS, Azure, GCP, DigitalOcean, and OCI.
 
 ---
 
@@ -32,18 +33,35 @@ Requires **Node.js >= 22**.
 npm install
 npm run build
 
-# Launch in interactive Demo Mode (seeds multi-tenant RBAC topology + live simulated streams)
+# Launch in interactive Demo Mode (serves bridge-main-viewer on port 8080)
 node dist/cli.js serve --demo
 ```
 
-Open `http://127.0.0.1:4100` to observe streams growing in real time over SSE, pivot between **By Tenant**, **By Group**, and **By Owner**, switch principals (`Tenant Owner`, `Group Owner`, `Collaborator`, `Group Reader`, `Repo Owner`, `Repo Reader`) to see RBAC isolation live, and verify the SHA-256 event journal.
+Open `http://127.0.0.1:8080/` for the default **`bridge-main-viewer`** control plane, or launch it from your terminal:
 
-### Production Server Mode (Token Auth & VectorUX API-Only)
+```bash
+# Linux / Windows Terminal real-time ANSI CLI HUD (100% SSE, upwards green size / downwards red latency bars)
+bridge-main-viewer --cli --url http://127.0.0.1:8080
+
+# Local web/app-window viewer proxy targeting a remote corporate Bridge service
+bridge-main-viewer --web --app-window --url https://bridge.corp.example.com:8080 --token n1b_...
+```
+
+### Production Service Mode (Port 8080, Token Auth, Optional TLS / Reverse Proxy)
 
 ```bash
 BRIDGE_ADMIN_TOKEN="replace-with-strong-secret" \
-BRIDGE_CORS_ORIGIN="https://vectorux.example.com" \
-node dist/cli.js serve --api-only --host 0.0.0.0 --port 4100 --data-dir /var/lib/numberone-bridge
+BRIDGE_TRUST_PROXY="true" \
+node dist/cli.js serve --service --host 0.0.0.0 --port 8080 --data-dir /var/lib/numberone-bridge
+```
+
+Generate native service descriptors directly from the CLI:
+
+```bash
+n1-bridge service print-systemd   # Hardened Linux systemd unit
+n1-bridge service print-winsw     # Windows Service WinSW XML
+n1-bridge service print-cf        # Cloud Foundry manifest.yml
+n1-bridge service status --url http://127.0.0.1:8080
 ```
 
 ### Connect a Live Local `@shadow-software-platform/numberone` Workspace
@@ -53,7 +71,7 @@ Stream events non-blockingly from any folder initialized with `n1 attach .`:
 ```bash
 node dist/cli.js connect \
   --workspace /path/to/my-project \
-  --bridge-url http://127.0.0.1:4100 \
+  --bridge-url http://127.0.0.1:8080 \
   --repo-id rep_01... \
   --token n1b_...
 ```
@@ -69,8 +87,9 @@ node dist/cli.js replay --data-dir ./.bridge-data
 
 ## Documentation
 
+- **[Enterprise Deployment & IaC Guide (`docs/DEPLOYMENT.md`)](./docs/DEPLOYMENT.md)** — Windows Service, Linux systemd/OpenRC/SysVinit, AWS ECS, Cloud Foundry, Kubernetes/Helm, Terraform/OpenTofu, Pulumi, CloudFormation, CDK, Bicep, Ansible, Crossplane, Packer, and `bridge-main-viewer` runbooks.
 - **[Architecture & RBAC Guide (`docs/ARCHITECTURE.md`)](./docs/ARCHITECTURE.md)** — Event-sourcing journal layout, non-blocking pipeline, authority precedence matrix, and SSE backpressure handling.
-- **[REST & SSE API Contract (`docs/API_AND_SSE_CONTRACT.md`)](./docs/API_AND_SSE_CONTRACT.md)** — Complete endpoint and SSE event schema specification for VectorUX and external clients.
+- **[REST & SSE API Contract (`docs/API_AND_SSE_CONTRACT.md`)](./docs/API_AND_SSE_CONTRACT.md)** — Complete endpoint, health/readiness/metrics probe, and SSE event schema specification.
 - **[Security Policy & Threat Model (`SECURITY.md`)](./SECURITY.md)** — Threat model, cryptographic integrity, secret redaction, and private vulnerability reporting.
 - **[Platform Security Hardening Blueprint (`docs/PLATFORM_SECURITY_HARDENING.md`)](./docs/PLATFORM_SECURITY_HARDENING.md)** — Organization-wide GitHub, CI/CD, supply-chain, container/IaC, and Number One governance controls across `Shadow-Software-Platform`.
 

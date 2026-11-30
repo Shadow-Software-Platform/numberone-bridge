@@ -1,0 +1,36 @@
+{
+  "cluster": "existing-ecs-cluster",
+  "serviceName": "numberone-bridge",
+  "taskDefinition": "numberone-bridge",
+  "desiredCount": 1,
+  "launchType": "FARGATE",
+  "platformVersion": "LATEST",
+  "healthCheckGracePeriodSeconds": 30,
+  "enableExecuteCommand": true,
+  "deploymentController": {
+    "type": "ECS"
+  },
+  "deploymentConfiguration": {
+    "deploymentCircuitBreaker": {
+      "enable": true,
+      "rollback": true
+    },
+    "maximumPercent": 100,
+    "minimumHealthyPercent": 0
+  },
+  "networkConfiguration": {
+    "awsvpcConfiguration": {
+      "subnets": ["subnet-0123456789abcdef0", "subnet-0123456789abcdef1"],
+      "securityGroups": ["sg-0123456789abcdef0"],
+      "assignPublicIp": "DISABLED"
+    }
+  },
+  "loadBalancers": [
+    {
+      "targetGroupArn": "arn:aws:elasticloadbalancing:us-east-1:ACCOUNT_ID:targetgroup/numberone-bridge-8080/0123456789abcdef",
+      "containerName": "numberone-bridge",
+      "containerPort": 8080
+    }
+  ],
+  "propagateTags": "SERVICE"
+}

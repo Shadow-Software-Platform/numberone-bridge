@@ -1,0 +1,25 @@
+#!/sbin/openrc-run
+name="Number One Bridge"
+description="Event-sourced SSE control plane and bridge-main-viewer on port 8080"
+command="/usr/bin/node"
+command_args="/opt/numberone-bridge/dist/cli.js serve --service --host 0.0.0.0 --port 8080 --data-dir /var/lib/numberone-bridge"
+command_user="n1bridge:n1bridge"
+command_background="yes"
+pidfile="/run/${RC_SVCNAME}.pid"
+output_log="/var/log/numberone-bridge/stdout.log"
+error_log="/var/log/numberone-bridge/stderr.log"
+
+depend() {
+  need net
+  after firewall
+}
+
+start_pre() {
+  if [ -f /etc/numberone-bridge/bridge.env ]; then
+    set -a
+    . /etc/numberone-bridge/bridge.env
+    set +a
+  fi
+  checkpath --directory --owner n1bridge:n1bridge --mode 0750 /var/lib/numberone-bridge
+  checkpath --directory --owner n1bridge:n1bridge --mode 0750 /var/log/numberone-bridge
+}

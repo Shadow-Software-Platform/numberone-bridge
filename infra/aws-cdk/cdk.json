@@ -1,0 +1,3 @@
+{
+  "app": "npx tsx bin/numberone-bridge.ts"
+}

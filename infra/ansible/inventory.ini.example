@@ -1,0 +1,13 @@
+[bridge_linux]
+bridge-lin-01.corp.internal ansible_user=ops
+
+[bridge_windows]
+bridge-win-01.corp.internal ansible_connection=winrm ansible_winrm_transport=ntlm ansible_port=5986 ansible_winrm_scheme=https
+
+[all:vars]
+bridge_package_version=0.1.0
+bridge_port=8080
+bridge_host=0.0.0.0
+bridge_serve_ui=true
+# Override securely with Ansible Vault: ansible-vault encrypt_string ...
+bridge_admin_token=replace-with-vault-secret

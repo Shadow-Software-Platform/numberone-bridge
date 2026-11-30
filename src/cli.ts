@@ -4,23 +4,49 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { NumberOneWorkspaceConnector } from './connector/workspace-connector.js';
 import { BridgeEngine } from './engine/bridge-engine.js';
+import {
+  DEFAULT_BRIDGE_PORT,
+  VIEWER_PRODUCT_NAME,
+  resolveBridgeServiceConfig,
+  stripTrailingSlashes
+} from './runtime/config.js';
+import { BridgeLogger } from './runtime/logger.js';
+import {
+  renderCloudFoundryManifest,
+  renderOpenRcScript,
+  renderSystemdUnit,
+  renderWindowsWinswXml
+} from './runtime/service-templates.js';
 import { BridgeHttpServer } from './server/http-server.js';
 import { BridgeStreamSimulator } from './simulator/stream-simulator.js';
+import { runBridgeMainViewer } from './viewer/cli.js';
 
 interface ParsedArgs {
   command: string;
   flags: Record<string, string | boolean>;
   positionals: string[];
+  rawTail: string[];
 }
+
+const KNOWN_COMMANDS = new Set(['serve', 'connect', 'verify', 'replay', 'service', 'viewer']);
 
 function parseArgs(argv: string[]): ParsedArgs {
   const args = argv.slice(2);
   let command = 'serve';
+  let commandIndex = -1;
   const flags: Record<string, string | boolean> = {};
   const positionals: string[] = [];
 
   for (let i = 0; i < args.length; i++) {
     const arg = args[i]!;
+    if (commandIndex === -1 && positionals.length === 0 && KNOWN_COMMANDS.has(arg)) {
+      command = arg;
+      commandIndex = i;
+      if (command === 'viewer') {
+        return { command, flags, positionals, rawTail: args.slice(i + 1) };
+      }
+      continue;
+    }
     if (arg === '-h' || arg === '--help') {
       flags.help = true;
       continue;
@@ -45,14 +71,15 @@ function parseArgs(argv: string[]): ParsedArgs {
       }
       continue;
     }
-    if (positionals.length === 0 && ['serve', 'connect', 'verify', 'replay'].includes(arg)) {
-      command = arg;
-    } else {
-      positionals.push(arg);
-    }
+    positionals.push(arg);
   }
 
-  return { command, flags, positionals };
+  return {
+    command,
+    flags,
+    positionals,
+    rawTail: commandIndex >= 0 ? args.slice(commandIndex + 1) : args
+  };
 }
 
 async function readPackageVersion(): Promise<string> {
@@ -64,28 +91,50 @@ async function readPackageVersion(): Promise<string> {
 }
 
 function printHelp(): void {
-  console.log(`Number One Bridge (n1-bridge)
+  console.log(`Number One Bridge (n1-bridge) & ${VIEWER_PRODUCT_NAME}
 Event-sourced, non-blocking aggregation bridge & real-time SSE control plane for Number One streams.
 
 Usage:
-  n1-bridge serve [options]       Start the non-blocking HTTP + SSE server
+  n1-bridge serve [options]       Start the non-blocking HTTP/HTTPS + SSE service (serves ${VIEWER_PRODUCT_NAME} on :${DEFAULT_BRIDGE_PORT})
+  n1-bridge viewer [options]      Launch ${VIEWER_PRODUCT_NAME} (Linux CLI HUD, Windows desktop/web proxy, or embedded)
+  n1-bridge service <action>      Generate service descriptors or probe a running Bridge service
   n1-bridge connect [options]     Watch a local .numberone workspace and ship events to Bridge
   n1-bridge verify [options]      Verify cryptographic SHA-256 hash chain of the Bridge journal
   n1-bridge replay [options]      Rebuild CQRS projection snapshot deterministically from journal
 
 Serve options:
-  --host <addr>                   Bind address (default: BRIDGE_HOST or 127.0.0.1)
-  --port <num>                    Listen port (default: BRIDGE_PORT or 4100)
-  --data-dir <dir>                Event journal directory (default: BRIDGE_DATA_DIR or ./.bridge-data)
+  --host <addr>                   Bind address (default: BRIDGE_HOST, 0.0.0.0 in service/cloud, or 127.0.0.1)
+  --port <num>                    Listen port (default: BRIDGE_PORT, PORT, or ${DEFAULT_BRIDGE_PORT})
+  --data-dir <dir>                Event journal directory (default: BRIDGE_DATA_DIR or platform default)
+  --config <file.json>            Load service configuration from a JSON file (BRIDGE_CONFIG_FILE)
+  --service                       Run in OS/cloud service mode (0.0.0.0, JSON logs, OS service data dir)
   --admin-token <token>           Admin bearer token (default: BRIDGE_ADMIN_TOKEN)
   --dev-auth                      Enable X-Bridge-Principal header switching (dev/demo only)
   --demo                          Seed multi-tenant demo topology, enable dev auth & live stream simulator
-  --api-only                      Disable built-in static UI (for hosting VectorUX externally)
+  --api-only                      Disable built-in ${VIEWER_PRODUCT_NAME} web view (for external UI hosting)
+  --viewer-dir <dir>              Override static viewer asset directory (default: built-in ui/)
+  --base-path <prefix>            Mount service & viewer under a reverse-proxy prefix (e.g. /bridge)
+  --trust-proxy                   Honor X-Forwarded-Host / X-Forwarded-Proto headers
   --cors-origin <origin>          Set Access-Control-Allow-Origin header
+  --tls-cert <file>               Enable native HTTPS with PEM certificate (BRIDGE_TLS_CERT)
+  --tls-key <file>                Enable native HTTPS with PEM private key (BRIDGE_TLS_KEY)
+  --tls-ca <file>                 Optional CA bundle for client cert verification (BRIDGE_TLS_CA)
+  --log-format <text|json>        Log format (default: json in service/cloud, text interactively)
+  --log-file <path>               Optional async append log file path (BRIDGE_LOG_FILE)
+  --pid-file <path>               Optional PID file path for Linux/Unix supervisors (BRIDGE_PID_FILE)
+  --drain-ms <ms>                 Graceful readiness drain delay before closing sockets (BRIDGE_SHUTDOWN_DRAIN_MS)
+  --metrics-public                Expose /api/v1/metrics without Bearer auth (for internal Prometheus scrapers)
+
+Service actions:
+  n1-bridge service status [--url http://127.0.0.1:${DEFAULT_BRIDGE_PORT}]
+  n1-bridge service print-systemd [--port ${DEFAULT_BRIDGE_PORT}] [--data-dir /var/lib/numberone-bridge]
+  n1-bridge service print-openrc  [--port ${DEFAULT_BRIDGE_PORT}] [--data-dir /var/lib/numberone-bridge]
+  n1-bridge service print-winsw   [--port ${DEFAULT_BRIDGE_PORT}] [--data-dir "C:\\ProgramData\\NumberOneBridge\\data"]
+  n1-bridge service print-cf      [--port ${DEFAULT_BRIDGE_PORT}] [--app-name numberone-bridge]
 
 Connect options:
   --workspace <dir>               Path to a workspace containing .numberone/ (default: .)
-  --bridge-url <url>              Target Bridge server URL (default: http://127.0.0.1:4100)
+  --bridge-url <url>              Target Bridge server URL (default: http://127.0.0.1:${DEFAULT_BRIDGE_PORT})
   --repo-id <id>                  Target registered Bridge repository ID (required)
   --token <token>                 Bearer API token for ingestion
   --principal <id>                Dev principal header (if Bridge runs with --dev-auth)
@@ -109,8 +158,84 @@ function boolFlag(flags: Record<string, string | boolean>, key: string, envKey?:
   return false;
 }
 
+async function handleServiceCommand(
+  positionals: string[],
+  flags: Record<string, string | boolean>
+): Promise<void> {
+  const action = positionals[0] ?? 'status';
+  const portRaw = stringFlag(flags, 'port');
+  const port = portRaw ? Number.parseInt(portRaw, 10) : DEFAULT_BRIDGE_PORT;
+  const templateOpts = {
+    serviceName: stringFlag(flags, 'service-name'),
+    port: Number.isFinite(port) ? port : DEFAULT_BRIDGE_PORT,
+    host: stringFlag(flags, 'host'),
+    dataDir: stringFlag(flags, 'data-dir'),
+    nodeBin: stringFlag(flags, 'node-bin'),
+    cliScript: stringFlag(flags, 'cli-script'),
+    user: stringFlag(flags, 'user'),
+    group: stringFlag(flags, 'group'),
+    envFile: stringFlag(flags, 'env-file'),
+    workingDir: stringFlag(flags, 'working-dir'),
+    appName: stringFlag(flags, 'app-name')
+  };
+
+  if (action === 'print-systemd') {
+    process.stdout.write(renderSystemdUnit(templateOpts));
+    return;
+  }
+  if (action === 'print-openrc') {
+    process.stdout.write(renderOpenRcScript(templateOpts));
+    return;
+  }
+  if (action === 'print-winsw') {
+    process.stdout.write(renderWindowsWinswXml(templateOpts));
+    return;
+  }
+  if (action === 'print-cf') {
+    process.stdout.write(renderCloudFoundryManifest(templateOpts));
+    return;
+  }
+  if (action === 'status') {
+    const baseUrl = stripTrailingSlashes(
+      stringFlag(flags, 'url', process.env.BRIDGE_URL ?? `http://127.0.0.1:${templateOpts.port}`)!
+    );
+    try {
+      const res = await fetch(`${baseUrl}/api/v1/health`, {
+        signal: AbortSignal.timeout(5000)
+      });
+      const body = await res.json();
+      console.log(JSON.stringify({ reachable: true, httpStatus: res.status, url: baseUrl, health: body }, null, 2));
+      if (!res.ok) process.exitCode = 1;
+    } catch (err) {
+      console.error(
+        JSON.stringify(
+          {
+            reachable: false,
+            url: baseUrl,
+            error: err instanceof Error ? err.message : String(err)
+          },
+          null,
+          2
+        )
+      );
+      process.exitCode = 1;
+    }
+    return;
+  }
+
+  console.error(
+    `Unknown service action "${action}". Expected one of: status, print-systemd, print-openrc, print-winsw, print-cf.`
+  );
+  process.exitCode = 1;
+}
+
 async function main(): Promise<void> {
-  const { command, flags } = parseArgs(process.argv);
+  const { command, flags, positionals, rawTail } = parseArgs(process.argv);
+
+  if (command === 'viewer') {
+    await runBridgeMainViewer(rawTail);
+    return;
+  }
 
   if (flags.version) {
     console.log(await readPackageVersion());
@@ -119,6 +244,11 @@ async function main(): Promise<void> {
 
   if (flags.help) {
     printHelp();
+    return;
+  }
+
+  if (command === 'service') {
+    await handleServiceCommand(positionals, flags);
     return;
   }
 
@@ -158,7 +288,11 @@ async function main(): Promise<void> {
 
   if (command === 'connect') {
     const workspaceDir = stringFlag(flags, 'workspace', '.')!;
-    const bridgeUrl = stringFlag(flags, 'bridge-url', process.env.BRIDGE_URL ?? 'http://127.0.0.1:4100')!;
+    const bridgeUrl = stringFlag(
+      flags,
+      'bridge-url',
+      process.env.BRIDGE_URL ?? `http://127.0.0.1:${DEFAULT_BRIDGE_PORT}`
+    )!;
     const repoId = stringFlag(flags, 'repo-id', process.env.BRIDGE_REPO_ID);
     const token = stringFlag(flags, 'token', process.env.BRIDGE_TOKEN);
     const principalHeader = stringFlag(flags, 'principal', process.env.BRIDGE_PRINCIPAL);
@@ -204,41 +338,43 @@ async function main(): Promise<void> {
     };
     process.on('SIGINT', shutdown);
     process.on('SIGTERM', shutdown);
+    process.on('SIGBREAK', shutdown);
     return;
   }
 
   // Default: serve
-  const demo = boolFlag(flags, 'demo');
-  const host = stringFlag(flags, 'host', process.env.BRIDGE_HOST ?? '127.0.0.1')!;
-  const port = Number.parseInt(stringFlag(flags, 'port', process.env.BRIDGE_PORT ?? '4100')!, 10);
-  const adminToken = stringFlag(flags, 'admin-token', process.env.BRIDGE_ADMIN_TOKEN);
-  const allowDevHeaderAuth =
-    demo || boolFlag(flags, 'dev-auth', 'BRIDGE_ALLOW_DEV_HEADER_AUTH');
-  const serveUi = !boolFlag(flags, 'api-only') && process.env.BRIDGE_SERVE_UI !== 'false';
-  const corsOrigin = stringFlag(flags, 'cors-origin', process.env.BRIDGE_CORS_ORIGIN);
-  const enableSimulator = demo || boolFlag(flags, 'simulator', 'BRIDGE_ENABLE_SIMULATOR');
-  const heartbeatMs = Number.parseInt(process.env.BRIDGE_SSE_HEARTBEAT_MS ?? '15000', 10);
-  const maxClientQueue = Number.parseInt(process.env.BRIDGE_SSE_MAX_CLIENT_QUEUE ?? '256', 10);
-  const snapshotInterval = Number.parseInt(process.env.BRIDGE_SNAPSHOT_INTERVAL ?? '500', 10);
+  const version = await readPackageVersion();
+  const cfg = await resolveBridgeServiceConfig({ flags });
+  const logger = new BridgeLogger({
+    format: cfg.logFormat,
+    platform: cfg.platformInfo.platform,
+    logFile: cfg.logFile
+  });
+
+  if (cfg.pidFile) {
+    const pidTarget = path.resolve(cfg.pidFile);
+    await fsp.mkdir(path.dirname(pidTarget), { recursive: true });
+    await fsp.writeFile(pidTarget, `${process.pid}\n`, 'utf8');
+  }
 
   const engine = new BridgeEngine({
-    dataDir,
-    snapshotInterval: Number.isFinite(snapshotInterval) ? snapshotInterval : 500,
+    dataDir: cfg.dataDir,
+    snapshotInterval: cfg.snapshotInterval,
     sse: {
-      heartbeatMs: Number.isFinite(heartbeatMs) ? heartbeatMs : 15000,
-      maxClientQueue: Number.isFinite(maxClientQueue) ? maxClientQueue : 256
+      heartbeatMs: cfg.heartbeatMs,
+      maxClientQueue: cfg.maxClientQueue
     }
   });
 
   await engine.start();
 
   let simulator: BridgeStreamSimulator | undefined;
-  if (enableSimulator) {
+  if (cfg.enableSimulator) {
     simulator = new BridgeStreamSimulator(engine);
-    if (demo) {
+    if (cfg.demo) {
       const { seeded } = await simulator.seedDemoTopologyIfEmpty();
       if (seeded) {
-        console.log('[n1-bridge] seeded demo multi-tenant RBAC topology & baseline Number One streams');
+        logger.info('seeded demo multi-tenant RBAC topology & baseline Number One streams');
       }
       simulator.start(2200);
     }
@@ -246,34 +382,66 @@ async function main(): Promise<void> {
 
   const server = new BridgeHttpServer({
     engine,
-    host,
-    port: Number.isFinite(port) ? port : 4100,
+    host: cfg.host,
+    port: cfg.port,
     auth: {
-      adminToken,
-      allowDevHeaderAuth
+      adminToken: cfg.adminToken,
+      allowDevHeaderAuth: cfg.allowDevHeaderAuth
     },
-    serveUi,
-    corsOrigin,
+    serveUi: cfg.serveUi,
+    uiDir: cfg.uiDir,
+    corsOrigin: cfg.corsOrigin,
+    basePath: cfg.basePath,
+    trustProxy: cfg.trustProxy,
+    tls: cfg.tls,
+    shutdownDrainMs: cfg.shutdownDrainMs,
+    metricsPublic: cfg.metricsPublic,
+    platform: cfg.platformInfo.platform,
+    version,
     simulator
   });
 
   const addr = await server.listen();
-  console.log(`[n1-bridge] listening on ${addr.url} (dataDir=${path.resolve(dataDir)})`);
-  console.log(`[n1-bridge] SSE endpoint: ${addr.url}/api/v1/sse`);
-  if (demo) {
-    console.log('[n1-bridge] Demo mode active: live stream simulator & principal switcher enabled');
+  logger.info('service listening', {
+    url: addr.url,
+    viewer: cfg.serveUi ? `${VIEWER_PRODUCT_NAME} (${addr.url}/)` : 'disabled (--api-only)',
+    sseEndpoint: `${addr.url}/api/v1/sse`,
+    healthEndpoint: `${addr.url}/api/v1/health/ready`,
+    platform: cfg.platformInfo.platform,
+    dataDir: path.resolve(cfg.dataDir),
+    version
+  });
+  if (cfg.platformInfo.cloudFoundry) {
+    logger.info('cloud-foundry runtime bound', {
+      appName: cfg.platformInfo.cloudFoundry.applicationName,
+      space: cfg.platformInfo.cloudFoundry.spaceName,
+      instanceIndex: cfg.platformInfo.cloudFoundry.instanceIndex,
+      uris: cfg.platformInfo.cloudFoundry.applicationUris
+    });
+  }
+  if (cfg.demo) {
+    logger.info('demo mode active: live stream simulator & principal switcher enabled');
   }
 
   let shuttingDown = false;
-  const shutdown = async () => {
+  const shutdown = async (signal: string) => {
     if (shuttingDown) return;
     shuttingDown = true;
-    console.log('\n[n1-bridge] shutting down gracefully...');
+    logger.info('shutting down gracefully', { signal, drainMs: cfg.shutdownDrainMs });
     await server.close();
+    if (cfg.pidFile) {
+      await fsp.rm(path.resolve(cfg.pidFile), { force: true }).catch(() => undefined);
+    }
+    await logger.flush();
     process.exit(0);
   };
-  process.on('SIGINT', () => void shutdown());
-  process.on('SIGTERM', () => void shutdown());
+
+  process.on('SIGINT', () => void shutdown('SIGINT'));
+  process.on('SIGTERM', () => void shutdown('SIGTERM'));
+  process.on('SIGBREAK', () => void shutdown('SIGBREAK'));
+  process.on('message', (msg) => {
+    if (msg === 'shutdown') void shutdown('IPC_SHUTDOWN');
+  });
 }
 
 void main().catch((err) => {

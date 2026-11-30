@@ -1,0 +1,55 @@
+# nFPM packaging specification to build native .deb, .rpm, and .apk Linux packages
+# Usage: nfpm pkg --config deploy/linux/packaging/nfpm.yaml --packager deb|rpm|apk
+name: numberone-bridge
+arch: amd64
+platform: linux
+version: 0.1.0
+section: net
+priority: optional
+maintainer: Shadow Software Platform <maintainers@shadowsoftware.dev>
+description: |
+  Event-sourced, non-blocking aggregation bridge, real-time SSE control plane,
+  and bridge-main-viewer (port 8080 default view) for Number One streams.
+homepage: https://github.com/Shadow-Software-Platform/numberone-bridge
+license: AGPL-3.0-or-later
+
+depends:
+  - nodejs (>= 22)
+
+contents:
+  - src: dist/
+    dst: /opt/numberone-bridge/dist/
+  - src: ui/
+    dst: /opt/numberone-bridge/ui/
+  - src: node_modules/
+    dst: /opt/numberone-bridge/node_modules/
+  - src: package.json
+    dst: /opt/numberone-bridge/package.json
+  - src: LICENSE
+    dst: /opt/numberone-bridge/LICENSE
+  - src: NOTICE
+    dst: /opt/numberone-bridge/NOTICE
+  - src: deploy/linux/systemd/numberone-bridge.service
+    dst: /lib/systemd/system/numberone-bridge.service
+  - src: .env.example
+    dst: /etc/numberone-bridge/bridge.env
+    type: config|noreplace
+    file_info:
+      mode: 0640
+  - dst: /usr/local/bin/n1-bridge
+    src: /opt/numberone-bridge/dist/cli.js
+    type: symlink
+  - dst: /usr/local/bin/numberone-bridge
+    src: /opt/numberone-bridge/dist/cli.js
+    type: symlink
+  - dst: /usr/local/bin/bridge-main-viewer
+    src: /opt/numberone-bridge/dist/viewer/cli.js
+    type: symlink
+  - dst: /var/lib/numberone-bridge
+    type: dir
+    file_info:
+      mode: 0750
+  - dst: /var/log/numberone-bridge
+    type: dir
+    file_info:
+      mode: 0750

@@ -1,0 +1,11 @@
+Number One Bridge & bridge-main-viewer have been deployed!
+
+Default Service Port: {{ .Values.service.port }} (serves bridge-main-viewer at /)
+
+1. Access bridge-main-viewer locally via port-forward:
+   kubectl -n {{ .Release.Namespace }} port-forward svc/{{ include "numberone-bridge.fullname" . }} 8080:{{ .Values.service.port }}
+   Then open http://127.0.0.1:8080/ or run:
+   bridge-main-viewer --cli --url http://127.0.0.1:8080
+
+2. Verify readiness & journal health:
+   curl http://127.0.0.1:8080/api/v1/health/ready

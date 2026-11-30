@@ -1,0 +1,11 @@
+apiVersion: platform.shadowsoftware.dev/v1alpha1
+kind: NumberOneBridge
+metadata:
+  name: prod-bridge
+  namespace: platform-control-plane
+spec:
+  cloudProvider: aws-ecs
+  image: ghcr.io/shadow-software-platform/numberone-bridge:0.1.0
+  port: 8080
+  serveViewer: true
+  existingNetworkId: vpc-0123456789abcdef0

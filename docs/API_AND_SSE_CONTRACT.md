@@ -1,13 +1,13 @@
-# Number One Bridge — REST & SSE API Contract (VectorUX-Ready)
+# Number One Bridge — REST & SSE API Contract (`bridge-main-viewer` & VectorUX-Ready)
 
-Number One Bridge cleanly separates its event-sourced API/SSE engine from the bundled UI (`ui/`).
-Start the server with `--api-only` (or `BRIDGE_SERVE_UI=false`) and `--cors-origin https://your-vectorux-origin` to mount **VectorUX** directly against this contract.
+Number One Bridge listens on **port `8080`** by default, serving **`bridge-main-viewer`** at `/` (and `/bridge-main-viewer`) alongside its event-sourced API/SSE engine.
+Start the server with `--api-only` (or `BRIDGE_SERVE_UI=false`) and `--cors-origin https://your-viewer-origin` to host **`bridge-main-viewer`** or **VectorUX** externally against this contract.
 
 ## Authentication
 
-All `/api/v1/*` endpoints except `/api/v1/health` require authentication:
+All `/api/v1/*` endpoints except `/api/v1/health*` (and `/api/v1/metrics` when `BRIDGE_METRICS_PUBLIC=true`) require authentication:
 - **REST**: `Authorization: Bearer <token>`
-- **SSE (`EventSource`)**: `?token=<token>` query parameter (since browser `EventSource` cannot send custom headers)
+- **SSE (`EventSource`)**: `?token=<token>` query parameter (since browser `EventSource` cannot send custom headers) or `Authorization: Bearer <token>` from CLI/proxy clients (`bridge-main-viewer`)
 - **Dev/Demo mode only** (`--dev-auth` or `--demo`): `X-Bridge-Principal: user:raul` header or `?principal=user:raul` query parameter.
 
 ## Server-Sent Events (`GET /api/v1/sse`)
@@ -24,16 +24,23 @@ All `/api/v1/*` endpoints except `/api/v1/health` require authentication:
 
 | SSE `event:` Name | Payload Shape | Description |
 |---|---|---|
-| `snapshot` | `{ bridgeSeq, bridgeHash, actor, aggregated, tenants, groups }` | Initial hydrated authorized view delivered immediately on connect. |
-| `stream.growth` | `{ bridgeSeq, bridgeEventId, timestamp, repoId, tenantId, tenantName, groupId, groupName, ownerId, ownerDisplayName, streamEvent, metrics }` | Emitted in real time whenever a Number One event is ingested into an authorized stream. |
-| `topology.changed` | `{ bridgeSeq, bridgeEventId, timestamp, type, actorId, tenantId?, groupId?, repoId?, ownerId?, payload, snapshot }` | Emitted on Tenant/Group/Repo/RBAC mutations with an updated authorized snapshot. |
+| `snapshot` | `{ bridgeSeq, bridgeHash, actor, aggregated, tenants, groups, principals, recentAuditEvents, server }` | Initial hydrated authorized view (including visible principals, in-memory audit trail, and runtime metadata including `viewerName`, `platform`, `version`, `listenPort`) delivered immediately on connect. |
+| `stream.growth` | `{ bridgeSeq, bridgeEventId, bridgeHash, actorId, timestamp, repoId, repoName, tenantId, tenantName, groupId, groupName, ownerId, ownerDisplayName, streamEvent, metrics }` | Emitted in real time whenever a Number One event is ingested into an authorized stream. |
+| `topology.changed` | `{ bridgeSeq, bridgeEventId, bridgeHash, timestamp, type, actorId, tenantId?, groupId?, repoId?, ownerId?, payload, snapshot }` | Emitted on Tenant/Group/Repo/RBAC mutations with an updated authorized snapshot. |
 | `resync` | Same as `snapshot` | Emitted when a slow consumer overflows its backpressure queue (on drain) or when the connected principal's own permissions change. |
-| `heartbeat` | `{ ts, bridgeSeq, activeClients, eventLoopLagMs }` | Keep-alive telemetry emitted every `BRIDGE_SSE_HEARTBEAT_MS` (default `15000`). |
+| `runtime.status` | `{ ts, bridgeSeq, bridgeHash, simulatorAvailable, simulatorRunning, activeClients, totalFramesSent, totalDroppedFrames, writeQueueDepth, eventLoopLagMs }` | Emitted immediately when runtime feed controls (such as demo simulator start/stop) change state. |
+| `integrity.verified` | `JournalIntegrityReport` | Emitted to the requesting principal and System Admins when cryptographic SHA-256 chain verification finishes. |
+| `heartbeat` | `{ ts, bridgeSeq, bridgeHash, activeClients, totalFramesSent, totalDroppedFrames, writeQueueDepth, simulatorRunning, eventLoopLagMs }` | Keep-alive telemetry emitted every `BRIDGE_SSE_HEARTBEAT_MS` (default `15000`, `5000` in `--demo`). |
 
 ## REST Endpoints (`/api/v1`)
 
-### Health & Identity
-- `GET /api/v1/health` — Liveness, journal head, SSE stats, event-loop lag, feature flags.
+### Health, Probes, Metrics & Identity
+- `GET /api/v1/health` — Full service health, `viewer: "bridge-main-viewer"`, `platform`, `version`, `listenPort`, journal head, SSE stats, event-loop lag, feature flags (`503` while draining).
+- `GET /api/v1/health/live` — Fast liveness probe (`200` alive, `503` draining).
+- `GET /api/v1/health/ready` — Readiness probe for ALB / ECS / Cloud Foundry / Kubernetes / HAProxy (`200` ready, `503` starting or draining).
+- `GET /api/v1/health/startup` — Startup probe (`200` ready, `503` booting).
+- `GET /api/v1/metrics` — Prometheus / OpenMetrics text exposition (authenticated by default; public when `--metrics-public` / `BRIDGE_METRICS_PUBLIC=true`).
+- `GET /viewer-config.js` — Runtime `window.__BRIDGE_MAIN_VIEWER_CONFIG__` script injected into `bridge-main-viewer` (respects `--base-path`).
 - `GET /api/v1/me` — Active authenticated principal and visible scope counts.
 - `GET /api/v1/principals` / `POST /api/v1/principals` — List or register principals.
 - `POST /api/v1/tokens` — Issue an event-sourced SHA-256-hashed bearer API token (`n1b_...`, raw value returned once).

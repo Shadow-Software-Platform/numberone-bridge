@@ -1,0 +1,31 @@
+<service>
+  <id>NumberOneBridge</id>
+  <name>Number One Bridge (n1-bridge)</name>
+  <description>Event-sourced, non-blocking aggregation bridge and bridge-main-viewer SSE control plane on port 8080.</description>
+  <executable>C:\Program Files\nodejs\node.exe</executable>
+  <arguments>"C:\Program Files\NumberOneBridge\dist\cli.js" serve --service --config "C:\ProgramData\NumberOneBridge\bridge.config.json"</arguments>
+  <workingdirectory>C:\Program Files\NumberOneBridge</workingdirectory>
+  <startmode>Automatic</startmode>
+  <delayedAutoStart>true</delayedAutoStart>
+  <stoptimeout>30sec</stoptimeout>
+  <stopparentprocessfirst>true</stopparentprocessfirst>
+  <onfailure action="restart" delay="5 sec" />
+  <onfailure action="restart" delay="15 sec" />
+  <onfailure action="restart" delay="30 sec" />
+  <resetfailure>1 hour</resetfailure>
+  <serviceaccount>
+    <username>NT AUTHORITY\NetworkService</username>
+  </serviceaccount>
+  <env name="NODE_ENV" value="production" />
+  <env name="BRIDGE_SERVICE_MODE" value="true" />
+  <env name="BRIDGE_HOST" value="0.0.0.0" />
+  <env name="BRIDGE_PORT" value="8080" />
+  <env name="BRIDGE_DATA_DIR" value="C:\ProgramData\NumberOneBridge\data" />
+  <env name="BRIDGE_SERVE_UI" value="true" />
+  <env name="BRIDGE_LOG_FORMAT" value="json" />
+  <logpath>C:\ProgramData\NumberOneBridge\logs</logpath>
+  <log mode="roll-by-size">
+    <sizeThreshold>10240</sizeThreshold>
+    <keepFiles>8</keepFiles>
+  </log>
+</service>

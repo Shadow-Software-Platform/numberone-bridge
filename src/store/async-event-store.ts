@@ -127,6 +127,16 @@ export class AsyncEventStore {
     return this.writeQueue.depth;
   }
 
+  /**
+   * Non-blocking O(limit) snapshot of the most recent BridgeEvents currently resident in memory.
+   * Used to hydrate SSE snapshot audit trails without performing any disk I/O.
+   */
+  public getRecentRingEvents(limit = 100): BridgeEvent[] {
+    const count = Math.max(0, Math.min(this.ringBuffer.length, limit));
+    if (count === 0) return [];
+    return this.ringBuffer.slice(this.ringBuffer.length - count);
+  }
+
   public async open(): Promise<JournalHead> {
     if (this.opened) return this.getHead();
 

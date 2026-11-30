@@ -62,6 +62,9 @@ jobs:
           test "$("$SMOKE_DIR/node_modules/.bin/n1-bridge" --version)" = "$PKG_VERSION"
           test "$("$SMOKE_DIR/node_modules/.bin/numberone-bridge" --version)" = "$PKG_VERSION"
           "$SMOKE_DIR/node_modules/.bin/n1-bridge" --help >/dev/null
+          "$SMOKE_DIR/node_modules/.bin/n1-bridge" service print-systemd >/dev/null
+          "$SMOKE_DIR/node_modules/.bin/bridge-main-viewer" --version | grep -q "$PKG_VERSION"
+          "$SMOKE_DIR/node_modules/.bin/bridge-main-viewer" --help >/dev/null
           PKG_ENTRY="$SMOKE_DIR/node_modules/$PKG_NAME/dist/index.js" node -e "import(process.env.PKG_ENTRY).then(m => { if (!m.BridgeEngine || !m.BridgeHttpServer) process.exit(1); })"
 
       - name: Hardened Container Build & Runtime Smoke Test
@@ -72,13 +75,15 @@ jobs:
             --entrypoint id numberone-bridge-ci | grep -q 'uid=1000(node)'
           docker run --rm --read-only --tmpfs /tmp --cap-drop=ALL --security-opt=no-new-privileges \
             numberone-bridge-ci --version
+          docker run --rm --read-only --tmpfs /tmp --cap-drop=ALL --security-opt=no-new-privileges \
+            --entrypoint bridge-main-viewer numberone-bridge-ci --version
           CID="$(docker run -d --read-only --tmpfs /tmp --tmpfs /data:uid=1000,gid=1000 \
-            --cap-drop=ALL --security-opt=no-new-privileges -p 127.0.0.1:14100:4100 \
+            --cap-drop=ALL --security-opt=no-new-privileges -p 127.0.0.1:18080:8080 \
             -e BRIDGE_ADMIN_TOKEN=ci-smoke-token \
-            numberone-bridge-ci serve --api-only --host 0.0.0.0 --port 4100 --data-dir /data)"
+            numberone-bridge-ci serve --service --host 0.0.0.0 --port 8080 --data-dir /data)"
           trap 'docker rm -f "$CID" >/dev/null 2>&1 || true' EXIT
           for attempt in 1 2 3 4 5 6 7 8 9 10; do
-            if curl -fsS http://127.0.0.1:14100/api/v1/health | grep -q '"status":"ok"'; then
+            if curl -fsS http://127.0.0.1:18080/api/v1/health/ready | grep -q '"status":"ready"'; then
               break
             fi
             if [ "$attempt" -eq 10 ]; then
@@ -87,6 +92,7 @@ jobs:
             fi
             sleep 1
           done
+          curl -fsS http://127.0.0.1:18080/ | grep -q 'bridge-main-viewer'
           docker stop -t 5 "$CID" >/dev/null
           docker rm "$CID" >/dev/null
           trap - EXIT

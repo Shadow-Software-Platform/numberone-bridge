@@ -1,0 +1,26 @@
+---
+# Cloud Foundry OCI Docker image deployment manifest
+# Usage: cf push -f deploy/cloud-foundry/manifest-docker.yml --vars-file deploy/cloud-foundry/vars.example.yml
+version: 1
+applications:
+  - name: ((app_name))
+    instances: 1
+    memory: ((memory))
+    disk_quota: ((disk_quota))
+    docker:
+      image: ((docker_image))
+    routes:
+      - route: ((route))
+    health-check-type: http
+    health-check-http-endpoint: /api/v1/health/ready
+    health-check-invocation-timeout: 5
+    env:
+      NODE_ENV: production
+      BRIDGE_SERVICE_MODE: "true"
+      BRIDGE_HOST: 0.0.0.0
+      BRIDGE_PORT: "8080"
+      BRIDGE_SERVE_UI: "true"
+      BRIDGE_TRUST_PROXY: "true"
+      BRIDGE_LOG_FORMAT: json
+      BRIDGE_ADMIN_TOKEN: ((bridge_admin_token))
+      BRIDGE_CORS_ORIGIN: ((cors_origin))
