@@ -7,7 +7,8 @@ import { BridgeEngine } from './engine/bridge-engine.js';
 import {
   DEFAULT_BRIDGE_PORT,
   VIEWER_PRODUCT_NAME,
-  resolveBridgeServiceConfig
+  resolveBridgeServiceConfig,
+  stripTrailingSlashes
 } from './runtime/config.js';
 import { BridgeLogger } from './runtime/logger.js';
 import {
@@ -195,9 +196,9 @@ async function handleServiceCommand(
     return;
   }
   if (action === 'status') {
-    const baseUrl = (
+    const baseUrl = stripTrailingSlashes(
       stringFlag(flags, 'url', process.env.BRIDGE_URL ?? `http://127.0.0.1:${templateOpts.port}`)!
-    ).replace(/\/+$/, '');
+    );
     try {
       const res = await fetch(`${baseUrl}/api/v1/health`, {
         signal: AbortSignal.timeout(5000)

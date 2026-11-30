@@ -91,12 +91,20 @@ export interface ResolvedBridgeServiceConfig {
   platformInfo: RuntimePlatformInfo;
 }
 
+export function stripTrailingSlashes(input: string): string {
+  let end = input.length;
+  while (end > 0 && input.charCodeAt(end - 1) === 47) {
+    end -= 1;
+  }
+  return input.slice(0, end);
+}
+
 export function normalizeBasePath(raw?: string): string {
   if (!raw) return '';
   const trimmed = raw.trim();
   if (!trimmed || trimmed === '/') return '';
   const withLeading = trimmed.startsWith('/') ? trimmed : `/${trimmed}`;
-  return withLeading.replace(/\/+$/, '');
+  return stripTrailingSlashes(withLeading);
 }
 
 export function parseCloudFoundryContext(

@@ -59,7 +59,10 @@ export class SseTransport {
   connect({ baseUrl = '', token = '', principal = 'system:admin', resumeCursor = true } = {}) {
     this.disconnect({ resetCursor: !resumeCursor });
 
-    const normalizedBase = String(baseUrl || '').trim().replace(/\/+$/, '');
+    const rawBase = String(baseUrl || '').trim();
+    let end = rawBase.length;
+    while (end > 0 && rawBase.charCodeAt(end - 1) === 47) end -= 1;
+    const normalizedBase = rawBase.slice(0, end);
     this.credentials = { baseUrl: normalizedBase, token, principal };
     this.metrics.targetBaseUrl = normalizedBase;
     this._receivedSnapshotOnCurrentConn = false;

@@ -9,7 +9,7 @@ import { BridgeHttpServer } from '../src/server/http-server.js';
 import { BridgeStreamSimulator } from '../src/simulator/stream-simulator.js';
 import { BridgeViewerSseClient, ViewerStateSnapshot } from '../src/viewer/sse-client.js';
 import { renderBiDirectionalTerminalBars, renderTerminalHud } from '../src/viewer/terminal-hud.js';
-import { BridgeViewerWebProxy } from '../src/viewer/web-proxy.js';
+import { BridgeViewerWebProxy, validateLaunchUrl } from '../src/viewer/web-proxy.js';
 
 const execFileAsync = promisify(execFile);
 const tempDirs: string[] = [];
@@ -210,5 +210,16 @@ describe('bridge-main-viewer (Linux CLI HUD, Windows/Linux Local Web Proxy & Ser
     const statusJson = JSON.parse(statusOut) as { reachable: boolean; health: { viewer: string } };
     expect(statusJson.reachable).toBe(true);
     expect(statusJson.health.viewer).toBe('bridge-main-viewer');
+  });
+
+  it('rejects non-http(s) schemes and shell metacharacters in validateLaunchUrl', () => {
+    expect(validateLaunchUrl('http://127.0.0.1:8080/')).toBe('http://127.0.0.1:8080/');
+    expect(validateLaunchUrl('https://bridge.corp.example.com:8080')).toBe(
+      'https://bridge.corp.example.com:8080/'
+    );
+    expect(() => validateLaunchUrl('javascript:alert(1)')).toThrow(/unsupported/i);
+    expect(() => validateLaunchUrl('file:///etc/passwd')).toThrow(/unsupported/i);
+    expect(() => validateLaunchUrl('http://127.0.0.1:8080/?a=1&b=2')).toThrow(/unsafe/i);
+    expect(() => validateLaunchUrl('http://127.0.0.1:8080/"&calc.exe')).toThrow(/unsafe/i);
   });
 });

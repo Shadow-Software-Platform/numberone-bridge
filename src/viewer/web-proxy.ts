@@ -5,7 +5,7 @@ import type { AddressInfo } from 'node:net';
 import path from 'node:path';
 import { Readable } from 'node:stream';
 import { fileURLToPath } from 'node:url';
-import { DEFAULT_BRIDGE_PORT, VIEWER_PRODUCT_NAME } from '../runtime/config.js';
+import { DEFAULT_BRIDGE_PORT, VIEWER_PRODUCT_NAME, stripTrailingSlashes } from '../runtime/config.js';
 
 const MODULE_DIR = path.dirname(fileURLToPath(import.meta.url));
 const DEFAULT_UI_DIR = path.resolve(MODULE_DIR, '../../ui');
@@ -51,7 +51,7 @@ export class BridgeViewerWebProxy {
   private boundAddress: { host: string; port: number; url: string } | null = null;
 
   constructor(options: BridgeViewerWebProxyOptions) {
-    this.targetBridgeUrl = options.targetBridgeUrl.trim().replace(/\/+$/, '');
+    this.targetBridgeUrl = stripTrailingSlashes(options.targetBridgeUrl.trim());
     this.listenHost = options.listenHost ?? '127.0.0.1';
     this.listenPort = options.listenPort ?? 0;
     this.token = options.token;
@@ -266,8 +266,24 @@ export class BridgeViewerWebProxy {
 }
 
 /**
+ * Validates that a viewer launch URL is strictly http: or https: with no shell
+ * metacharacters or control characters before passing to an OS launcher.
+ */
+export function validateLaunchUrl(rawUrl: string): string {
+  const trimmed = rawUrl.trim();
+  if (!trimmed || /[\r\n\0"'&|<>^%!]/.test(trimmed)) {
+    throw new Error('Refusing to launch browser with unsafe URL characters.');
+  }
+  const parsed = new URL(trimmed);
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    throw new Error(`Unsupported viewer URL scheme "${parsed.protocol}"; expected http: or https:.`);
+  }
+  return parsed.href;
+}
+
+/**
  * Opens `bridge-main-viewer` in the OS browser or Chromium/Edge frameless app window
- * on Windows, Linux, or macOS without blocking the parent process.
+ * on Windows, Linux, or macOS without shell invocation or blocking the parent process.
  */
 export function launchBrowserOrAppWindow(
   url: string,
@@ -276,36 +292,45 @@ export function launchBrowserOrAppWindow(
   const platform = options.platform ?? process.platform;
   const appWindow = Boolean(options.appWindow);
 
+  let safeUrl: string;
+  try {
+    safeUrl = validateLaunchUrl(url);
+  } catch {
+    return { launched: false, command: '' };
+  }
+
   try {
     if (platform === 'win32') {
       if (appWindow) {
-        const child = spawn('cmd.exe', ['/c', 'start', '', 'msedge', `--app=${url}`], {
+        const child = spawn('msedge.exe', [`--app=${safeUrl}`], {
           detached: true,
           stdio: 'ignore',
-          windowsHide: true
+          windowsHide: true,
+          shell: false
         });
         child.unref();
-        return { launched: true, command: `msedge --app=${url}` };
+        return { launched: true, command: `msedge.exe --app=${safeUrl}` };
       }
-      const child = spawn('cmd.exe', ['/c', 'start', '', url], {
+      const child = spawn('rundll32.exe', ['url.dll,FileProtocolHandler', safeUrl], {
         detached: true,
         stdio: 'ignore',
-        windowsHide: true
+        windowsHide: true,
+        shell: false
       });
       child.unref();
-      return { launched: true, command: `start ${url}` };
+      return { launched: true, command: `rundll32.exe url.dll,FileProtocolHandler ${safeUrl}` };
     }
 
     if (platform === 'darwin') {
-      const child = spawn('open', [url], { detached: true, stdio: 'ignore' });
+      const child = spawn('open', [safeUrl], { detached: true, stdio: 'ignore', shell: false });
       child.unref();
-      return { launched: true, command: `open ${url}` };
+      return { launched: true, command: `open ${safeUrl}` };
     }
 
     // Linux desktop launcher
     const cmd = appWindow ? 'chromium' : 'xdg-open';
-    const args = appWindow ? [`--app=${url}`] : [url];
-    const child = spawn(cmd, args, { detached: true, stdio: 'ignore' });
+    const args = appWindow ? [`--app=${safeUrl}`] : [safeUrl];
+    const child = spawn(cmd, args, { detached: true, stdio: 'ignore', shell: false });
     child.unref();
     return { launched: true, command: `${cmd} ${args.join(' ')}` };
   } catch {

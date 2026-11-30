@@ -6,13 +6,40 @@ import { BridgeStreamStore } from './js/stream-store.js';
 
 const $ = (id) => document.getElementById(id);
 
+function stripTrailingSlashes(raw) {
+  const s = String(raw || '').trim();
+  let end = s.length;
+  while (end > 0 && s.charCodeAt(end - 1) === 47) end -= 1;
+  return s.slice(0, end);
+}
+
+function sanitizeBasePath(raw) {
+  const cleaned = stripTrailingSlashes(raw);
+  if (!cleaned || cleaned === '/') return '';
+  if (!cleaned.startsWith('/') || cleaned.startsWith('//') || cleaned.includes('..')) return '';
+  return /^\/[A-Za-z0-9/_\-.]*$/.test(cleaned) ? cleaned : '';
+}
+
+function sanitizeRemoteEndpoint(raw) {
+  const cleaned = stripTrailingSlashes(raw);
+  if (!cleaned) return '';
+  try {
+    const parsed = new URL(cleaned);
+    if ((parsed.protocol !== 'http:' && parsed.protocol !== 'https:') || parsed.username || parsed.password) {
+      return '';
+    }
+    const safePath = sanitizeBasePath(parsed.pathname);
+    return `${parsed.origin}${safePath}`;
+  } catch {
+    return '';
+  }
+}
+
 const viewerConfig = (typeof window !== 'undefined' && window.__BRIDGE_MAIN_VIEWER_CONFIG__) || {};
-const urlParams = new URLSearchParams(window.location.search);
-const queryBridgeUrl = (urlParams.get('bridgeUrl') || '').trim().replace(/\/+$/, '');
-const defaultBasePath = String(viewerConfig.basePath || '').trim().replace(/\/+$/, '');
+const defaultBasePath = sanitizeBasePath(viewerConfig.basePath || '');
 
 const authState = {
-  baseUrl: queryBridgeUrl || (sessionStorage.getItem('n1b_base_url') || '').trim().replace(/\/+$/, '') || defaultBasePath,
+  baseUrl: sanitizeRemoteEndpoint(sessionStorage.getItem('n1b_base_url') || '') || defaultBasePath,
   token: sessionStorage.getItem('n1b_token') || '',
   principal: 'system:admin'
 };
@@ -31,8 +58,15 @@ function commandHeaders() {
  * Strictly for event-sourced CQRS write commands (POST / PUT / PATCH / DELETE).
  * All live reads flow exclusively over Server-Sent Events (SSE).
  */
-async function sendCommand(path, method, bodyObj = {}) {
-  const targetUrl = `${authState.baseUrl}${path}`;
+async function sendCommand(apiPath, method, bodyObj = {}) {
+  if (typeof apiPath !== 'string' || !apiPath.startsWith('/api/v1/')) {
+    throw new Error('Invalid Bridge API command path.');
+  }
+  const safeBase =
+    authState.baseUrl === defaultBasePath
+      ? defaultBasePath
+      : sanitizeRemoteEndpoint(authState.baseUrl) || defaultBasePath;
+  const targetUrl = `${safeBase}${apiPath}`;
   const res = await fetch(targetUrl, {
     method,
     headers: commandHeaders(),
@@ -381,9 +415,9 @@ function wireEvents() {
     connectActiveSse({ resumeCursor: false });
   });
   $('token-form').addEventListener('submit', () => {
-    const epRaw = ($('endpoint-input')?.value || '').trim().replace(/\/+$/, '');
-    authState.baseUrl = epRaw || defaultBasePath;
-    if (epRaw) sessionStorage.setItem('n1b_base_url', epRaw);
+    const epSafe = sanitizeRemoteEndpoint($('endpoint-input')?.value || '');
+    authState.baseUrl = epSafe || defaultBasePath;
+    if (epSafe) sessionStorage.setItem('n1b_base_url', epSafe);
     else sessionStorage.removeItem('n1b_base_url');
 
     authState.token = $('token-input').value.trim();
