@@ -1,6 +1,7 @@
 import { randomBytes } from 'node:crypto';
 import { z } from 'zod';
 import { hashObject, sha256Hex } from '../core/hash.js';
+import { redactSecrets } from '../core/redactor.js';
 import {
   AppendBridgeEventInput,
   AuthenticatedPrincipal,
@@ -13,6 +14,7 @@ import {
   NumberOneStreamEvent,
   NumberOneStreamEventSchema,
   PrincipalIdSchema,
+  PromptTraceView,
   RepoRole,
   RepoRoleSchema,
   SlugSchema,
@@ -122,17 +124,36 @@ export const GrantRepoRoleInputSchema = z.object({
  * Supports either a canonical signed `@shadow-software-platform/numberone` v1 `StreamEvent` OR a lightweight
  * event envelope (which the Bridge signs/chains for local ingestion convenience).
  */
-export const LightweightStreamEventInputSchema = z.object({
-  type: z.enum(NUMBERONE_EVENT_TYPES),
-  summary: z.string().min(1).max(1000),
-  actor: NumberOneActorSchema.optional(),
-  harness: z.string().min(1).max(80).default('cli'),
-  sessionId: z.string().min(1).max(120).optional(),
-  tags: z.array(z.string().min(1).max(60)).max(32).default([]),
-  affectedPaths: z.array(z.string().min(1).max(260)).max(100).default([]),
-  payload: z.record(z.string(), z.unknown()).default({}),
-  timestamp: z.string().optional()
-});
+export const LightweightStreamEventInputSchema = z
+  .object({
+    type: z.enum(NUMBERONE_EVENT_TYPES),
+    summary: z.string().min(1).max(1000).optional(),
+    actor: NumberOneActorSchema.optional(),
+    harness: z.string().min(1).max(80).default('cli'),
+    sessionId: z.string().min(1).max(120).optional(),
+    tags: z.array(z.string().min(1).max(60)).max(32).default([]),
+    affectedPaths: z.array(z.string().min(1).max(260)).max(100).default([]),
+    payload: z.record(z.string(), z.unknown()).default({}),
+    promptId: z.string().min(1).max(120).optional(),
+    input: z.string().max(16_000).optional(),
+    inference: z.string().max(16_000).optional(),
+    thinking: z.string().max(16_000).optional(),
+    output: z.string().max(16_000).optional(),
+    model: z.string().min(1).max(120).optional(),
+    latencyMs: z.number().nonnegative().max(3_600_000).optional(),
+    timestamp: z.string().optional()
+  })
+  .refine(
+    (data) =>
+      Boolean(
+        (data.summary && data.summary.trim().length > 0) ||
+          (data.input && data.input.trim().length > 0) ||
+          (data.inference && data.inference.trim().length > 0) ||
+          (data.thinking && data.thinking.trim().length > 0) ||
+          (data.output && data.output.trim().length > 0)
+      ),
+    { message: 'Provide either summary or at least one prompt field (input, inference/thinking, output).' }
+  );
 
 export const IngestStreamPayloadSchema = z.union([
   z.object({
@@ -141,6 +162,63 @@ export const IngestStreamPayloadSchema = z.union([
   NumberOneStreamEventSchema,
   LightweightStreamEventInputSchema
 ]);
+
+const MAX_PROMPT_TRACE_FIELD_CHARS = 8000;
+
+function sanitizePromptField(raw: unknown): string | undefined {
+  if (typeof raw !== 'string') return undefined;
+  const trimmed = raw.trim();
+  if (!trimmed) return undefined;
+  const redacted = redactSecrets(trimmed);
+  if (redacted.length <= MAX_PROMPT_TRACE_FIELD_CHARS) return redacted;
+  return `${redacted.slice(0, MAX_PROMPT_TRACE_FIELD_CHARS - 1).trimEnd()}…`;
+}
+
+export function extractPromptTraceFromEvent(event: NumberOneStreamEvent): PromptTraceView | undefined {
+  const payload = event.payload ?? {};
+  const nested =
+    payload.promptTrace && typeof payload.promptTrace === 'object' && !Array.isArray(payload.promptTrace)
+      ? (payload.promptTrace as Record<string, unknown>)
+      : undefined;
+
+  const input = sanitizePromptField(nested?.input ?? payload.input ?? payload.prompt);
+  const inference = sanitizePromptField(
+    nested?.inference ??
+      nested?.thinking ??
+      nested?.thought ??
+      payload.inference ??
+      payload.thinking ??
+      (event.type === 'chat.thinking' ? payload.thought : undefined)
+  );
+  const output = sanitizePromptField(nested?.output ?? payload.output ?? payload.response);
+
+  if (!input && !inference && !output) return undefined;
+
+  const rawPromptId = nested?.promptId ?? payload.promptId;
+  const promptId =
+    typeof rawPromptId === 'string' && rawPromptId.trim().length > 0
+      ? rawPromptId.trim().slice(0, 120)
+      : undefined;
+  const rawModel = nested?.model ?? payload.model;
+  const model =
+    typeof rawModel === 'string' && rawModel.trim().length > 0
+      ? rawModel.trim().slice(0, 120)
+      : undefined;
+  const rawLatency = nested?.latencyMs ?? payload.latencyMs;
+  const latencyMs =
+    typeof rawLatency === 'number' && Number.isFinite(rawLatency) && rawLatency >= 0
+      ? Math.round(rawLatency)
+      : undefined;
+
+  return {
+    ...(promptId ? { promptId } : {}),
+    ...(input ? { input } : {}),
+    ...(inference ? { inference } : {}),
+    ...(output ? { output } : {}),
+    ...(model ? { model } : {}),
+    ...(latencyMs !== undefined ? { latencyMs } : {})
+  };
+}
 
 /**
  * Recomputes upstream `@shadow-software-platform/numberone` canonical SHA-256 event hash.
@@ -891,6 +969,25 @@ export function planIngestStreamEvents(
       const nextSeq = expectedSeq + 1;
       const id = generateUlid();
       const timestamp = item.timestamp ?? new Date().toISOString();
+      const mergedPayload: Record<string, unknown> = { ...item.payload };
+      if (item.promptId !== undefined) mergedPayload.promptId = item.promptId;
+      if (item.input !== undefined) mergedPayload.input = item.input;
+      if (item.inference !== undefined) {
+        mergedPayload.inference = item.inference;
+      } else if (item.thinking !== undefined) {
+        mergedPayload.inference = item.thinking;
+      }
+      if (item.output !== undefined) mergedPayload.output = item.output;
+      if (item.model !== undefined) mergedPayload.model = item.model;
+      if (item.latencyMs !== undefined) mergedPayload.latencyMs = item.latencyMs;
+
+      const fallbackSummarySource =
+        item.input?.trim() || item.output?.trim() || item.inference?.trim() || item.thinking?.trim() || item.type;
+      const resolvedSummary =
+        item.summary && item.summary.trim().length > 0
+          ? item.summary.trim()
+          : `Prompt: ${fallbackSummarySource.replace(/\s+/g, ' ').slice(0, 180)}`;
+
       const base: Omit<NumberOneStreamEvent, 'hash'> = {
         schemaVersion: 1,
         id,
@@ -904,10 +1001,10 @@ export function planIngestStreamEvents(
         },
         harness: item.harness,
         sessionId: item.sessionId ?? `session-${id.slice(0, 10)}`,
-        summary: item.summary,
+        summary: resolvedSummary,
         tags: Array.from(new Set(item.tags)).sort(),
         affectedPaths: Array.from(new Set(item.affectedPaths)).sort(),
-        payload: item.payload,
+        payload: mergedPayload,
         blobs: [],
         prevHash: expectedPrevHash
       };
@@ -922,6 +1019,7 @@ export function planIngestStreamEvents(
     const payloadBytes = Buffer.byteLength(JSON.stringify(sourceEvent.payload ?? {}), 'utf8');
     const blobBytes = sourceEvent.blobs.reduce((acc, b) => acc + b.sizeBytes, 0);
     const category = classifyNumberOneEvent(sourceEvent.type);
+    const promptTrace = extractPromptTraceFromEvent(sourceEvent);
 
     const issueId =
       typeof sourceEvent.payload.issueId === 'string' ? sourceEvent.payload.issueId : undefined;
@@ -969,7 +1067,8 @@ export function planIngestStreamEvents(
         chainStatus,
         issueId,
         officerRole,
-        kpiScore
+        kpiScore,
+        ...(promptTrace ? { promptTrace } : {})
       }
     });
   }

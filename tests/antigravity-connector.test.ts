@@ -321,4 +321,98 @@ describe('AntigravityChatConnector (Antigravity transcript.jsonl -> Number One B
     ]);
     expect(printedUnit).toContain('connect-antigravity');
   });
+
+  it('correlates user input, inference (thinking), and assistant output into promptTrace across ingestion, projection, and REST/SSE', async () => {
+    const bridgeDataDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'n1-bridge-pt-data-'));
+    const brainDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'n1-bridge-pt-brain-'));
+    const stateDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'n1-bridge-pt-state-'));
+    tempDirs.push(bridgeDataDir, brainDir, stateDir);
+
+    const logsDir = path.join(brainDir, 'conv-trace-1', '.system_generated', 'logs');
+    await fsp.mkdir(logsDir, { recursive: true });
+    await fsp.writeFile(
+      path.join(logsDir, 'transcript.jsonl'),
+      [
+        JSON.stringify({ role: 'user', content: 'Explain why Debian 11 NodeSource failed' }),
+        JSON.stringify({ type: 'thinking', thought: 'Debian 11 bullseye-security returned 404; official Node 22 tarball requires GLIBC 2.28.' }),
+        JSON.stringify({ role: 'assistant', model: 'gemini-2.5-pro', content: 'Install the official Node 22 tarball into /usr/local.' })
+      ].join('\n') + '\n',
+      'utf8'
+    );
+
+    const engine = new BridgeEngine({ dataDir: bridgeDataDir });
+    const server = new BridgeHttpServer({
+      engine,
+      host: '127.0.0.1',
+      port: 0,
+      auth: { adminToken: 'pt-secret' }
+    });
+    activeServers.push(server);
+    const { url } = await server.listen();
+
+    const admin = {
+      principalId: 'system:admin',
+      displayName: 'Admin',
+      isSystemAdmin: true,
+      authMethod: 'admin_token' as const
+    };
+    const { tenant } = await engine.createTenant(admin, { slug: 'ssp', name: 'Shadow Software Platform' });
+    const { group } = await engine.createGroup(admin, tenant.tenantId, { slug: 'antigravity', name: 'Antigravity' });
+    const { repo } = await engine.registerRepo(admin, group.groupId, { slug: 'antigravity-chats', name: 'Antigravity Chats' });
+
+    const connector = new AntigravityChatConnector({
+      brainDirs: [brainDir],
+      stateFile: path.join(stateDir, 'state.json'),
+      target: { mode: 'http', bridgeUrl: url, repoId: repo.repoId, token: 'pt-secret' }
+    });
+
+    const synced = await connector.syncOnce();
+    expect(synced.acceptedCount).toBe(3);
+    await connector.stop();
+
+    // Direct lightweight HTTP prompt push without explicit summary + with secret in inference
+    const postRes = await fetch(`${url}/api/v1/repos/${repo.repoId}/streams/events`, {
+      method: 'POST',
+      headers: {
+        Authorization: 'Bearer pt-secret',
+        'Content-Type': 'application/json'
+      },
+      body: JSON.stringify({
+        type: 'chat.turn',
+        harness: 'antigravity',
+        input: 'Check token ghp_abcdefghijklmnopqrstuvwxyz1234',
+        inference: 'Redacting secret before storing prompt trace',
+        output: 'Token has been redacted safely.',
+        model: 'gemini-2.5-pro',
+        latencyMs: 420
+      })
+    });
+    expect(postRes.status).toBe(202);
+
+    const view = engine.getRepoView(admin, repo.repoId);
+    expect(view.metrics.totalEvents).toBe(4);
+    expect(view.metrics.chainIntegrity).toBe('verified');
+
+    const correlatedAssistant = view.recentEvents[2];
+    expect(correlatedAssistant?.promptTrace?.input).toBe('Explain why Debian 11 NodeSource failed');
+    expect(correlatedAssistant?.promptTrace?.inference).toContain('official Node 22 tarball');
+    expect(correlatedAssistant?.promptTrace?.output).toBe('Install the official Node 22 tarball into /usr/local.');
+    expect(correlatedAssistant?.promptTrace?.model).toBe('gemini-2.5-pro');
+
+    const directPrompt = view.recentEvents[3];
+    expect(directPrompt?.promptTrace?.input).toContain('[REDACTED:GITHUB_TOKEN]');
+    expect(directPrompt?.promptTrace?.input).not.toContain('ghp_abcdefghijklmnopqrstuvwxyz');
+    expect(directPrompt?.promptTrace?.inference).toBe('Redacting secret before storing prompt trace');
+    expect(directPrompt?.promptTrace?.output).toBe('Token has been redacted safely.');
+    expect(directPrompt?.promptTrace?.latencyMs).toBe(420);
+
+    // Verify REST /streams/events returns persisted promptTrace
+    const listRes = await fetch(`${url}/api/v1/repos/${repo.repoId}/streams/events`, {
+      headers: { Authorization: 'Bearer pt-secret' }
+    });
+    expect(listRes.status).toBe(200);
+    const listBody = (await listRes.json()) as { events: Array<{ payload: { promptTrace?: { input?: string; inference?: string; output?: string } } }> };
+    const lastStored = listBody.events[listBody.events.length - 1];
+    expect(lastStored?.payload.promptTrace?.output).toBe('Token has been redacted safely.');
+  });
 });

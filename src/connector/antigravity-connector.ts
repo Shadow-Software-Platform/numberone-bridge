@@ -25,6 +25,9 @@ export interface AntigravityTranscriptCursor {
   size: number;
   mtimeMs: number;
   updatedAt: string;
+  pendingPromptId?: string;
+  pendingInput?: string;
+  pendingInference?: string;
 }
 
 export interface AntigravityWatcherState {
@@ -245,6 +248,11 @@ export function parseAntigravityTranscriptLine(
     defaultHumanId?: string;
     defaultHumanName?: string;
     extraTags?: string[];
+    pendingContext?: {
+      promptId?: string;
+      input?: string;
+      inference?: string;
+    };
   }
 ): AntigravityLightweightEvent | null {
   const trimmed = rawLine.trim();
@@ -301,23 +309,21 @@ export function parseAntigravityTranscriptLine(
     ? modelCandidate.trim()
     : undefined;
 
-  const hasThinkingField =
-    (typeof record.thinking === 'string' && record.thinking.trim().length > 0) ||
-    (typeof record.thought === 'string' && record.thought.trim().length > 0) ||
-    (typeof record.reasoning === 'string' && record.reasoning.trim().length > 0);
+  const explicitInput = extractTextFromValue(record.input ?? record.prompt);
+  const explicitInference = extractTextFromValue(record.inference ?? record.thinking ?? record.thought ?? record.reasoning);
+  const explicitOutput = extractTextFromValue(record.output ?? record.response);
+  const hasThinkingField = explicitInference.length > 0;
+  const isPromptExchange = explicitInput.length > 0 && explicitOutput.length > 0;
 
   const primaryText =
     extractTextFromValue(record.summary) ||
     extractTextFromValue(record.text) ||
     extractTextFromValue(record.content) ||
     extractTextFromValue(record.message) ||
-    extractTextFromValue(record.prompt) ||
-    extractTextFromValue(record.response) ||
+    explicitOutput ||
+    explicitInput ||
     extractTextFromValue(record.parts) ||
-    extractTextFromValue(record.thinking) ||
-    extractTextFromValue(record.thought) ||
-    extractTextFromValue(record.reasoning) ||
-    extractTextFromValue(record.output) ||
+    explicitInference ||
     extractTextFromValue(record.error);
 
   const isError =
@@ -330,12 +336,13 @@ export function parseAntigravityTranscriptLine(
   const isCompaction = rawType.includes('compact');
   const isThinking =
     !isCompaction &&
+    !isPromptExchange &&
     (rawRole === 'thought' ||
       rawRole === 'thinking' ||
       rawType.includes('think') ||
       rawType.includes('thought') ||
       rawType.includes('reason') ||
-      (hasThinkingField && !record.text && !record.content && !record.response && !record.prompt));
+      (hasThinkingField && !record.text && !record.content && !record.response && !record.output && !record.prompt && !record.input));
 
   if (!primaryText && !toolName && !isError && !isCompaction) {
     return null;
@@ -351,14 +358,17 @@ export function parseAntigravityTranscriptLine(
   }
 
   const isUser =
-    rawRole === 'user' ||
-    rawRole === 'human' ||
-    rawType === 'user' ||
-    rawType === 'user_message' ||
-    rawType === 'human_message' ||
-    rawType === 'prompt';
-  const isTool = rawRole === 'tool' || rawType.includes('tool') || (toolName !== undefined && !isUser);
-  const isSystem = rawRole === 'system' || rawType === 'system';
+    !isPromptExchange &&
+    (rawRole === 'user' ||
+      rawRole === 'human' ||
+      rawType === 'user' ||
+      rawType === 'user_message' ||
+      rawType === 'human_message' ||
+      rawType === 'prompt');
+  const isTool =
+    !isPromptExchange && (rawRole === 'tool' || rawType.includes('tool') || (toolName !== undefined && !isUser));
+  const isSystem = !isPromptExchange && (rawRole === 'system' || rawType === 'system');
+  const isAssistantResponse = !isUser && !isTool && !isSystem && !isThinking && !isCompaction;
 
   let actor: NumberOneActor;
   let roleLabel: string;
@@ -389,7 +399,7 @@ export function parseAntigravityTranscriptLine(
       id: 'agent:antigravity',
       name: modelName ?? 'Antigravity'
     };
-    roleLabel = isThinking ? 'thinking' : 'assistant';
+    roleLabel = isThinking ? 'thinking' : isPromptExchange ? 'prompt' : 'assistant';
   }
 
   const redactedText = redactSecrets(primaryText);
@@ -422,13 +432,45 @@ export function parseAntigravityTranscriptLine(
     record.timestamp ?? record.ts ?? record.createdAt ?? record.created_at ?? record.time ?? nestedMessage?.timestamp
   );
 
+  const promptInput = truncateText(
+    redactSecrets(
+      explicitInput || (isUser ? primaryText : isAssistantResponse ? meta.pendingContext?.input ?? '' : '')
+    ),
+    MAX_PREVIEW_LENGTH
+  );
+  const promptInference = truncateText(
+    redactSecrets(
+      explicitInference ||
+        (isThinking ? primaryText : isAssistantResponse ? meta.pendingContext?.inference ?? '' : '')
+    ),
+    MAX_PREVIEW_LENGTH
+  );
+  const promptOutput = truncateText(
+    redactSecrets(explicitOutput || (isAssistantResponse ? primaryText : '')),
+    MAX_PREVIEW_LENGTH
+  );
+  const promptIdCandidate =
+    (typeof record.promptId === 'string' && record.promptId.trim()) ||
+    meta.pendingContext?.promptId ||
+    `prm_${sanitizeSessionId(meta.conversationId).slice(0, 24)}_${meta.lineNumber}`;
+  const latencyCandidate = record.latencyMs ?? record.latency_ms;
+  const latencyMs =
+    typeof latencyCandidate === 'number' && Number.isFinite(latencyCandidate) && latencyCandidate >= 0
+      ? Math.round(latencyCandidate)
+      : undefined;
+
   const payload = redactObjectDeep<Record<string, unknown>>({
     conversationId: meta.conversationId,
     lineNumber: meta.lineNumber,
     role: rawRole || roleLabel,
     entryType: rawType || eventType,
+    promptId: promptIdCandidate,
+    ...(promptInput ? { input: promptInput } : {}),
+    ...(promptInference ? { inference: promptInference } : {}),
+    ...(promptOutput ? { output: promptOutput } : {}),
     ...(toolName ? { toolName } : {}),
     ...(modelName ? { model: modelName } : {}),
+    ...(latencyMs !== undefined ? { latencyMs } : {}),
     ...(isError ? { isError: true } : {}),
     preview: truncateText(redactedText || summary, MAX_PREVIEW_LENGTH)
   });
@@ -525,7 +567,10 @@ export class AntigravityChatConnector {
               lineNumber: v.lineNumber,
               size: typeof v.size === 'number' ? v.size : v.offset,
               mtimeMs: typeof v.mtimeMs === 'number' ? v.mtimeMs : 0,
-              updatedAt: typeof v.updatedAt === 'string' ? v.updatedAt : new Date().toISOString()
+              updatedAt: typeof v.updatedAt === 'string' ? v.updatedAt : new Date().toISOString(),
+              ...(typeof v.pendingPromptId === 'string' && v.pendingPromptId ? { pendingPromptId: v.pendingPromptId } : {}),
+              ...(typeof v.pendingInput === 'string' && v.pendingInput ? { pendingInput: v.pendingInput } : {}),
+              ...(typeof v.pendingInference === 'string' && v.pendingInference ? { pendingInference: v.pendingInference } : {})
             };
           }
         }
@@ -689,11 +734,17 @@ export class AntigravityChatConnector {
 
     let offset = existing ? existing.offset : 0;
     let lineNumber = existing ? existing.lineNumber : 0;
+    let pendingPromptId = existing?.pendingPromptId;
+    let pendingInput = existing?.pendingInput;
+    let pendingInference = existing?.pendingInference;
 
     // Handle file truncation or replacement cleanly
     if (st.size < offset) {
       offset = 0;
       lineNumber = 0;
+      pendingPromptId = undefined;
+      pendingInput = undefined;
+      pendingInference = undefined;
     }
 
     if (st.size === offset) {
@@ -704,6 +755,17 @@ export class AntigravityChatConnector {
     let totalAccepted = 0;
     let totalDuplicate = 0;
     let stateDirty = false;
+
+    const buildCursor = (endOffset: number, currentLine: number): AntigravityTranscriptCursor => ({
+      offset: endOffset,
+      lineNumber: currentLine,
+      size: st.size,
+      mtimeMs: st.mtimeMs,
+      updatedAt: new Date().toISOString(),
+      ...(pendingPromptId ? { pendingPromptId } : {}),
+      ...(pendingInput ? { pendingInput } : {}),
+      ...(pendingInference ? { pendingInference } : {})
+    });
 
     const fh = await fsp.open(absPath, 'r');
     try {
@@ -725,13 +787,7 @@ export class AntigravityChatConnector {
             }
             lineNumber += 1;
             offset = nextOffset;
-            this.state.files[absPath] = {
-              offset,
-              lineNumber,
-              size: st.size,
-              mtimeMs: st.mtimeMs,
-              updatedAt: new Date().toISOString()
-            };
+            this.state.files[absPath] = buildCursor(offset, lineNumber);
             await this.persistState();
             continue;
           }
@@ -757,13 +813,7 @@ export class AntigravityChatConnector {
           totalDuplicate += outcome.duplicateCount;
           batchEvents = [];
 
-          this.state.files[absPath] = {
-            offset: endOffset,
-            lineNumber: currentLine,
-            size: st.size,
-            mtimeMs: st.mtimeMs,
-            updatedAt: new Date().toISOString()
-          };
+          this.state.files[absPath] = buildCursor(endOffset, currentLine);
           stateDirty = false;
           await this.persistState();
 
@@ -789,10 +839,39 @@ export class AntigravityChatConnector {
             transcriptPath: absPath,
             defaultHumanId: this.defaultHumanId,
             defaultHumanName: this.defaultHumanName,
-            extraTags: this.extraTags
+            extraTags: this.extraTags,
+            pendingContext: {
+              promptId: pendingPromptId,
+              input: pendingInput,
+              inference: pendingInference
+            }
           });
 
           if (parsedEvent) {
+            const p = parsedEvent.payload;
+            const role = typeof p.role === 'string' ? p.role : '';
+            const evInput = typeof p.input === 'string' ? p.input : '';
+            const evInference = typeof p.inference === 'string' ? p.inference : '';
+            const evOutput = typeof p.output === 'string' ? p.output : '';
+
+            if (parsedEvent.actor.kind === 'human' && evInput && !evOutput) {
+              pendingPromptId = `prm_${sanitizeSessionId(conversationId).slice(0, 24)}_${lineNumber}`;
+              pendingInput = evInput;
+              pendingInference = undefined;
+              parsedEvent.payload.promptId = pendingPromptId;
+            } else if (parsedEvent.type === 'chat.thinking' && evInference) {
+              if (!pendingPromptId) {
+                pendingPromptId = `prm_${sanitizeSessionId(conversationId).slice(0, 24)}_${lineNumber}`;
+              }
+              pendingInference = truncateText(
+                pendingInference ? `${pendingInference}\n${evInference}` : evInference,
+                MAX_PREVIEW_LENGTH
+              );
+              parsedEvent.payload.promptId = pendingPromptId;
+            } else if (evOutput && role !== 'tool') {
+              pendingInference = undefined;
+            }
+
             batchEvents.push(parsedEvent);
             batchEndOffset = cursorOffset;
             if (batchEvents.length >= this.batchSize) {
@@ -806,13 +885,7 @@ export class AntigravityChatConnector {
         if (batchEvents.length > 0) {
           await flushBatch(cursorOffset, lineNumber);
         } else if (stateDirty || cursorOffset > offset) {
-          this.state.files[absPath] = {
-            offset: cursorOffset,
-            lineNumber,
-            size: st.size,
-            mtimeMs: st.mtimeMs,
-            updatedAt: new Date().toISOString()
-          };
+          this.state.files[absPath] = buildCursor(cursorOffset, lineNumber);
           await this.persistState();
         }
 

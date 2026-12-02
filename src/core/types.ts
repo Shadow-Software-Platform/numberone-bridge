@@ -301,6 +301,15 @@ export interface GrowthBucket {
   bytes: number;
 }
 
+export interface PromptTraceView {
+  promptId?: string;
+  input?: string;
+  inference?: string;
+  output?: string;
+  model?: string;
+  latencyMs?: number;
+}
+
 export interface IngestedStreamEventView {
   bridgeSeq: number;
   bridgeEventId: string;
@@ -328,6 +337,7 @@ export interface IngestedStreamEventView {
   sourcePrevHash: string;
   chainVerified: boolean;
   chainStatus: ChainIntegrityStatus;
+  promptTrace?: PromptTraceView;
 }
 
 export interface OfficerKpiSnapshot {

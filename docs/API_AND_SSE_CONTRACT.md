@@ -82,9 +82,10 @@ All `/api/v1/*` endpoints except `/api/v1/health*` (and `/api/v1/metrics` when `
 ### Stream Ingestion & Query
 - `POST /api/v1/repos/:repoId/streams/events` (`202 Accepted`)
   Accepts either:
-  - A canonical `@shadow-software-platform/numberone` v1 `StreamEvent`
+  - A canonical `@shadow-software-platform/numberone` v1 `StreamEvent` (including `chat.turn` prompt traces carrying `{ promptId, input, inference, output, model?, latencyMs? }` in `payload`)
   - A batch `{ events: StreamEvent[] }` (up to 500 per request; idempotent by `sourceEventId`)
-  - A lightweight `{ type, summary, harness?, actor?, tags?, affectedPaths?, payload? }` event
+  - A lightweight `{ type, summary?, input?, inference?, thinking?, output?, model?, latencyMs?, promptId?, harness?, actor?, tags?, affectedPaths?, payload? }` event
+  - Extracted `promptTrace` (`{ promptId?, input?, inference?, output?, model?, latencyMs? }`) is secret-redacted, persisted in the Bridge journal, projected onto `IngestedStreamEventView.promptTrace`, fanned out over SSE `snapshot`/`stream.growth`, and rendered in the `bridge-main-viewer` Stream Inspector.
 - `GET /api/v1/repos/:repoId/streams/events?sinceSeq=&type=&harness=&limit=`
 
 ### Audit Journal & Cryptographic Integrity

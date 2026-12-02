@@ -16,6 +16,7 @@ import {
   NumberOneActor,
   NumberOneEventType,
   PrincipalRecord,
+  PromptTraceView,
   RepoRole,
   RepoStreamRecord,
   RepoStreamSummaryView,
@@ -763,6 +764,21 @@ export class BridgeProjection implements RbacReadState {
       }
     }
 
+    let promptTrace: PromptTraceView | undefined;
+    if (p.promptTrace && typeof p.promptTrace === 'object' && !Array.isArray(p.promptTrace)) {
+      const rawPt = p.promptTrace as Record<string, unknown>;
+      const pt: PromptTraceView = {};
+      if (typeof rawPt.promptId === 'string' && rawPt.promptId) pt.promptId = rawPt.promptId;
+      if (typeof rawPt.input === 'string' && rawPt.input) pt.input = rawPt.input;
+      if (typeof rawPt.inference === 'string' && rawPt.inference) pt.inference = rawPt.inference;
+      if (typeof rawPt.output === 'string' && rawPt.output) pt.output = rawPt.output;
+      if (typeof rawPt.model === 'string' && rawPt.model) pt.model = rawPt.model;
+      if (typeof rawPt.latencyMs === 'number' && Number.isFinite(rawPt.latencyMs)) pt.latencyMs = rawPt.latencyMs;
+      if (pt.input || pt.inference || pt.output) {
+        promptTrace = pt;
+      }
+    }
+
     const view: IngestedStreamEventView = {
       bridgeSeq: event.globalSeq,
       bridgeEventId: event.id,
@@ -789,7 +805,8 @@ export class BridgeProjection implements RbacReadState {
       sourceHash,
       sourcePrevHash,
       chainVerified,
-      chainStatus
+      chainStatus,
+      ...(promptTrace ? { promptTrace } : {})
     };
 
     repo.recentEvents.push(view);
