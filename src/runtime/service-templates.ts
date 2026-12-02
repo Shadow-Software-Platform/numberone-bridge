@@ -196,3 +196,55 @@ applications:
       BRIDGE_SSE_HEARTBEAT_MS: "15000"
 `;
 }
+
+export interface AntigravityWatcherServiceOptions {
+  serviceName?: string;
+  nodeBin?: string;
+  cliScript?: string;
+  envFile?: string;
+  brainDirs?: string;
+  stateFile?: string;
+  workingDir?: string;
+}
+
+/**
+ * Generates a systemd --user service unit that tails Antigravity conversation transcripts
+ * (~/.gemini/antigravity/brain and ~/.gemini/jetski/brain) and streams redacted chat events
+ * into Number One Bridge in the background.
+ */
+export function renderAntigravityWatcherSystemdUnit(
+  options: AntigravityWatcherServiceOptions = {}
+): string {
+  const serviceName = options.serviceName ?? 'numberone-antigravity-watcher';
+  const nodeBin = options.nodeBin ?? '/usr/local/bin/node';
+  const cliScript = options.cliScript ?? '/opt/numberone-bridge/dist/cli.js';
+  const envFile = options.envFile ?? '%h/.config/numberone-bridge/tenant.env';
+  const workingDir = options.workingDir ?? '%h';
+  const brainDirEnv = options.brainDirs ? `Environment=ANTIGRAVITY_BRAIN_DIR=${options.brainDirs}\n` : '';
+  const stateFileEnv = options.stateFile ? `Environment=ANTIGRAVITY_STATE_FILE=${options.stateFile}\n` : '';
+
+  return `[Unit]
+Description=Number One Bridge — Antigravity Chat Transcript Watcher (${serviceName})
+Documentation=https://github.com/Shadow-Software-Platform/numberone-bridge
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=${workingDir}
+Environment=NODE_ENV=production
+${brainDirEnv}${stateFileEnv}EnvironmentFile=-${envFile}
+ExecStart=${nodeBin} ${cliScript} connect-antigravity
+Restart=on-failure
+RestartSec=5s
+TimeoutStopSec=15s
+KillSignal=SIGTERM
+NoNewPrivileges=yes
+PrivateTmp=yes
+SyslogIdentifier=${serviceName}
+
+[Install]
+WantedBy=default.target
+`;
+}
+

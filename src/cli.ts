@@ -1,7 +1,12 @@
 #!/usr/bin/env node
 import fsp from 'node:fs/promises';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import {
+  AntigravityChatConnector,
+  getDefaultAntigravityStateFile
+} from './connector/antigravity-connector.js';
 import { NumberOneWorkspaceConnector } from './connector/workspace-connector.js';
 import { BridgeEngine } from './engine/bridge-engine.js';
 import {
@@ -12,6 +17,7 @@ import {
 } from './runtime/config.js';
 import { BridgeLogger } from './runtime/logger.js';
 import {
+  renderAntigravityWatcherSystemdUnit,
   renderCloudFoundryManifest,
   renderOpenRcScript,
   renderSystemdUnit,
@@ -28,7 +34,15 @@ interface ParsedArgs {
   rawTail: string[];
 }
 
-const KNOWN_COMMANDS = new Set(['serve', 'connect', 'verify', 'replay', 'service', 'viewer']);
+const KNOWN_COMMANDS = new Set([
+  'serve',
+  'connect',
+  'connect-antigravity',
+  'verify',
+  'replay',
+  'service',
+  'viewer'
+]);
 
 function parseArgs(argv: string[]): ParsedArgs {
   const args = argv.slice(2);
@@ -99,6 +113,7 @@ Usage:
   n1-bridge viewer [options]      Launch ${VIEWER_PRODUCT_NAME} (Linux CLI HUD, Windows desktop/web proxy, or embedded)
   n1-bridge service <action>      Generate service descriptors or probe a running Bridge service
   n1-bridge connect [options]     Watch a local .numberone workspace and ship events to Bridge
+  n1-bridge connect-antigravity   Tail local Antigravity transcripts (transcript.jsonl) into Bridge
   n1-bridge verify [options]      Verify cryptographic SHA-256 hash chain of the Bridge journal
   n1-bridge replay [options]      Rebuild CQRS projection snapshot deterministically from journal
 
@@ -131,13 +146,18 @@ Service actions:
   n1-bridge service print-openrc  [--port ${DEFAULT_BRIDGE_PORT}] [--data-dir /var/lib/numberone-bridge]
   n1-bridge service print-winsw   [--port ${DEFAULT_BRIDGE_PORT}] [--data-dir "C:\\ProgramData\\NumberOneBridge\\data"]
   n1-bridge service print-cf      [--port ${DEFAULT_BRIDGE_PORT}] [--app-name numberone-bridge]
+  n1-bridge service print-antigravity-systemd [--env-file %h/.config/numberone-bridge/tenant.env]
 
 Connect options:
   --workspace <dir>               Path to a workspace containing .numberone/ (default: .)
   --bridge-url <url>              Target Bridge server URL (default: http://127.0.0.1:${DEFAULT_BRIDGE_PORT})
-  --repo-id <id>                  Target registered Bridge repository ID (required)
+  --repo-id <id>                  Target registered Bridge repository ID (required; connect-antigravity also reads REPO_ANTIGRAVITY_CHATS_ID)
   --token <token>                 Bearer API token for ingestion
   --principal <id>                Dev principal header (if Bridge runs with --dev-auth)
+  --brain-dir <dirs>              Antigravity brain root(s), comma- or path-delimiter-separated (connect-antigravity)
+  --state-file <file>             Persistent byte-offset checkpoint JSON path (connect-antigravity)
+  --poll-ms <ms>                  Transcript scan interval in ms (default: 2500, connect-antigravity)
+  --from-end                      Only ship new turns appended after startup (connect-antigravity)
   --once                          Sync once and exit instead of watching continuously
 
 Global options:
@@ -183,6 +203,20 @@ async function handleServiceCommand(
     process.stdout.write(renderSystemdUnit(templateOpts));
     return;
   }
+  if (action === 'print-antigravity-systemd') {
+    process.stdout.write(
+      renderAntigravityWatcherSystemdUnit({
+        serviceName: stringFlag(flags, 'service-name'),
+        nodeBin: stringFlag(flags, 'node-bin'),
+        cliScript: stringFlag(flags, 'cli-script'),
+        envFile: stringFlag(flags, 'env-file'),
+        brainDirs: stringFlag(flags, 'brain-dir'),
+        stateFile: stringFlag(flags, 'state-file'),
+        workingDir: stringFlag(flags, 'working-dir')
+      })
+    );
+    return;
+  }
   if (action === 'print-openrc') {
     process.stdout.write(renderOpenRcScript(templateOpts));
     return;
@@ -224,7 +258,7 @@ async function handleServiceCommand(
   }
 
   console.error(
-    `Unknown service action "${action}". Expected one of: status, print-systemd, print-openrc, print-winsw, print-cf.`
+    `Unknown service action "${action}". Expected one of: status, print-systemd, print-antigravity-systemd, print-openrc, print-winsw, print-cf.`
   );
   process.exitCode = 1;
 }
@@ -339,6 +373,104 @@ async function main(): Promise<void> {
     process.on('SIGINT', shutdown);
     process.on('SIGTERM', shutdown);
     process.on('SIGBREAK', shutdown);
+    return;
+  }
+
+  if (command === 'connect-antigravity') {
+    const bridgeUrl = stringFlag(
+      flags,
+      'bridge-url',
+      process.env.BRIDGE_URL ?? `http://127.0.0.1:${DEFAULT_BRIDGE_PORT}`
+    )!;
+    const repoId = stringFlag(
+      flags,
+      'repo-id',
+      process.env.BRIDGE_REPO_ID ?? process.env.REPO_ANTIGRAVITY_CHATS_ID
+    );
+    const token = stringFlag(flags, 'token', process.env.BRIDGE_TOKEN);
+    const principalHeader = stringFlag(flags, 'principal', process.env.BRIDGE_PRINCIPAL);
+    const brainDirsRaw = stringFlag(flags, 'brain-dir', process.env.ANTIGRAVITY_BRAIN_DIR);
+    const brainDirs = brainDirsRaw
+      ? brainDirsRaw
+          .split(new RegExp(`[${path.delimiter === ';' ? ';,' : ':,'}]`))
+          .map((d) => d.trim())
+          .filter(Boolean)
+      : undefined;
+    const stateFile = stringFlag(
+      flags,
+      'state-file',
+      process.env.ANTIGRAVITY_STATE_FILE ?? getDefaultAntigravityStateFile()
+    )!;
+    const pollMsRaw = stringFlag(flags, 'poll-ms', process.env.ANTIGRAVITY_POLL_MS);
+    const pollIntervalMs = pollMsRaw ? Number.parseInt(pollMsRaw, 10) : undefined;
+    const fromEnd = boolFlag(flags, 'from-end', 'ANTIGRAVITY_FROM_END');
+    const once = boolFlag(flags, 'once');
+
+    let defaultUsername = 'user';
+    try {
+      defaultUsername = os.userInfo().username || 'user';
+    } catch {
+      defaultUsername = 'user';
+    }
+    const defaultHumanId =
+      stringFlag(flags, 'human-id', process.env.BRIDGE_PRINCIPAL) ?? `user:${defaultUsername}`;
+    const defaultHumanName =
+      stringFlag(flags, 'human-name') ??
+      defaultHumanId.replace(/^(?:user|svc|system):/, '');
+
+    if (!repoId) {
+      console.error(
+        'Error: --repo-id (or BRIDGE_REPO_ID / REPO_ANTIGRAVITY_CHATS_ID) is required for `n1-bridge connect-antigravity`.'
+      );
+      process.exitCode = 1;
+      return;
+    }
+
+    const connector = new AntigravityChatConnector({
+      brainDirs,
+      stateFile,
+      fromEnd,
+      pollIntervalMs: Number.isFinite(pollIntervalMs) ? pollIntervalMs : undefined,
+      defaultHumanId,
+      defaultHumanName,
+      target: {
+        mode: 'http',
+        bridgeUrl,
+        repoId,
+        token,
+        principalHeader
+      },
+      onBatchShipped: (info) => {
+        if (!once) {
+          console.log(
+            `[n1-bridge connect-antigravity] shipped ${info.acceptedCount} event(s) (${info.duplicateCount} dup) conv=${info.conversationId} line=${info.lineNumber} -> repo=${info.repoId}`
+          );
+        }
+      },
+      onError: (err) => {
+        console.error(`[n1-bridge connect-antigravity] error: ${err.message}`);
+      }
+    });
+
+    if (once) {
+      const outcome = await connector.syncOnce();
+      await connector.stop();
+      console.log(JSON.stringify(outcome, null, 2));
+      return;
+    }
+
+    await connector.start();
+    console.log(
+      `[n1-bridge connect-antigravity] watching ${connector.brainDirs.join(', ')} -> ${bridgeUrl} (repo=${repoId}, state=${stateFile})`
+    );
+
+    const shutdown = async () => {
+      await connector.stop();
+      process.exit(0);
+    };
+    process.on('SIGINT', () => void shutdown());
+    process.on('SIGTERM', () => void shutdown());
+    process.on('SIGBREAK', () => void shutdown());
     return;
   }
 

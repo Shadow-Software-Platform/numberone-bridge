@@ -10,6 +10,7 @@ export * from './projections/bridge-projection.js';
 export * from './sse/sse-hub.js';
 export * from './engine/bridge-engine.js';
 export * from './connector/workspace-connector.js';
+export * from './connector/antigravity-connector.js';
 export * from './simulator/stream-simulator.js';
 export * from './runtime/config.js';
 export * from './runtime/logger.js';
