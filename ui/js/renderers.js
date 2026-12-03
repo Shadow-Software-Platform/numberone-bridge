@@ -309,6 +309,7 @@ export class BridgeRenderer {
       toast.hidden = false;
       toast.className = `category-toast mono-stat ${notice.isError ? 'err' : 'ok'}`;
       toast.textContent = notice.message;
+      toast.title = notice.message;
     }
   }
 
@@ -832,17 +833,28 @@ export class BridgeRenderer {
     container.appendChild(archBtn);
   }
 
+  _archiveStateKey(groupId, store) {
+    const group = store.groupsById.get(groupId);
+    const activeCount = Array.from(store.streamsById.values()).filter((s) => s.groupId === groupId).length;
+    const siblingIds = group
+      ? store
+          .getSiblingCategories(group.tenantId, groupId)
+          .filter((g) => store.canRegisterInCategory(g.groupId))
+          .map((g) => g.groupId)
+          .join(',')
+      : '';
+    return `archive:${groupId}:${activeCount}:${siblingIds}`;
+  }
+
   _syncBucketEditorSlot(bRec, bucket, store) {
     const act = store.categoryAction;
     let nextKey = '';
     if (bucket.groupBy === 'tenant' && act?.mode === 'create' && act.tenantId === bucket.tenantId) {
       nextKey = `create:${bucket.tenantId}`;
-    } else if (
-      bucket.groupBy === 'group' &&
-      (act?.mode === 'edit' || act?.mode === 'archive') &&
-      act.groupId === bucket.groupId
-    ) {
-      nextKey = `${act.mode}:${bucket.groupId}`;
+    } else if (bucket.groupBy === 'group' && act?.mode === 'edit' && act.groupId === bucket.groupId) {
+      nextKey = `edit:${bucket.groupId}`;
+    } else if (bucket.groupBy === 'group' && act?.mode === 'archive' && act.groupId === bucket.groupId) {
+      nextKey = this._archiveStateKey(bucket.groupId, store);
     }
 
     if (nextKey === bRec.editorKey) return;
@@ -1057,7 +1069,7 @@ export class BridgeRenderer {
       }
 
       // Non-clobbering inline category editor inside subgroup band
-      const eKey = isEdit ? `edit:${sg.groupId}` : isArch ? `archive:${sg.groupId}` : '';
+      const eKey = isEdit ? `edit:${sg.groupId}` : isArch ? this._archiveStateKey(sg.groupId, store) : '';
       if (eKey !== sgRec.editorKey) {
         sgRec.editorKey = eKey;
         sgRec.refs.editorSlot.innerHTML = '';
@@ -1728,8 +1740,15 @@ export class BridgeRenderer {
     });
     refs.moveSelect.addEventListener('change', async (e) => {
       const targetGroupId = e.target.value;
-      if (!targetGroupId || targetGroupId === stream.groupId) return;
-      await this.actions.onMoveStreamCategory?.(stream.repoId, targetGroupId);
+      const liveStream = store.streamsById.get(stream.repoId);
+      const currentGroupId = liveStream?.groupId || stream.groupId;
+      if (!targetGroupId || targetGroupId === currentGroupId) return;
+      refs.moveSelect.disabled = true;
+      const res = await this.actions.onMoveStreamCategory?.(stream.repoId, targetGroupId);
+      refs.moveSelect.disabled = false;
+      if (!res?.ok) {
+        refs.moveSelect.value = store.streamsById.get(stream.repoId)?.groupId || currentGroupId;
+      }
     });
 
     const emitForm = body.querySelector('#inspector-emit-form');

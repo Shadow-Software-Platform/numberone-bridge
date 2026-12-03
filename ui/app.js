@@ -159,8 +159,12 @@ const renderer = new BridgeRenderer({
       store.showCategoryNotice(`Category archived · ${groupName}`);
       return { ok: true };
     } catch (err) {
-      store.showCategoryNotice(err.message, true);
-      return { ok: false, message: err.message };
+      const msg =
+        typeof err.message === 'string' && err.message.startsWith('Route not found:')
+          ? `${err.message} (restart numberone-bridge service to load updated backend routes)`
+          : err.message;
+      store.showCategoryNotice(msg, true);
+      return { ok: false, message: msg };
     }
   },
   onMoveStreamCategory: async (repoId, targetGroupId) => {
@@ -173,8 +177,12 @@ const renderer = new BridgeRenderer({
       store.showCategoryNotice(`Moved ${streamName} → ${targetName}`);
       return { ok: true };
     } catch (err) {
-      store.showCategoryNotice(err.message, true);
-      return { ok: false, message: err.message };
+      const msg =
+        typeof err.message === 'string' && err.message.startsWith('Route not found:')
+          ? `${err.message} (restart numberone-bridge service to load updated backend routes)`
+          : err.message;
+      store.showCategoryNotice(msg, true);
+      return { ok: false, message: msg };
     }
   },
   onEmitStreamEvent: async (repoId, { type, harness, summary }) => {

@@ -477,6 +477,15 @@ export class BridgeHttpServer {
         status: ok ? 'ready' : this.draining ? 'draining' : 'starting',
         service: 'numberone-bridge',
         viewer: VIEWER_PRODUCT_NAME,
+        version: this.version,
+        pid: process.pid,
+        startedAt: new Date(this.startedAtMs).toISOString(),
+        capabilities: {
+          repoMove: true,
+          categoryManagement: true,
+          sseHistoryWindow: true,
+          subtasks: true
+        },
         journalLastSeq: this.engine.store.getHead().lastSeq,
         now: new Date().toISOString()
       });
@@ -490,12 +499,20 @@ export class BridgeHttpServer {
         service: 'numberone-bridge',
         viewer: VIEWER_PRODUCT_NAME,
         version: this.version,
+        pid: process.pid,
+        startedAt: new Date(this.startedAtMs).toISOString(),
         platform: this.platform,
         defaultPort: DEFAULT_BRIDGE_PORT,
         listenPort: this.boundAddress?.port ?? this.port,
         basePath: this.basePath || '/',
         uptimeSeconds: Math.max(0, Math.round((Date.now() - this.startedAtMs) / 100) / 10),
         architecture: 'event-sourced-non-blocking',
+        capabilities: {
+          repoMove: true,
+          categoryManagement: true,
+          sseHistoryWindow: true,
+          subtasks: true
+        },
         journal: {
           lastSeq: head.lastSeq,
           lastHash: head.lastHash,

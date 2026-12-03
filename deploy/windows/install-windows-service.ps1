@@ -192,6 +192,10 @@ switch ($ServiceWrapper) {
   }
   'task' {
     Write-Warning 'Neither winsw.exe nor nssm.exe found; installing as a SYSTEM boot-triggered Scheduled Task.'
+    if (Get-ScheduledTask -TaskName $ServiceName -ErrorAction SilentlyContinue) {
+      Stop-ScheduledTask -TaskName $ServiceName -ErrorAction SilentlyContinue
+      Start-Sleep -Seconds 1
+    }
     $action = New-ScheduledTaskAction -Execute $NodeExe -Argument $serveArgs -WorkingDirectory $InstallDir
     $trigger = New-ScheduledTaskTrigger -AtStartup
     $principal = New-ScheduledTaskPrincipal -UserId 'NT AUTHORITY\NETWORK SERVICE' -LogonType ServiceAccount -RunLevel Highest
@@ -220,14 +224,14 @@ if ($CreateViewerShortcut) {
   $shortcut.Save()
 }
 
-# Health verification probe
+# Health & capabilities verification probe
 $healthUrl = "http://127.0.0.1:$Port/api/v1/health/ready"
 $healthy = $false
 for ($i = 0; $i -lt 15; $i++) {
   Start-Sleep -Seconds 1
   try {
     $resp = Invoke-RestMethod -Uri $healthUrl -TimeoutSec 2
-    if ($resp.status -eq 'ready') {
+    if ($resp.status -eq 'ready' -and $resp.capabilities.repoMove -eq $true) {
       $healthy = $true
       break
     }
