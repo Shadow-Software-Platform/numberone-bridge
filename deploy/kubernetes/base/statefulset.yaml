@@ -26,7 +26,7 @@ spec:
           type: RuntimeDefault
       containers:
         - name: numberone-bridge
-          image: ghcr.io/shadow-software-platform/numberone-bridge:0.1.0
+          image: ghcr.io/shadow-software-platform/numberone-bridge:0.2.0
           imagePullPolicy: IfNotPresent
           ports:
             - name: http

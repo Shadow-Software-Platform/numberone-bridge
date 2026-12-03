@@ -583,11 +583,12 @@ export async function resolveBridgeServiceConfig(options: {
   const adminPassword =
     flagString(flags, 'admin-password') ??
     (env.BRIDGE_ADMIN_PASSWORD?.trim() || undefined);
-  const adminPasswordHash =
+  const rawAdminPasswordHash =
     flagString(flags, 'admin-password-hash') ??
     (env.BRIDGE_ADMIN_PASSWORD_HASH?.trim() || undefined) ??
     fileLocalAuth?.adminPasswordHash?.trim() ??
     fileCfg.adminPasswordHash?.trim();
+  const adminPasswordHash = rawAdminPasswordHash?.replace(/^(['"])(.*)\1$/, '$2');
 
   const localAuth: LocalAuthConfig | false = localAuthEnabled
     ? {

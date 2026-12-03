@@ -610,4 +610,26 @@ describe('Local Email + Password & Device Security Key Authentication (Zero Clou
     expect(loginBody.actor.email).toBe('onimurasame@gmail.com');
     expect(loginBody.actor.isSystemAdmin).toBe(true);
   });
+
+  it('normalizes single-quoted BRIDGE_ADMIN_PASSWORD_HASH from bridge.env and validates Linux installer upgrade script', async () => {
+    const hash = await hashPassword('UpgradePass#2026');
+    const resolved = await resolveBridgeServiceConfig({
+      flags: {},
+      env: {
+        BRIDGE_ADMIN_EMAIL: 'onimurasame@gmail.com',
+        BRIDGE_ADMIN_PASSWORD_HASH: `'${hash}'`
+      }
+    });
+    expect(resolved.localAuth).not.toBe(false);
+    if (resolved.localAuth !== false) {
+      expect(resolved.localAuth.adminPasswordHash).toBe(hash);
+      expect(await verifyPassword('UpgradePass#2026', resolved.localAuth.adminPasswordHash!)).toBe(true);
+    }
+
+    const installerPath = path.resolve(process.cwd(), 'deploy/linux/install-linux-service.sh');
+    await execFileAsync('bash', ['-n', installerPath]);
+    const scriptText = await fsp.readFile(installerPath, 'utf8');
+    expect(scriptText).toContain('UPD_ADMIN_EMAILS=');
+    expect(scriptText).toContain("FORMATTED_PASSWORD_HASH=\"'${BRIDGE_ADMIN_PASSWORD_HASH}'\"");
+  });
 });

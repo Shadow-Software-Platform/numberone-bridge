@@ -7,7 +7,7 @@ Description=Number One Bridge & bridge-main-viewer (Rootless Podman on port 8080
 After=network-online.target
 
 [Container]
-Image=ghcr.io/shadow-software-platform/numberone-bridge:0.1.0
+Image=ghcr.io/shadow-software-platform/numberone-bridge:0.2.0
 ContainerName=numberone-bridge
 PublishPort=8080:8080
 Volume=numberone-bridge-data.volume:/data:Z

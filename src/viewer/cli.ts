@@ -56,9 +56,9 @@ async function readVersion(): Promise<string> {
   const pkgPath = path.resolve(dir, '../../package.json');
   try {
     const raw = await fsp.readFile(pkgPath, 'utf8');
-    return (JSON.parse(raw) as { version?: string }).version ?? '0.1.0';
+    return (JSON.parse(raw) as { version?: string }).version ?? '0.2.0';
   } catch {
-    return '0.1.0';
+    return '0.2.0';
   }
 }
 

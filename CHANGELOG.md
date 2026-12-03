@@ -6,18 +6,22 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-03
+
 ### Added
-- Portable Number One (`n1`) Git hooks under `.githooks/` (`post-commit`, `post-checkout`, `post-merge`, `pre-push` with local workflow-integrity gate), `scripts/install-n1-hooks.sh`, and portable AI harness instructions (`AGENTS.md`, `CLAUDE.md`, `.cursor/rules/numberone.mdc`, `.github/copilot-instructions.md`).
-- Hardened GitHub Actions security and release suite matching and extending `Shadow-Software-Platform/numberone`:
-  - `ci.yml`: StepSecurity Harden-Runner, `verify:workflows` supply-chain gate, ESM tarball smoke test, read-only container `/api/v1/health` liveness test, and Trivy container vulnerability scanning.
-  - `codeql.yml` + `.github/codeql/codeql-config.yml`: CodeQL analysis for both `javascript-typescript` and GitHub `actions`.
-  - `dependency-review.yml`: PR vulnerability and license compliance gate.
-  - `dependabot.yml` + `dependabot-triage.yml`: Weekly npm, GitHub Actions (with CodeQL lockstep group), and Docker updates with supply-chain cooldowns and cryptographic commit/tag provenance triage.
-  - `workflow-security.yml` + `.github/zizmor.yml`: Static GitHub Actions security analysis with explicit publisher allowlist.
-  - `scorecard.yml`: OpenSSF Scorecard supply-chain posture workflow.
-  - `release.yml`: npm OIDC Trusted Publishing with SLSA provenance, CycloneDX SBOM generation, SHA-256 checksums, and GitHub Artifact Attestations.
-- Governance & operations tooling: `SECURITY.md`, `CONTRIBUTING.md`, `CODE_OF_CONDUCT.md`, `SUPPORT.md`, `.github/CODEOWNERS`, `.github/PULL_REQUEST_TEMPLATE.md`, `.github/ISSUE_TEMPLATE/`, `scripts/verify-workflows.mjs`, `scripts/pr-automation.mjs`, `scripts/configure-github.sh`, `scripts/rollback.sh`, and `docs/PLATFORM_SECURITY_HARDENING.md`.
-- Migrated repository metadata and npm scope from `@onimurasame/numberone-bridge` to `@shadow-software-platform/numberone-bridge`.
+- **Zero-Cloud Local Email + Password Authentication**: Native Node.js `scrypt` password hashing (zero new dependencies), signed `HttpOnly` session cookie (`n1b_local_session`), persistent auto-generated signing key (`.local-session.key`), per-IP login rate limiting, Origin/CSRF protection, and a one-time first-visit browser Admin password setup flow (`POST /api/v1/auth/local/setup`, `POST /api/v1/auth/local/login`, `POST /api/v1/auth/local/logout`).
+- **1-Click Device Security Keys**:
+  - Browser-bound **WebCrypto non-extractable ECDSA P-256** private keys stored in IndexedDB with single-use challenge-response login (`POST /api/v1/auth/device-key/challenge` + `POST /api/v1/auth/device-key/verify`), anti-replay defense, and one-click sign-in on trusted devices.
+  - Downloadable **Portable Device Key Files** (`.n1b-device-key.json`) with SHA-256 hashed secrets on the server for portable 1-click sign-in across machines/browsers.
+  - Self-service **Settings (`⚙`) → Device Keys** tab to enroll, download, inspect last-used timestamps, and instantly revoke device keys (`GET/POST/DELETE /api/v1/auth/device-keys`).
+- **Required Step 1 Admin Email & Safe Upgrade Installers**: Required Admin Email step in `n1-bridge setup`, `deploy/linux/install-linux-service.sh` (with safe in-place `bridge.env` upgrade preserving `BRIDGE_ADMIN_TOKEN`), and `deploy/windows/install-windows-service.ps1`, plus optional local password hashing (`BRIDGE_ADMIN_PASSWORD_HASH`).
+- **Settings (`⚙`) → Maintenance UI & Admin CRUD**: In-app administration for **Users** (create, update role/password/status, delete), **Tenants** (create, rename/update, archive), **Categories** (create, edit, archive with reassignment), and **Device Keys**.
+- **Persistent Protected `Archived` Category**: Every Tenant automatically maintains a protected `Archived` category (`isArchivedCategory: true`) that cannot be deleted/archived, with one-click stream archiving/restoring and collapsible UI visibility.
+- **Optional Google OAuth 2.0 / OIDC**: Supports zero-secret Client-ID-only Google Identity Services (GIS) one-click sign-in as well as full OAuth 2.0 Authorization Code + PKCE (`S256`) + JWKS RS256 verification when `BRIDGE_GOOGLE_CLIENT_ID` is configured.
+- **Event-Sourced Stream Merge, Stream Delete & Duplicate Workspace Prevention**: Merge duplicate streams across categories (`POST /api/v1/repos/:repoId/merge`), soft-delete streams (`DELETE /api/v1/repos/:repoId`), and prevent duplicate workspace stream registrations.
+- **Supply-Chain Hardening & Portable Number One (`n1`) Tooling**:
+  - Portable Number One (`n1`) Git hooks under `.githooks/` (`post-commit`, `post-checkout`, `post-merge`, `pre-push` with local workflow-integrity gate), `scripts/install-n1-hooks.sh`, and portable AI harness instructions (`AGENTS.md`, `CLAUDE.md`, `.cursor/rules/numberone.mdc`, `.github/copilot-instructions.md`).
+  - Hardened GitHub Actions security and release suite (`ci.yml`, `codeql.yml`, `dependency-review.yml`, `dependabot.yml`, `dependabot-triage.yml`, `workflow-security.yml`, `scorecard.yml`, `release.yml`), governance files, and migration to `@shadow-software-platform/numberone-bridge`.
 
 ## [0.1.0] - 2026-11-27
 

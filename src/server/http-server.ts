@@ -194,7 +194,7 @@ export class BridgeHttpServer {
     this.shutdownDrainMs = Math.max(0, options.shutdownDrainMs ?? 0);
     this.metricsPublic = options.metricsPublic ?? false;
     this.platform = options.platform ?? 'standalone';
-    this.version = options.version ?? '0.1.0';
+    this.version = options.version ?? '0.2.0';
     this.maxBodyBytes = Math.max(4096, options.maxBodyBytes ?? 2 * 1024 * 1024);
     this.simulator = options.simulator;
 

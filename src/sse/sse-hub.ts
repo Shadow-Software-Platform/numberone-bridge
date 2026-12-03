@@ -571,7 +571,7 @@ export class SseHub {
         simulatorRunning: meta.simulatorRunning,
         viewerName: meta.viewerName ?? 'bridge-main-viewer',
         platform: meta.platform ?? 'standalone',
-        version: meta.version ?? '0.1.0',
+        version: meta.version ?? '0.2.0',
         listenPort: meta.listenPort ?? 8080,
         heartbeatMs: this.heartbeatMs,
         writeQueueDepth: this.store.getWriteQueueDepth(),

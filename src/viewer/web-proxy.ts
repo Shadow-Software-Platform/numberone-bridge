@@ -57,7 +57,7 @@ export class BridgeViewerWebProxy {
     this.token = options.token;
     this.principal = options.principal;
     this.uiDir = path.resolve(options.uiDir ?? DEFAULT_UI_DIR);
-    this.version = options.version ?? '0.1.0';
+    this.version = options.version ?? '0.2.0';
   }
 
   public getAddress(): { host: string; port: number; url: string } | null {

@@ -190,6 +190,11 @@ ln -sf "${INSTALL_DIR}/dist/cli.js" /usr/local/bin/n1-bridge
 ln -sf "${INSTALL_DIR}/dist/cli.js" /usr/local/bin/numberone-bridge
 ln -sf "${INSTALL_DIR}/dist/viewer/cli.js" /usr/local/bin/bridge-main-viewer
 
+FORMATTED_PASSWORD_HASH=""
+if [[ -n "${BRIDGE_ADMIN_PASSWORD_HASH}" ]]; then
+  FORMATTED_PASSWORD_HASH="'${BRIDGE_ADMIN_PASSWORD_HASH}'"
+fi
+
 if [[ ! -f "${ENV_FILE}" ]]; then
   if [[ -z "${BRIDGE_ADMIN_TOKEN}" && "${ENABLE_DEMO}" != "true" ]]; then
     BRIDGE_ADMIN_TOKEN="n1b_admin_$("${NODE_BIN}" -e "console.log(require('node:crypto').randomBytes(24).toString('hex'))")"
@@ -210,7 +215,7 @@ BRIDGE_ADMIN_TOKEN=${BRIDGE_ADMIN_TOKEN}
 BRIDGE_ADMIN_EMAILS=${BRIDGE_ADMIN_EMAILS}
 # Local Email + Password & Device Security Keys (default — zero cloud required)
 BRIDGE_LOCAL_AUTH=${BRIDGE_LOCAL_AUTH}
-BRIDGE_ADMIN_PASSWORD_HASH=${BRIDGE_ADMIN_PASSWORD_HASH}
+BRIDGE_ADMIN_PASSWORD_HASH=${FORMATTED_PASSWORD_HASH}
 # Optional Google OAuth (leave blank for 100% local login)
 BRIDGE_GOOGLE_CLIENT_ID=${BRIDGE_GOOGLE_CLIENT_ID}
 BRIDGE_GOOGLE_CLIENT_SECRET=${BRIDGE_GOOGLE_CLIENT_SECRET}
@@ -225,6 +230,37 @@ BRIDGE_DEMO=${ENABLE_DEMO}
 EOF
   chown root:"${SERVICE_GROUP}" "${ENV_FILE}"
   chmod 0640 "${ENV_FILE}"
+else
+  # Upgrade existing bridge.env safely without clobbering BRIDGE_ADMIN_TOKEN or existing settings
+  ENV_FILE_PATH="${ENV_FILE}" \
+  UPD_ADMIN_EMAILS="${BRIDGE_ADMIN_EMAILS}" \
+  UPD_LOCAL_AUTH="${BRIDGE_LOCAL_AUTH}" \
+  UPD_PASSWORD_HASH="${FORMATTED_PASSWORD_HASH}" \
+  UPD_GOOGLE_CLIENT_ID="${BRIDGE_GOOGLE_CLIENT_ID}" \
+  UPD_GOOGLE_CLIENT_SECRET="${BRIDGE_GOOGLE_CLIENT_SECRET}" \
+  "${NODE_BIN}" -e "
+    const fs = require('node:fs');
+    const file = process.env.ENV_FILE_PATH;
+    let lines = fs.readFileSync(file, 'utf8').split(/\r?\n/);
+    if (lines.length && lines[lines.length - 1] === '') lines.pop();
+    const upsert = (key, val, onlyIfMissing) => {
+      const idx = lines.findIndex((l) => l.startsWith(key + '='));
+      if (idx >= 0) {
+        if (!onlyIfMissing) lines[idx] = key + '=' + val;
+      } else {
+        lines.push(key + '=' + val);
+      }
+    };
+    if (process.env.UPD_ADMIN_EMAILS) upsert('BRIDGE_ADMIN_EMAILS', process.env.UPD_ADMIN_EMAILS, false);
+    if (process.env.UPD_LOCAL_AUTH) upsert('BRIDGE_LOCAL_AUTH', process.env.UPD_LOCAL_AUTH, true);
+    if (process.env.UPD_PASSWORD_HASH) upsert('BRIDGE_ADMIN_PASSWORD_HASH', process.env.UPD_PASSWORD_HASH, false);
+    if (process.env.UPD_GOOGLE_CLIENT_ID) upsert('BRIDGE_GOOGLE_CLIENT_ID', process.env.UPD_GOOGLE_CLIENT_ID, false);
+    if (process.env.UPD_GOOGLE_CLIENT_SECRET) upsert('BRIDGE_GOOGLE_CLIENT_SECRET', process.env.UPD_GOOGLE_CLIENT_SECRET, false);
+    fs.writeFileSync(file, lines.join('\n') + '\n', 'utf8');
+  "
+  chown root:"${SERVICE_GROUP}" "${ENV_FILE}"
+  chmod 0640 "${ENV_FILE}"
+  echo "[n1-bridge] Updated existing ${ENV_FILE} with admin email & local auth settings (preserved BRIDGE_ADMIN_TOKEN)."
 fi
 
 # Capture any existing running Bridge PID before restarting so upgrade probes confirm a fresh backend loaded
