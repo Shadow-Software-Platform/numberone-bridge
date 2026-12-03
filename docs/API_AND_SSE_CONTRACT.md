@@ -6,10 +6,11 @@ Start the server with `--api-only` (or `BRIDGE_SERVE_UI=false`) and `--cors-orig
 ## Authentication
 
 All `/api/v1/*` endpoints except `/api/v1/health*`, `/api/v1/auth/*` (and `/api/v1/metrics` when `BRIDGE_METRICS_PUBLIC=true`) require authentication:
-- **Google OAuth 2.0 / OIDC Session Cookie** (when `BRIDGE_GOOGLE_CLIENT_ID` & `BRIDGE_GOOGLE_CLIENT_SECRET` are set):
-  - `GET /api/v1/auth/status` — Public capability & current session inspection.
-  - `GET /api/v1/auth/google/login?returnTo=/` — Starts PKCE `S256` + `state` + `nonce` redirect to Google.
-  - `GET /api/v1/auth/google/callback` — Verifies OIDC `RS256` `id_token` via Google JWKS, enforces `email_verified === true` and allowlist/admin policy (`BRIDGE_ADMIN_EMAILS`, default `onimurasame@gmail.com`), auto-registers the event-sourced principal, and issues an `HttpOnly; SameSite=Lax` signed `n1b_session` cookie used automatically by browser REST & `EventSource` SSE requests (with CSRF protection on mutations).
+- **Google OAuth 2.0 / OIDC Session Cookie** (enabled whenever `BRIDGE_GOOGLE_CLIENT_ID` is set; `BRIDGE_GOOGLE_CLIENT_SECRET` is optional):
+  - `GET /api/v1/auth/status` — Public capability (`mode: "gis" | "oauth_code"`, `clientId`, endpoints) & current session inspection.
+  - `GET /api/v1/auth/google/nonce` — Issues a single-use cryptographic `nonce` bound to an `HttpOnly` cookie for Client-ID-only Google Identity Services (GIS) sign-in.
+  - `POST /api/v1/auth/google/id-token` — Verifies a Google GIS `RS256` `credential` ID token via Google JWKS + optional nonce cookie, enforces `email_verified === true` and allowlist/admin policy (`BRIDGE_ADMIN_EMAIL` / `BRIDGE_ADMIN_EMAILS`, default `onimurasame@gmail.com`, plus active users in Settings Maintenance), auto-registers the event-sourced principal, and sets the `HttpOnly; SameSite=Lax` signed `n1b_session` cookie (CSRF-protected).
+  - `GET /api/v1/auth/google/login?returnTo=/` & `GET /api/v1/auth/google/callback` — Optional server-side Authorization Code + PKCE `S256` redirect flow (active when `BRIDGE_GOOGLE_CLIENT_SECRET` is also configured).
   - `POST /api/v1/auth/logout` — Revokes the session server-side and clears `n1b_session`.
 - **REST**: `Authorization: Bearer <token>`
 - **SSE (`EventSource`)**: `n1b_session` HttpOnly cookie, `?token=<token>` query parameter, or `Authorization: Bearer <token>` from CLI/proxy clients (`bridge-main-viewer`)
@@ -33,11 +34,11 @@ All `/api/v1/*` endpoints except `/api/v1/health*`, `/api/v1/auth/*` (and `/api/
 
 | SSE `event:` Name | Payload Shape | Description |
 |---|---|---|
-| `snapshot` | `{ bridgeSeq, bridgeHash, actor, aggregated, tenants, groups, principals, recentAuditEvents, journalBounds, server }` | Initial hydrated authorized view (including visible principals, in-memory audit trail, `journalBounds: { earliestEventAt, latestEventAt, totalStreamEvents }`, projected `agents[]`/`taskStreams[]` per stream, and runtime metadata) delivered immediately on connect. |
+| `snapshot` | `{ bridgeSeq, bridgeHash, actor, aggregated, archivedStreams, tenants, groups, principals, recentAuditEvents, journalBounds, server }` | Initial hydrated authorized view (including hidden `archivedStreams` from persistent `Archived` categories, active `principals`, in-memory audit trail, `journalBounds`, projected `agents[]`/`taskStreams[]` per stream, and runtime metadata) delivered immediately on connect. |
 | `history.batch` | `{ batchIndex, events, sinceMs, untilMs }` | Chunked (non-blocking, RBAC-isolated) historical `IngestedStreamEventView[]` frames streamed after `snapshot` when `historyMode=window`. |
 | `history.complete` | `{ sinceMs, untilMs, deliveredCount, totalMatched, truncated, journalBounds, auditEvents }` | Signals completion of historical journal replay for the active time range, including window-matched audit entries and updated `journalBounds`. |
 | `stream.growth` | `{ bridgeSeq, bridgeEventId, bridgeHash, actorId, timestamp, repoId, repoName, tenantId, tenantName, groupId, groupName, ownerId, ownerDisplayName, streamEvent, metrics, activeAgent?, activeTaskStream? }` | Emitted in real time whenever a Number One event is ingested into an authorized stream, including structured `agent`, `taskStream`, and `enrichment` lineage when present. |
-| `topology.changed` | `{ bridgeSeq, bridgeEventId, bridgeHash, timestamp, type, actorId, tenantId?, groupId?, repoId?, ownerId?, payload, snapshot }` | Emitted on Tenant/Category (Group)/Repo (`repo.moved` included)/RBAC mutations with an updated authorized snapshot. |
+| `topology.changed` | `{ bridgeSeq, bridgeEventId, bridgeHash, timestamp, type, actorId, tenantId?, groupId?, repoId?, ownerId?, payload, snapshot }` | Emitted on User/Tenant/Category/Repo (`repo.moved` included)/RBAC mutations with an updated authorized snapshot. |
 | `resync` | Same as `snapshot` | Emitted when a slow consumer overflows its backpressure queue (on drain), when the connected principal's permissions change, or when a stream moves out of the principal's authorized category. |
 | `runtime.status` | `{ ts, bridgeSeq, bridgeHash, simulatorAvailable, simulatorRunning, activeClients, totalFramesSent, totalDroppedFrames, writeQueueDepth, eventLoopLagMs }` | Emitted immediately when runtime feed controls (such as demo simulator start/stop) change state. |
 | `integrity.verified` | `JournalIntegrityReport` | Emitted to the requesting principal and System Admins when cryptographic SHA-256 chain verification finishes. |
@@ -46,23 +47,26 @@ All `/api/v1/*` endpoints except `/api/v1/health*`, `/api/v1/auth/*` (and `/api/
 ## REST Endpoints (`/api/v1`)
 
 ### Health, Probes, Metrics & Identity
-- `GET /api/v1/health` — Full service health, `viewer: "bridge-main-viewer"`, `platform`, `version`, `listenPort`, journal head, SSE stats, event-loop lag, feature flags (`503` while draining).
+- `GET /api/v1/health` — Full service health, `viewer: "bridge-main-viewer"`, `platform`, `version`, `listenPort`, journal head, SSE stats, event-loop lag, feature flags (`googleOAuthEnabled`, `googleOAuthMode`, `googleClientId`) (`503` while draining).
 - `GET /api/v1/health/live` — Fast liveness probe (`200` alive, `503` draining).
 - `GET /api/v1/health/ready` — Readiness probe for ALB / ECS / Cloud Foundry / Kubernetes / HAProxy (`200` ready, `503` starting or draining).
 - `GET /api/v1/health/startup` — Startup probe (`200` ready, `503` booting).
 - `GET /api/v1/metrics` — Prometheus / OpenMetrics text exposition (authenticated by default; public when `--metrics-public` / `BRIDGE_METRICS_PUBLIC=true`).
 - `GET /viewer-config.js` — Runtime `window.__BRIDGE_MAIN_VIEWER_CONFIG__` script injected into `bridge-main-viewer` (respects `--base-path`).
 - `GET /api/v1/me` — Active authenticated principal and visible scope counts.
-- `GET /api/v1/principals` / `POST /api/v1/principals` — List or register principals.
+- `GET /api/v1/principals` — List active principals/users.
+- `POST /api/v1/users` (alias `POST /api/v1/principals`) — Add user (`{ displayName, email?, principalId?, kind?, isAdmin? }`; `isAdmin` requires System Admin).
+- `PATCH /api/v1/users/:principalId` (alias `PATCH /api/v1/principals/:principalId`) — Update user (`{ displayName?, email?, kind?, isAdmin? }`).
+- `DELETE /api/v1/users/:principalId` (alias `DELETE /api/v1/principals/:principalId`) — Soft-delete user (`principal.deleted`), atomically revoking all active API tokens and blocking OAuth sessions (System Admin only; protects `system:admin` and self-delete).
 - `POST /api/v1/tokens` — Issue an event-sourced SHA-256-hashed bearer API token (`n1b_...`, raw value returned once).
 
 ### Multi-Dimensional Aggregations
-- `GET /api/v1/aggregations?groupBy=tenant|group|owner&tenantId=&groupId=&ownerId=&repoId=&search=`
-  Returns `AggregatedView` with `totals` (including `activeAgentsCount`, `activeTasksCount`, `totalTasksCount`, `subprocessesCount`) and `buckets[]` (for `groupBy=tenant`, each bucket also includes nested `subgroups[]`). Each stream summary includes bounded `agents[]` and parent-child `taskStreams[]` lineage.
+- `GET /api/v1/aggregations?groupBy=tenant|group|owner&tenantId=&groupId=&ownerId=&repoId=&search=&includeArchived=false`
+  Returns `AggregatedView` with `totals` and `buckets[]`. By default (`includeArchived=false`), persistent **`Archived`** categories and their hidden streams are excluded from active totals and buckets unless `includeArchived=true` or explicitly filtered via `groupId`.
 
 ### Tenants
 - `GET /api/v1/tenants`
-- `POST /api/v1/tenants` — `{ slug, name, description?, ownerId? }`
+- `POST /api/v1/tenants` — `{ slug, name, description?, ownerId? }` — Atomically creates the Tenant and its persistent system **`Archived`** category (`slug: "archived"`, `systemCategory: "archived"`).
 - `GET /api/v1/tenants/:tenantId`
 - `PATCH /api/v1/tenants/:tenantId` — `{ name?, description? }`
 - `DELETE /api/v1/tenants/:tenantId` — Archives tenant (`tenant.archived`)
@@ -74,8 +78,8 @@ All `/api/v1/*` endpoints except `/api/v1/health*`, `/api/v1/auth/*` (and `/api/
 - `POST /api/v1/tenants/:tenantId/groups` — `{ slug, name, description?, ownerId? }`
 - `GET /api/v1/groups`
 - `GET /api/v1/groups/:groupId`
-- `PATCH /api/v1/groups/:groupId` — `{ name?, description? }`
-- `DELETE /api/v1/groups/:groupId` — Archives empty category/group (`group.archived`); returns `409 GROUP_NOT_EMPTY` if active streams remain (move streams first via `POST /api/v1/repos/:repoId/move`)
+- `PATCH /api/v1/groups/:groupId` — `{ name?, description? }` (returns `409 SYSTEM_CATEGORY_PROTECTED` on renaming persistent `Archived`)
+- `DELETE /api/v1/groups/:groupId` — Archives empty category/group (`group.archived`); returns `409 SYSTEM_CATEGORY_PROTECTED` on persistent `Archived`, and `409 GROUP_NOT_EMPTY` if active streams remain (move streams first via `POST /api/v1/repos/:repoId/move`)
 - `PUT /api/v1/groups/:groupId/members/:principalId` — `{ role: "group_owner" | "collaborator" | "reader" }`
 - `DELETE /api/v1/groups/:groupId/members/:principalId`
 
@@ -85,7 +89,7 @@ All `/api/v1/*` endpoints except `/api/v1/health*`, `/api/v1/auth/*` (and `/api/
 - `POST /api/v1/groups/:groupId/repos` — `{ slug, name, description?, ownerId?, remoteUrl?, workspaceId?, defaultBranch?, tags? }`
 - `GET /api/v1/repos/:repoId`
 - `PATCH /api/v1/repos/:repoId`
-- `POST /api/v1/repos/:repoId/move` — `{ targetGroupId }` — Event-sourced same-tenant category reassignment (`repo.moved`); requires manage permission on the repo and register permission in `targetGroupId`
+- `POST /api/v1/repos/:repoId/move` — `{ targetGroupId }` — Event-sourced same-tenant category reassignment (`repo.moved`); requires manage permission on the repo and register permission in `targetGroupId` (any repo/group/tenant owner may move a stream into their Tenant's persistent `Archived` category to hide it)
 - `DELETE /api/v1/repos/:repoId` — Archives repo (`repo.archived`)
 - `POST /api/v1/repos/:repoId/transfer-ownership` — `{ newOwnerId, previousOwnerRole?: "owner" | "reader" | "none" }`
 - `PUT /api/v1/repos/:repoId/members/:principalId` — `{ role: "owner" | "reader" }`

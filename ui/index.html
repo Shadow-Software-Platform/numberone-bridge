@@ -289,6 +289,13 @@
             <span>Sign in</span>
           </button>
 
+          <button type="button" id="settings-btn" class="icon-btn" hidden title="Settings — Maintenance (Users, Tenants, Categories)" aria-label="Settings and Maintenance">
+            <svg class="glyph glyph-sm" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <circle cx="8" cy="8" r="2.2"/>
+              <path d="M8 2.1v1.4M8 12.5v1.4M2.1 8h1.4M12.5 8h1.4M3.8 3.8l1 1M11.2 11.2l1 1M12.2 3.8l-1 1M4.8 11.2l-1 1"/>
+            </svg>
+          </button>
+
           <button type="button" id="auth-token-btn" class="icon-btn" title="Bridge Connection & Authentication" aria-label="Configure Bridge Endpoint and Authentication">
             <svg class="glyph glyph-sm" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
               <rect x="3.5" y="7" width="9" height="6.5" rx="1.2"/>
@@ -326,6 +333,7 @@
     <div class="auth-banner" id="auth-required-banner" hidden role="alert">
       <span id="auth-banner-msg">Authentication required for SSE connection.</span>
       <div class="auth-banner-actions">
+        <div id="gis-banner-btn-slot" class="gis-btn-slot" hidden></div>
         <button type="button" id="auth-banner-google-btn" class="btn btn-xs btn-google" hidden>
           <svg class="glyph glyph-xs google-mark" viewBox="0 0 18 18" aria-hidden="true">
             <path fill="#4285F4" d="M17.64 9.2c0-.64-.06-1.25-.16-1.84H9v3.48h4.84a4.14 4.14 0 0 1-1.8 2.72v2.26h2.92c1.71-1.57 2.68-3.89 2.68-6.62z"/>
@@ -529,6 +537,22 @@
             />
           </div>
 
+          <button
+            type="button"
+            id="toggle-archived-btn"
+            class="btn btn-hud btn-archived-toggle"
+            aria-pressed="false"
+            title="Show or hide streams stored in the persistent Archived category"
+          >
+            <svg class="glyph glyph-xs" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <rect x="2" y="2.6" width="12" height="3" rx="0.8"/>
+              <path d="M3.2 5.6v6.8a1 1 0 0 0 1 1h7.6a1 1 0 0 0 1-1V5.6"/>
+              <path d="M6.4 8.6h3.2"/>
+            </svg>
+            <span>Archived</span>
+            <span class="mono-stat archived-count-badge" id="archived-count-badge">0</span>
+          </button>
+
           <span class="bar-divider" aria-hidden="true"></span>
 
           <button type="button" class="btn btn-hud" data-blade-toggle="wire" aria-pressed="false" id="btn-blade-wire" title="Toggle Live SSE Wire">
@@ -680,6 +704,7 @@
           <p class="modal-desc">
             Sign in with your Google account to connect automatically without copying a Bearer token.
           </p>
+          <div id="gis-modal-btn-slot" class="gis-btn-slot gis-btn-slot-modal" hidden></div>
           <button type="button" id="modal-google-login-btn" class="btn btn-google btn-full">
             <svg class="glyph glyph-xs google-mark" viewBox="0 0 18 18" aria-hidden="true">
               <path fill="#4285F4" d="M17.64 9.2c0-.64-.06-1.25-.16-1.84H9v3.48h4.84a4.14 4.14 0 0 1-1.8 2.72v2.26h2.92c1.71-1.57 2.68-3.89 2.68-6.62z"/>
@@ -735,6 +760,37 @@
         <button type="submit" class="btn btn-accent">Connect</button>
       </div>
     </form>
+  </dialog>
+
+  <!-- Settings -> Maintenance Modal (Users, Tenants, Categories CRUD over SSE) -->
+  <dialog id="settings-dialog" class="modal-dialog modal-settings" aria-labelledby="settings-dialog-title">
+    <div class="settings-shell">
+      <header class="settings-head">
+        <div>
+          <h2 class="modal-title" id="settings-dialog-title">Settings — Maintenance</h2>
+          <p class="settings-subtitle">Manage Users, Tenants, and Categories. Every tenant automatically keeps a persistent <strong>Archived</strong> category for hidden streams.</p>
+        </div>
+        <button type="button" id="settings-close-btn" class="icon-btn" aria-label="Close settings">
+          <svg class="glyph glyph-sm" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true"><path d="M4 4l8 8M12 4l-8 8"/></svg>
+        </button>
+      </header>
+
+      <div class="settings-tabs" role="tablist" aria-label="Maintenance sections">
+        <button type="button" class="settings-tab active" data-settings-tab="users" role="tab" aria-selected="true" id="settings-tab-users">
+          Users <span class="mono-stat settings-tab-count" id="settings-count-users">0</span>
+        </button>
+        <button type="button" class="settings-tab" data-settings-tab="tenants" role="tab" aria-selected="false" id="settings-tab-tenants">
+          Tenants <span class="mono-stat settings-tab-count" id="settings-count-tenants">0</span>
+        </button>
+        <button type="button" class="settings-tab" data-settings-tab="categories" role="tab" aria-selected="false" id="settings-tab-categories">
+          Categories <span class="mono-stat settings-tab-count" id="settings-count-categories">0</span>
+        </button>
+      </div>
+
+      <div id="settings-feedback" class="cmd-feedback" hidden role="status" aria-live="polite"></div>
+
+      <div id="settings-panel-body" class="settings-body"></div>
+    </div>
   </dialog>
 
   <script type="module" src="./app.js"></script>

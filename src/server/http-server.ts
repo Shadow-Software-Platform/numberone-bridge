@@ -198,6 +198,8 @@ export class BridgeHttpServer {
     this.engine.sseHub.setRuntimeMetaProvider(() => ({
       devHeaderAuth: Boolean(this.auth.allowDevHeaderAuth),
       googleOAuthEnabled: Boolean(this.auth.googleOAuth),
+      googleOAuthMode: this.auth.googleOAuth?.mode ?? null,
+      googleClientId: this.auth.googleOAuth?.clientId ?? null,
       simulatorAvailable: Boolean(this.simulator),
       simulatorRunning: this.simulator?.isRunning() ?? false,
       viewerName: VIEWER_PRODUCT_NAME,
@@ -222,6 +224,9 @@ export class BridgeHttpServer {
   public async listen(): Promise<{ host: string; port: number; url: string; protocol: 'http' | 'https' }> {
     this.draining = false;
     await this.engine.start();
+    if (this.auth.googleOAuth) {
+      await this.auth.googleOAuth.ensureSessionKey(this.engine.store.dataDir);
+    }
 
     if (this.tls) {
       const [cert, key, ca] = await Promise.all([
@@ -298,7 +303,13 @@ export class BridgeHttpServer {
 
   private applyCommonHeaders(res: ServerResponse): void {
     res.setHeader('X-Content-Type-Options', 'nosniff');
-    res.setHeader('Referrer-Policy', 'no-referrer');
+    if (this.auth.googleOAuth?.mode === 'gis') {
+      // Required by Google Identity Services (GIS) so Authorized JavaScript Origins work on localhost & HTTPS
+      res.setHeader('Referrer-Policy', 'no-referrer-when-downgrade');
+      res.setHeader('Cross-Origin-Opener-Policy', 'same-origin-allow-popups');
+    } else {
+      res.setHeader('Referrer-Policy', 'no-referrer');
+    }
     res.setHeader('X-Frame-Options', 'DENY');
     res.setHeader('X-Bridge-Viewer', VIEWER_PRODUCT_NAME);
 
@@ -422,6 +433,7 @@ export class BridgeHttpServer {
 
       if (this.serveUi && (method === 'GET' || method === 'HEAD')) {
         if (routedPathname === '/viewer-config.js') {
+          const oauth = this.auth.googleOAuth;
           const payload = JSON.stringify({
             viewerName: VIEWER_PRODUCT_NAME,
             version: this.version,
@@ -429,8 +441,12 @@ export class BridgeHttpServer {
             platform: this.platform,
             defaultPort: DEFAULT_BRIDGE_PORT,
             listenPort: this.boundAddress?.port ?? this.port,
-            googleOAuthEnabled: Boolean(this.auth.googleOAuth),
-            authLoginUrl: this.auth.googleOAuth ? `${this.basePath}/api/v1/auth/google/login` : null,
+            googleOAuthEnabled: Boolean(oauth),
+            googleOAuthMode: oauth?.mode ?? null,
+            googleClientId: oauth?.clientId ?? null,
+            authLoginUrl: oauth?.hasRedirectFlow() ? `${this.basePath}/api/v1/auth/google/login` : null,
+            authNonceUrl: oauth ? `${this.basePath}/api/v1/auth/google/nonce` : null,
+            authIdTokenUrl: oauth ? `${this.basePath}/api/v1/auth/google/id-token` : null,
             authLogoutUrl: `${this.basePath}/api/v1/auth/logout`
           });
           sendText(
@@ -549,6 +565,8 @@ export class BridgeHttpServer {
         features: {
           devHeaderAuth: Boolean(this.auth.allowDevHeaderAuth),
           googleOAuthEnabled: Boolean(this.auth.googleOAuth),
+          googleOAuthMode: this.auth.googleOAuth?.mode ?? null,
+          googleClientId: this.auth.googleOAuth?.clientId ?? null,
           simulatorAvailable: Boolean(this.simulator),
           simulatorRunning: this.simulator?.isRunning() ?? false,
           serveUi: this.serveUi,
@@ -565,19 +583,121 @@ export class BridgeHttpServer {
     // ---- Authentication Status & Google OAuth 2.0 / OIDC ----
     if (method === 'GET' && pathname === '/api/v1/auth/status') {
       const currentActor = tryAuthenticateRequest(req, url, this.engine.projection, this.auth);
-      const oauthEnabled = Boolean(this.auth.googleOAuth);
+      const oauth = this.auth.googleOAuth;
+      const oauthEnabled = Boolean(oauth);
       sendJson(res, 200, {
         authenticated: Boolean(currentActor),
         actor: currentActor,
         methods: {
           googleOAuth: {
             enabled: oauthEnabled,
-            loginUrl: oauthEnabled ? `${this.basePath}/api/v1/auth/google/login` : null,
+            mode: oauth?.mode ?? null,
+            clientId: oauth?.clientId ?? null,
+            loginUrl: oauth?.hasRedirectFlow() ? `${this.basePath}/api/v1/auth/google/login` : null,
+            nonceUrl: oauthEnabled ? `${this.basePath}/api/v1/auth/google/nonce` : null,
+            idTokenUrl: oauthEnabled ? `${this.basePath}/api/v1/auth/google/id-token` : null,
             logoutUrl: `${this.basePath}/api/v1/auth/logout`
           },
           bearerToken: true,
           devHeaderAuth: Boolean(this.auth.allowDevHeaderAuth)
         }
+      });
+      return;
+    }
+
+    if (method === 'GET' && pathname === '/api/v1/auth/google/nonce') {
+      const oauth = this.auth.googleOAuth;
+      if (!oauth) {
+        throw new BridgeError(
+          404,
+          'OAUTH_NOT_CONFIGURED',
+          'Google OAuth is not configured on this Bridge instance.'
+        );
+      }
+      const { nonce, setCookieHeader } = oauth.createNonceCookie({
+        basePath: this.basePath,
+        isHttps
+      });
+      res.setHeader('Set-Cookie', setCookieHeader);
+      res.setHeader('Cache-Control', 'no-store');
+      sendJson(res, 200, { nonce, clientId: oauth.clientId });
+      return;
+    }
+
+    if (method === 'POST' && pathname === '/api/v1/auth/google/id-token') {
+      const oauth = this.auth.googleOAuth;
+      if (!oauth) {
+        throw new BridgeError(
+          404,
+          'OAUTH_NOT_CONFIGURED',
+          'Google OAuth is not configured on this Bridge instance.'
+        );
+      }
+      assertCookieCsrfSafe(req, requestOrigin, this.corsOrigin);
+      const body = (await readJsonBody(req, this.maxBodyBytes)) as {
+        credential?: unknown;
+        idToken?: unknown;
+      };
+      const rawCredential =
+        typeof body.credential === 'string'
+          ? body.credential.trim()
+          : typeof body.idToken === 'string'
+            ? body.idToken.trim()
+            : '';
+      if (!rawCredential) {
+        throw new BridgeError(400, 'MISSING_CREDENTIAL', 'Missing Google ID token credential.');
+      }
+
+      const clearTxCookie = oauth.clearTxCookieHeader(this.basePath, isHttps);
+      const tx = oauth.readTxCookie(req);
+      const expectedNonce = tx && tx.state === 'gis' ? tx.nonce : undefined;
+
+      let identity;
+      try {
+        identity = await oauth.verifyIdToken(rawCredential, expectedNonce);
+      } catch (err) {
+        res.setHeader('Set-Cookie', clearTxCookie);
+        throw err;
+      }
+
+      if (!oauth.isEmailAuthorized(identity.email, identity.hostedDomain, this.engine.projection)) {
+        const clearSessionCookie = oauth.clearSessionCookieHeader(this.basePath, isHttps);
+        res.setHeader('Set-Cookie', [clearTxCookie, clearSessionCookie]);
+        throw new BridgeError(
+          403,
+          'EMAIL_NOT_ALLOWED',
+          'Your Google account email is not authorized for this Bridge instance. Ask an admin to add your user in Settings → Maintenance.'
+        );
+      }
+
+      const { actor: oauthActor, setCookieHeader } = oauth.createSessionCookie(identity, {
+        basePath: this.basePath,
+        isHttps,
+        projection: this.engine.projection
+      });
+
+      const existingPrincipal = this.engine.projection.principals[oauthActor.principalId];
+      if (
+        !existingPrincipal ||
+        existingPrincipal.status === 'deleted' ||
+        existingPrincipal.displayName !== oauthActor.displayName ||
+        existingPrincipal.email !== oauthActor.email ||
+        (oauthActor.isSystemAdmin && existingPrincipal.isAdmin !== true)
+      ) {
+        await this.engine.registerPrincipal(oauthActor, {
+          principalId: oauthActor.principalId,
+          displayName: oauthActor.displayName,
+          kind: 'human',
+          email: oauthActor.email,
+          ...(oauthActor.isSystemAdmin ? { isAdmin: true } : {})
+        });
+      }
+
+      res.setHeader('Set-Cookie', [clearTxCookie, setCookieHeader]);
+      res.setHeader('Cache-Control', 'no-store');
+      sendJson(res, 200, {
+        authenticated: true,
+        actor: oauthActor
       });
       return;
     }
@@ -651,20 +771,24 @@ export class BridgeHttpServer {
 
       const { actor: oauthActor, setCookieHeader } = oauth.createSessionCookie(identity, {
         basePath: this.basePath,
-        isHttps
+        isHttps,
+        projection: this.engine.projection
       });
 
       const existingPrincipal = this.engine.projection.principals[oauthActor.principalId];
       if (
         !existingPrincipal ||
+        existingPrincipal.status === 'deleted' ||
         existingPrincipal.displayName !== oauthActor.displayName ||
-        existingPrincipal.email !== oauthActor.email
+        existingPrincipal.email !== oauthActor.email ||
+        (oauthActor.isSystemAdmin && existingPrincipal.isAdmin !== true)
       ) {
         await this.engine.registerPrincipal(oauthActor, {
           principalId: oauthActor.principalId,
           displayName: oauthActor.displayName,
           kind: 'human',
-          email: oauthActor.email
+          email: oauthActor.email,
+          ...(oauthActor.isSystemAdmin ? { isAdmin: true } : {})
         });
       }
 
@@ -747,7 +871,7 @@ export class BridgeHttpServer {
     }
 
     if (method === 'GET' && pathname === '/api/v1/principals') {
-      const all = Object.values(this.engine.projection.principals);
+      const all = this.engine.projection.listActivePrincipals();
       const visible =
         actor.isSystemAdmin || this.auth.allowDevHeaderAuth
           ? all
@@ -756,11 +880,26 @@ export class BridgeHttpServer {
       return;
     }
 
-    if (method === 'POST' && pathname === '/api/v1/principals') {
+    if (method === 'POST' && (pathname === '/api/v1/principals' || pathname === '/api/v1/users')) {
       const body = await readJsonBody(req, this.maxBodyBytes);
       const result = await this.engine.registerPrincipal(actor, body);
       sendJson(res, 201, result);
       return;
+    }
+
+    if ((segments[2] === 'principals' || segments[2] === 'users') && segments.length === 4) {
+      const principalId = decodeSegment(segments[3]!);
+      if (method === 'PATCH') {
+        const body = await readJsonBody(req, this.maxBodyBytes);
+        const result = await this.engine.updatePrincipal(actor, principalId, body);
+        sendJson(res, 200, result);
+        return;
+      }
+      if (method === 'DELETE') {
+        const result = await this.engine.deletePrincipal(actor, principalId);
+        sendJson(res, 200, result);
+        return;
+      }
     }
 
     if (method === 'POST' && pathname === '/api/v1/tokens') {
@@ -778,7 +917,8 @@ export class BridgeHttpServer {
         groupId: url.searchParams.get('groupId') ?? undefined,
         ownerId: url.searchParams.get('ownerId') ?? undefined,
         repoId: url.searchParams.get('repoId') ?? undefined,
-        search: url.searchParams.get('search') ?? undefined
+        search: url.searchParams.get('search') ?? undefined,
+        includeArchived: url.searchParams.get('includeArchived') === 'true'
       });
       res.setHeader('X-Bridge-Seq', String(view.bridgeSeq));
       sendJson(res, 200, view);

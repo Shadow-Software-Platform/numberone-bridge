@@ -3,12 +3,15 @@ import { z } from 'zod';
 import { hashObject, sha256Hex } from '../core/hash.js';
 import { redactSecrets } from '../core/redactor.js';
 import {
+  ARCHIVED_CATEGORY_NAME,
+  ARCHIVED_CATEGORY_SLUG,
   AppendBridgeEventInput,
   AuthenticatedPrincipal,
   ChainIntegrityStatus,
   classifyNumberOneEvent,
   GroupRole,
   GroupRoleSchema,
+  isArchivedSystemGroup,
   NUMBERONE_EVENT_TYPES,
   NumberOneActorSchema,
   NumberOneStreamEvent,
@@ -52,11 +55,23 @@ export class BridgeError extends Error {
   }
 }
 
-export const RegisterPrincipalInputSchema = z.object({
-  principalId: PrincipalIdSchema,
-  displayName: z.string().min(1).max(120),
-  kind: z.enum(['human', 'service', 'system']).default('human'),
-  email: z.string().email().optional()
+export const RegisterPrincipalInputSchema = z
+  .object({
+    principalId: PrincipalIdSchema.optional(),
+    displayName: z.string().min(1).max(120),
+    kind: z.enum(['human', 'service', 'system']).default('human'),
+    email: z.string().email().optional(),
+    isAdmin: z.boolean().optional()
+  })
+  .refine((data) => Boolean(data.principalId || data.email), {
+    message: 'Provide either principalId or email.'
+  });
+
+export const UpdatePrincipalInputSchema = z.object({
+  displayName: z.string().min(1).max(120).optional(),
+  kind: z.enum(['human', 'service', 'system']).optional(),
+  email: z.union([z.string().email(), z.literal(''), z.null()]).optional(),
+  isAdmin: z.boolean().optional()
 });
 
 export const IssueTokenInputSchema = z.object({
@@ -271,28 +286,132 @@ export function planRegisterPrincipal(
   rawInput: unknown
 ): { events: AppendBridgeEventInput[]; principalId: string } {
   const input = RegisterPrincipalInputSchema.parse(rawInput);
-  if (!actor.isSystemAdmin && input.principalId !== actor.principalId) {
+  const normalizedEmail = input.email ? input.email.trim().toLowerCase() : undefined;
+  const principalId =
+    input.principalId ??
+    `user:${(normalizedEmail ?? '').replace(/[^a-zA-Z0-9:._@+-]/g, '_').slice(0, 123)}`;
+  PrincipalIdSchema.parse(principalId);
+
+  if (!actor.isSystemAdmin && principalId !== actor.principalId) {
     throw new BridgeError(
       403,
       'FORBIDDEN',
       'Only a System Admin may register another principal.'
     );
   }
+  if (input.isAdmin !== undefined && !actor.isSystemAdmin) {
+    throw new BridgeError(
+      403,
+      'FORBIDDEN',
+      'Only a System Admin may grant or modify administrator privileges.'
+    );
+  }
+
   return {
-    principalId: input.principalId,
+    principalId,
     events: [
       {
         type: 'principal.registered',
         actorId: actor.principalId,
         payload: {
-          principalId: input.principalId,
-          displayName: input.displayName,
+          principalId,
+          displayName: input.displayName.trim(),
           kind: input.kind,
-          email: input.email
+          ...(normalizedEmail ? { email: normalizedEmail } : {}),
+          ...(input.isAdmin !== undefined ? { isAdmin: input.isAdmin } : {})
         }
       }
     ]
   };
+}
+
+export function planUpdatePrincipal(
+  projection: BridgeProjection,
+  actor: AuthenticatedPrincipal,
+  principalId: string,
+  rawInput: unknown
+): AppendBridgeEventInput[] {
+  const existing = projection.principals[principalId];
+  if (!existing || existing.status === 'deleted') {
+    throw new BridgeError(404, 'PRINCIPAL_NOT_FOUND', `User "${principalId}" not found.`);
+  }
+  if (!actor.isSystemAdmin && principalId !== actor.principalId) {
+    throw new BridgeError(403, 'FORBIDDEN', 'Only a System Admin may update another user.');
+  }
+
+  const input = UpdatePrincipalInputSchema.parse(rawInput);
+  if (!actor.isSystemAdmin && (input.isAdmin !== undefined || input.email !== undefined || input.kind !== undefined)) {
+    throw new BridgeError(
+      403,
+      'FORBIDDEN',
+      'Only a System Admin may update user email, kind, or administrator status.'
+    );
+  }
+  if (principalId === 'system:admin' && input.isAdmin === false) {
+    throw new BridgeError(409, 'CANNOT_DEMOTE_SYSTEM_ADMIN', 'Cannot remove admin privileges from system:admin.');
+  }
+
+  const normalizedEmail =
+    input.email === undefined
+      ? undefined
+      : input.email === null || input.email === ''
+        ? null
+        : input.email.trim().toLowerCase();
+
+  return [
+    {
+      type: 'principal.updated',
+      actorId: actor.principalId,
+      payload: {
+        principalId,
+        ...(input.displayName !== undefined ? { displayName: input.displayName.trim() } : {}),
+        ...(input.kind !== undefined ? { kind: input.kind } : {}),
+        ...(normalizedEmail !== undefined ? { email: normalizedEmail } : {}),
+        ...(input.isAdmin !== undefined ? { isAdmin: input.isAdmin } : {})
+      }
+    }
+  ];
+}
+
+export function planDeletePrincipal(
+  projection: BridgeProjection,
+  actor: AuthenticatedPrincipal,
+  principalId: string
+): AppendBridgeEventInput[] {
+  if (!actor.isSystemAdmin) {
+    throw new BridgeError(403, 'FORBIDDEN', 'Only a System Admin may delete users.');
+  }
+  if (principalId === 'system:admin') {
+    throw new BridgeError(409, 'CANNOT_DELETE_SYSTEM_PRINCIPAL', 'Cannot delete built-in system:admin.');
+  }
+  if (principalId === actor.principalId) {
+    throw new BridgeError(409, 'CANNOT_DELETE_SELF', 'Cannot delete your own currently signed-in account.');
+  }
+  const existing = projection.principals[principalId];
+  if (!existing || existing.status === 'deleted') {
+    throw new BridgeError(404, 'PRINCIPAL_NOT_FOUND', `User "${principalId}" not found.`);
+  }
+
+  const events: AppendBridgeEventInput[] = [];
+  // Atomically revoke all active API tokens belonging to the deleted user
+  for (const tok of Object.values(projection.tokens)) {
+    if (tok.principalId === principalId && tok.active) {
+      events.push({
+        type: 'principal.token.revoked',
+        actorId: actor.principalId,
+        payload: {
+          tokenId: tok.tokenId,
+          principalId
+        }
+      });
+    }
+  }
+  events.push({
+    type: 'principal.deleted',
+    actorId: actor.principalId,
+    payload: { principalId }
+  });
+  return events;
 }
 
 export function planIssueApiToken(
@@ -346,7 +465,7 @@ export function planCreateTenant(
   projection: BridgeProjection,
   actor: AuthenticatedPrincipal,
   rawInput: unknown
-): { events: AppendBridgeEventInput[]; tenantId: string } {
+): { events: AppendBridgeEventInput[]; tenantId: string; archivedGroupId: string } {
   const input = CreateTenantInputSchema.parse(rawInput);
   const ownerId = input.ownerId ?? actor.principalId;
 
@@ -365,8 +484,10 @@ export function planCreateTenant(
   }
 
   const tenantId = `ten_${generateUlid()}`;
+  const archivedGroupId = `grp_${generateUlid()}`;
   return {
     tenantId,
+    archivedGroupId,
     events: [
       {
         type: 'tenant.created',
@@ -378,6 +499,22 @@ export function planCreateTenant(
           slug: input.slug,
           name: input.name,
           description: input.description,
+          ownerId
+        }
+      },
+      {
+        type: 'group.created',
+        actorId: actor.principalId,
+        tenantId,
+        groupId: archivedGroupId,
+        ownerId,
+        payload: {
+          groupId: archivedGroupId,
+          tenantId,
+          slug: ARCHIVED_CATEGORY_SLUG,
+          name: ARCHIVED_CATEGORY_NAME,
+          description: 'Persistent category for hidden and unused streams',
+          systemCategory: 'archived',
           ownerId
         }
       }
@@ -552,6 +689,13 @@ export function planUpdateGroup(
     throw new BridgeError(403, 'FORBIDDEN', 'Requires Group Owner or Tenant Owner authority.');
   }
   const input = UpdateGroupInputSchema.parse(rawInput);
+  if (isArchivedSystemGroup(group) && input.name !== undefined && input.name.trim() !== ARCHIVED_CATEGORY_NAME) {
+    throw new BridgeError(
+      409,
+      'SYSTEM_CATEGORY_PROTECTED',
+      'The persistent "Archived" category cannot be renamed.'
+    );
+  }
   return [
     {
       type: 'group.updated',
@@ -572,6 +716,13 @@ export function planArchiveGroup(
   if (!group) throw new BridgeError(404, 'GROUP_NOT_FOUND', `Group "${groupId}" not found.`);
   if (!canManageGroup(projection, actor, groupId)) {
     throw new BridgeError(403, 'FORBIDDEN', 'Requires Group Owner or Tenant Owner authority.');
+  }
+  if (isArchivedSystemGroup(group)) {
+    throw new BridgeError(
+      409,
+      'SYSTEM_CATEGORY_PROTECTED',
+      'The persistent "Archived" category cannot be deleted.'
+    );
   }
   if (group.status === 'archived') {
     throw new BridgeError(409, 'ALREADY_ARCHIVED', `Group "${groupId}" is already archived.`);
@@ -808,7 +959,7 @@ export function planMoveRepo(
       'Repositories can only be moved between categories within the same Tenant.'
     );
   }
-  if (!canRegisterRepoInGroup(projection, actor, targetGroup.groupId)) {
+  if (!isArchivedSystemGroup(targetGroup) && !canRegisterRepoInGroup(projection, actor, targetGroup.groupId)) {
     throw new BridgeError(
       403,
       'FORBIDDEN',

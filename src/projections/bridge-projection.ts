@@ -13,6 +13,7 @@ import {
   GroupRole,
   GrowthBucket,
   IngestedStreamEventView,
+  isArchivedSystemGroup,
   JournalBounds,
   NumberOneActor,
   NumberOneEventType,
@@ -422,9 +423,43 @@ export class BridgeProjection implements RbacReadState {
           displayName: String(p.displayName ?? existing?.displayName ?? principalId),
           kind: (p.kind as PrincipalRecord['kind']) ?? existing?.kind ?? 'human',
           email: typeof p.email === 'string' ? p.email : existing?.email,
+          isAdmin: typeof p.isAdmin === 'boolean' ? p.isAdmin : existing?.isAdmin,
+          status: 'active',
           createdAt: existing?.createdAt ?? event.timestamp,
           updatedAt: event.timestamp
         };
+        break;
+      }
+
+      case 'principal.updated': {
+        const principalId = String(p.principalId ?? '');
+        if (!isSafeRecordKey(principalId)) return;
+        const existing = this.principals[principalId];
+        if (!existing) return;
+        if (typeof p.displayName === 'string') existing.displayName = p.displayName;
+        if (p.kind === 'human' || p.kind === 'service' || p.kind === 'system') {
+          existing.kind = p.kind;
+        }
+        if (p.email === null) {
+          delete existing.email;
+        } else if (typeof p.email === 'string') {
+          existing.email = p.email;
+        }
+        if (typeof p.isAdmin === 'boolean') {
+          existing.isAdmin = p.isAdmin;
+        }
+        existing.updatedAt = event.timestamp;
+        break;
+      }
+
+      case 'principal.deleted': {
+        const principalId = String(p.principalId ?? '');
+        if (!isSafeRecordKey(principalId)) return;
+        const existing = this.principals[principalId];
+        if (!existing) return;
+        existing.status = 'deleted';
+        existing.isAdmin = false;
+        existing.updatedAt = event.timestamp;
         break;
       }
 
@@ -524,12 +559,15 @@ export class BridgeProjection implements RbacReadState {
         const ownerId = String(p.ownerId ?? event.actorId);
         if (!isSafeRecordKey(groupId) || !this.tenants[tenantId]) return;
         this.ensurePrincipalPlaceholder(ownerId, event.timestamp);
+        const slug = String(p.slug ?? groupId);
+        const isArchivedSys = p.systemCategory === 'archived' || slug === 'archived';
         this.groups[groupId] = {
           groupId,
           tenantId,
-          slug: String(p.slug ?? groupId),
+          slug,
           name: String(p.name ?? groupId),
           description: String(p.description ?? ''),
+          ...(isArchivedSys ? { systemCategory: 'archived' as const } : {}),
           status: 'active',
           members: { [ownerId]: 'group_owner' },
           createdAt: event.timestamp,
@@ -1240,11 +1278,16 @@ export class BridgeProjection implements RbacReadState {
       ownerId?: string;
       repoId?: string;
       search?: string;
+      includeArchived?: boolean;
       nowMs?: number;
     }
   ): AggregatedView {
     const nowMs = options.nowMs ?? Date.now();
     const needle = options.search?.trim().toLowerCase() || '';
+    const explicitArchivedTarget = Boolean(
+      options.groupId && isArchivedSystemGroup(this.groups[options.groupId])
+    );
+    const includeArchived = Boolean(options.includeArchived) || explicitArchivedTarget;
 
     const visibleStreams: RepoStreamSummaryView[] = [];
     for (const repo of Object.values(this.repos)) {
@@ -1253,6 +1296,7 @@ export class BridgeProjection implements RbacReadState {
       if (options.groupId && repo.groupId !== options.groupId) continue;
       if (options.ownerId && repo.ownerId !== options.ownerId) continue;
       if (options.repoId && repo.repoId !== options.repoId) continue;
+      if (!includeArchived && isArchivedSystemGroup(this.groups[repo.groupId])) continue;
 
       const view = this.buildRepoStreamView(actor, repo.repoId, nowMs);
       if (!view) continue;
@@ -1306,6 +1350,7 @@ export class BridgeProjection implements RbacReadState {
         if (!needle && !options.repoId && !options.ownerId) {
           for (const g of Object.values(this.groups)) {
             if (g.tenantId === tenantId && g.status === 'active' && canReadGroup(this, actor, g.groupId)) {
+              if (!includeArchived && isArchivedSystemGroup(g)) continue;
               if (!options.groupId || options.groupId === g.groupId) {
                 groupIds.add(g.groupId);
                 seenGroups.add(g.groupId);
@@ -1349,6 +1394,7 @@ export class BridgeProjection implements RbacReadState {
       if (!needle && !options.repoId && !options.ownerId) {
         for (const g of Object.values(this.groups)) {
           if (g.status !== 'active') continue;
+          if (!includeArchived && isArchivedSystemGroup(g)) continue;
           if (options.tenantId && g.tenantId !== options.tenantId) continue;
           if (options.groupId && g.groupId !== options.groupId) continue;
           if (canReadGroup(this, actor, g.groupId)) {
@@ -1415,6 +1461,38 @@ export class BridgeProjection implements RbacReadState {
       },
       buckets
     };
+  }
+
+  public listActivePrincipals(): PrincipalRecord[] {
+    return Object.values(this.principals)
+      .filter((p) => p.status !== 'deleted')
+      .sort((a, b) => a.principalId.localeCompare(b.principalId));
+  }
+
+  public findArchivedGroupForTenant(tenantId: string): GroupRecord | undefined {
+    return Object.values(this.groups).find(
+      (g) => g.tenantId === tenantId && g.status === 'active' && isArchivedSystemGroup(g)
+    );
+  }
+
+  public listVisibleArchivedRepos(
+    actor: AuthenticatedPrincipal,
+    filters: { tenantId?: string; groupId?: string; ownerId?: string; repoId?: string } = {}
+  ): RepoStreamSummaryView[] {
+    const nowMs = Date.now();
+    const out: RepoStreamSummaryView[] = [];
+    for (const r of Object.values(this.repos)) {
+      if (r.status === 'archived') continue;
+      if (!isArchivedSystemGroup(this.groups[r.groupId])) continue;
+      if (filters.tenantId && r.tenantId !== filters.tenantId) continue;
+      if (filters.groupId && r.groupId !== filters.groupId) continue;
+      if (filters.ownerId && r.ownerId !== filters.ownerId) continue;
+      if (filters.repoId && r.repoId !== filters.repoId) continue;
+      if (!canReadRepo(this, actor, r.repoId)) continue;
+      const view = this.buildRepoStreamView(actor, r.repoId, nowMs);
+      if (view) out.push(view);
+    }
+    return out.sort((a, b) => a.name.localeCompare(b.name));
   }
 
   public listVisibleTenants(actor: AuthenticatedPrincipal): TenantRecord[] {

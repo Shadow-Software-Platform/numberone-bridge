@@ -523,6 +523,11 @@ export class BridgeStreamStore {
     this.groupFilter = '';
     this.statusFilter = 'all'; // 'all' | 'hot' | 'active' | 'idle'
     this.search = '';
+    this.showArchived = false; // Persistent 'Archived' category streams hidden by default
+
+    // Settings -> Maintenance screen state (100% SSE-hydrated)
+    this.settingsTab = 'users'; // 'users' | 'tenants' | 'categories'
+    this.settingsEdit = null; // null | { entity: 'user' | 'tenant' | 'category', id: string }
 
     // Session & runtime state hydrated from SSE
     this.hydrated = false;
@@ -535,6 +540,10 @@ export class BridgeStreamStore {
       googleOAuthEnabled: Boolean(
         typeof window !== 'undefined' && window.__BRIDGE_MAIN_VIEWER_CONFIG__?.googleOAuthEnabled
       ),
+      googleOAuthMode:
+        (typeof window !== 'undefined' && window.__BRIDGE_MAIN_VIEWER_CONFIG__?.googleOAuthMode) || null,
+      googleClientId:
+        (typeof window !== 'undefined' && window.__BRIDGE_MAIN_VIEWER_CONFIG__?.googleClientId) || null,
       simulatorAvailable: false,
       simulatorRunning: false,
       heartbeatMs: 15000
@@ -585,6 +594,7 @@ export class BridgeStreamStore {
       inspector: false,
       inspectorRebuild: false,
       selectors: false,
+      settings: false,
       runtime: false,
       transport: false,
       clock: false
@@ -653,9 +663,26 @@ export class BridgeStreamStore {
   }
 
   setGoogleOAuthEnabled(enabled) {
-    const next = Boolean(enabled);
-    if (this.server.googleOAuthEnabled !== next) {
-      this.server = { ...this.server, googleOAuthEnabled: next };
+    this.setGoogleOAuthConfig({ enabled });
+  }
+
+  setGoogleOAuthConfig({ enabled, mode, clientId } = {}) {
+    let changed = false;
+    const next = { ...this.server };
+    if (enabled !== undefined && next.googleOAuthEnabled !== Boolean(enabled)) {
+      next.googleOAuthEnabled = Boolean(enabled);
+      changed = true;
+    }
+    if (mode !== undefined && next.googleOAuthMode !== (mode || null)) {
+      next.googleOAuthMode = mode || null;
+      changed = true;
+    }
+    if (clientId !== undefined && next.googleClientId !== (clientId || null)) {
+      next.googleClientId = clientId || null;
+      changed = true;
+    }
+    if (changed) {
+      this.server = next;
       this._dirty.runtime = true;
       this._dirty.transport = true;
       this.scheduleFlush();
@@ -887,6 +914,14 @@ export class BridgeStreamStore {
           typeof payload.server.googleOAuthEnabled === 'boolean'
             ? payload.server.googleOAuthEnabled
             : this.server.googleOAuthEnabled,
+        googleOAuthMode:
+          payload.server.googleOAuthMode !== undefined
+            ? payload.server.googleOAuthMode
+            : this.server.googleOAuthMode,
+        googleClientId:
+          payload.server.googleClientId !== undefined
+            ? payload.server.googleClientId
+            : this.server.googleClientId,
         simulatorAvailable: Boolean(payload.server.simulatorAvailable),
         simulatorRunning: Boolean(payload.server.simulatorRunning),
         heartbeatMs: payload.server.heartbeatMs ?? this.server.heartbeatMs
@@ -912,6 +947,10 @@ export class BridgeStreamStore {
       for (const sg of b.subgroups || []) {
         for (const s of sg.streams || []) incomingStreams.set(s.repoId, s);
       }
+    }
+    // Also hydrate hidden streams belonging to persistent 'Archived' categories (zero REST polling)
+    for (const s of payload.archivedStreams || []) {
+      if (s && s.repoId) incomingStreams.set(s.repoId, s);
     }
 
     const nextStreams = new Map();
@@ -1000,6 +1039,7 @@ export class BridgeStreamStore {
     this._dirty.rollups = true;
     this._dirty.poi = true;
     this._dirty.selectors = true;
+    this._dirty.settings = true;
     this._dirty.transport = true;
     if (this.selectedRepoId) {
       this._dirty.inspector = true;
@@ -1226,16 +1266,63 @@ export class BridgeStreamStore {
       .sort((a, b) => a.name.localeCompare(b.name));
   }
 
+  isArchivedGroup(groupId) {
+    const g = this.groupsById.get(groupId);
+    return Boolean(g && (g.systemCategory === 'archived' || g.slug === 'archived'));
+  }
+
+  getArchivedGroupForTenant(tenantId) {
+    for (const g of this.groupsById.values()) {
+      if (g.tenantId === tenantId && g.status === 'active' && this.isArchivedGroup(g.groupId)) {
+        return g;
+      }
+    }
+    return null;
+  }
+
+  setShowArchived(enabled) {
+    const next = Boolean(enabled);
+    if (this.showArchived === next) return;
+    this.showArchived = next;
+    this._dirty.structure = true;
+    this._dirty.telemetry = true;
+    this._dirty.hudChrome = true;
+    this._dirty.selectors = true;
+    this.scheduleFlush();
+  }
+
+  toggleShowArchived() {
+    this.setShowArchived(!this.showArchived);
+  }
+
+  setSettingsTab(tab) {
+    if (!['users', 'tenants', 'categories'].includes(tab)) return;
+    this.settingsTab = tab;
+    this.settingsEdit = null;
+    this._dirty.settings = true;
+    this.scheduleFlush();
+  }
+
+  setSettingsEdit(edit) {
+    this.settingsEdit = edit || null;
+    this._dirty.settings = true;
+    this.scheduleFlush();
+  }
+
   getSiblingCategories(tenantId, excludeGroupId = null) {
     return Array.from(this.groupsById.values())
       .filter((g) => g.status === 'active' && g.tenantId === tenantId && g.groupId !== excludeGroupId)
-      .sort((a, b) => a.name.localeCompare(b.name));
+      .sort(
+        (a, b) =>
+          Number(this.isArchivedGroup(a.groupId)) - Number(this.isArchivedGroup(b.groupId)) ||
+          a.name.localeCompare(b.name)
+      );
   }
 
   getMoveTargetCategories(stream) {
     if (!stream || !stream.effectiveAuthority?.canManageRepo) return [];
-    return this.getSiblingCategories(stream.tenantId, stream.groupId).filter((g) =>
-      this.canRegisterInCategory(g.groupId)
+    return this.getSiblingCategories(stream.tenantId, stream.groupId).filter(
+      (g) => this.canRegisterInCategory(g.groupId) || this.isArchivedGroup(g.groupId)
     );
   }
 
@@ -1593,9 +1680,17 @@ export class BridgeStreamStore {
     const bounds = this.getTimeWindowBounds(nowMs);
     const needle = this.search.trim().toLowerCase();
     const visibleStreams = [];
+    const showArchivedNow =
+      this.showArchived || Boolean(this.groupFilter && this.isArchivedGroup(this.groupFilter));
+    let archivedStreamCount = 0;
 
     for (const stream of this.streamsById.values()) {
       if (this.tenantFilter && stream.tenantId !== this.tenantFilter) continue;
+      const inArchivedCategory = this.isArchivedGroup(stream.groupId);
+      if (inArchivedCategory) {
+        archivedStreamCount += 1;
+        if (!showArchivedNow) continue;
+      }
       if (this.groupFilter && stream.groupId !== this.groupFilter) continue;
 
       const status = computeActivityStatus(stream.displayMetrics.lastActivityAt, nowMs);
@@ -1630,6 +1725,7 @@ export class BridgeStreamStore {
 
       visibleStreams.push({
         ...stream,
+        isArchivedStream: inArchivedCategory,
         windowEvents,
         windowTasks,
         windowMetrics
@@ -1668,6 +1764,7 @@ export class BridgeStreamStore {
         if (noNarrowStreamFilter) {
           for (const g of this.groupsById.values()) {
             if (g.tenantId === tenantId && g.status === 'active') {
+              if (!showArchivedNow && this.isArchivedGroup(g.groupId)) continue;
               if (!this.groupFilter || this.groupFilter === g.groupId) {
                 groupIds.add(g.groupId);
                 seenGroups.add(g.groupId);
@@ -1686,12 +1783,16 @@ export class BridgeStreamStore {
               name: g?.name || gStreams[0]?.groupName || gid,
               slug: g?.slug || gStreams[0]?.groupSlug || gid,
               description: g?.description || '',
+              isSystemArchived: this.isArchivedGroup(gid),
               members: g?.members || {},
               rollup: computeRollup(gStreams, nowMs),
               streams: gStreams
             };
           })
-          .sort((a, b) => a.name.localeCompare(b.name));
+          .sort(
+            (a, b) =>
+              Number(a.isSystemArchived) - Number(b.isSystemArchived) || a.name.localeCompare(b.name)
+          );
 
         const ownerName =
           (tenant && this.principalsById.get(tenant.ownerId)?.displayName) ||
@@ -1715,6 +1816,7 @@ export class BridgeStreamStore {
       if (noNarrowStreamFilter) {
         for (const g of this.groupsById.values()) {
           if (g.status !== 'active') continue;
+          if (!showArchivedNow && this.isArchivedGroup(g.groupId)) continue;
           if (this.tenantFilter && g.tenantId !== this.tenantFilter) continue;
           if (this.groupFilter && g.groupId !== this.groupFilter) continue;
           groupIds.add(g.groupId);
@@ -1734,6 +1836,7 @@ export class BridgeStreamStore {
           subtitle: `${tenant?.name || gStreams[0]?.tenantName || g?.tenantId || ''} / ${g?.slug || gid}`,
           description: g?.description || '',
           slug: g?.slug || gid,
+          isSystemArchived: this.isArchivedGroup(gid),
           tenantId: g?.tenantId,
           groupId: gid,
           roles: g?.members || {},
@@ -1759,7 +1862,11 @@ export class BridgeStreamStore {
       }
     }
 
-    buckets.sort((a, b) => a.label.localeCompare(b.label));
+    buckets.sort(
+      (a, b) =>
+        Number(Boolean(a.isSystemArchived)) - Number(Boolean(b.isSystemArchived)) ||
+        a.label.localeCompare(b.label)
+    );
 
     const overallRollup = computeRollup(sortedVisible, nowMs);
 
@@ -1768,6 +1875,8 @@ export class BridgeStreamStore {
       bridgeHash: this.bridgeHash,
       groupBy: this.groupBy,
       timeWindow: bounds,
+      showArchived: this.showArchived,
+      archivedStreamCount,
       visibleStreams: sortedVisible,
       totals: {
         ...overallRollup,

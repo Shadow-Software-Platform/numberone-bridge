@@ -18,10 +18,11 @@ param(
   [string]$HostAddress = '0.0.0.0',
   [int]$Port = 8080,
   [string]$AdminToken = $env:BRIDGE_ADMIN_TOKEN,
+  [string]$AdminEmail = $env:BRIDGE_ADMIN_EMAIL,
+  [string]$AdminEmails = $env:BRIDGE_ADMIN_EMAILS,
   [string]$GoogleClientId = $env:BRIDGE_GOOGLE_CLIENT_ID,
   [string]$GoogleClientSecret = $env:BRIDGE_GOOGLE_CLIENT_SECRET,
   [string]$GoogleRedirectUri = $env:BRIDGE_GOOGLE_REDIRECT_URI,
-  [string]$AdminEmails = $(if ($env:BRIDGE_ADMIN_EMAILS) { $env:BRIDGE_ADMIN_EMAILS } else { 'onimurasame@gmail.com' }),
   [string]$NodeExe = '',
   [ValidateSet('auto', 'winsw', 'nssm', 'task')]
   [string]$ServiceWrapper = 'auto',
@@ -34,6 +35,50 @@ param(
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
+
+# ---- STEP 1 (REQUIRED): Administrator Google Email ----
+$EnvConfigPath = Join-Path (Split-Path $DataDir -Parent) 'bridge.config.json'
+$effectiveAdminRaw = if (-not [string]::IsNullOrWhiteSpace($AdminEmails)) { $AdminEmails } else { $AdminEmail }
+if ([string]::IsNullOrWhiteSpace($effectiveAdminRaw) -and (Test-Path $EnvConfigPath)) {
+  try {
+    $existingCfg = Get-Content -Path $EnvConfigPath -Raw | ConvertFrom-Json
+    if ($existingCfg.googleOAuth -and $existingCfg.googleOAuth.adminEmails) {
+      $effectiveAdminRaw = ($existingCfg.googleOAuth.adminEmails -join ',')
+    } elseif ($existingCfg.adminEmails) {
+      $effectiveAdminRaw = ($existingCfg.adminEmails -join ',')
+    }
+  } catch { }
+}
+
+if ([string]::IsNullOrWhiteSpace($effectiveAdminRaw)) {
+  if ([Environment]::UserInteractive) {
+    Write-Host '=== Step 1 (Required): Administrator Google Email ===' -ForegroundColor Cyan
+    $promptVal = Read-Host 'Enter Admin Google email [onimurasame@gmail.com]'
+    $effectiveAdminRaw = if ([string]::IsNullOrWhiteSpace($promptVal)) { 'onimurasame@gmail.com' } else { $promptVal.Trim() }
+  } else {
+    throw 'Step 1 Error: -AdminEmail (or BRIDGE_ADMIN_EMAIL / -AdminEmails) is required as the first step of installation (e.g. -AdminEmail onimurasame@gmail.com).'
+  }
+}
+
+$adminEmailList = @($effectiveAdminRaw -split '[,;\s]+' | ForEach-Object { $_.Trim().ToLowerInvariant() } | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+if ($adminEmailList.Count -eq 0) {
+  throw 'Step 1 Error: At least one valid Admin Google email is required (e.g. onimurasame@gmail.com).'
+}
+foreach ($em in $adminEmailList) {
+  if ($em -notmatch '^[^\s@]+@[^\s@]+\.[^\s@]+$') {
+    throw "Step 1 Error: Invalid admin email address '$em'."
+  }
+}
+Write-Host "[n1-bridge] Step 1 complete - Admin email(s): $($adminEmailList -join ', ')" -ForegroundColor Green
+
+# ---- STEP 2: Google OAuth Web Client ID (no Client Secret required!) ----
+if ([string]::IsNullOrWhiteSpace($GoogleClientId) -and -not (Test-Path $EnvConfigPath) -and [Environment]::UserInteractive) {
+  Write-Host '=== Step 2: Google OAuth Web Client ID (no Client Secret required) ===' -ForegroundColor Cyan
+  $cidPrompt = Read-Host 'Enter Google OAuth Client ID (or press Enter to configure later)'
+  if (-not [string]::IsNullOrWhiteSpace($cidPrompt)) {
+    $GoogleClientId = $cidPrompt.Trim()
+  }
+}
 
 function Assert-Administrator {
   $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
@@ -86,7 +131,6 @@ if (-not (Test-Path $CliEntry)) {
 }
 
 # Generate a strong admin token if none provided and not demo mode
-$EnvConfigPath = Join-Path (Split-Path $DataDir -Parent) 'bridge.config.json'
 if ([string]::IsNullOrWhiteSpace($AdminToken) -and -not $EnableDemo) {
   $bytes = New-Object byte[] 32
   [Security.Cryptography.RandomNumberGenerator]::Create().GetBytes($bytes)
@@ -98,6 +142,7 @@ $configObj = [ordered]@{
   host               = $HostAddress
   port               = $Port
   dataDir            = $DataDir
+  adminEmails        = $adminEmailList
   adminToken         = $AdminToken
   allowDevHeaderAuth = [bool]$EnableDemo
   serveUi            = $true
@@ -107,15 +152,16 @@ $configObj = [ordered]@{
   logFile            = (Join-Path $LogDir 'numberone-bridge.log')
   shutdownDrainMs    = 2000
 }
-if (-not [string]::IsNullOrWhiteSpace($GoogleClientId) -and -not [string]::IsNullOrWhiteSpace($GoogleClientSecret)) {
-  $adminEmailList = @($AdminEmails -split '[,;\s]+' | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+if (-not [string]::IsNullOrWhiteSpace($GoogleClientId)) {
   $googleCfg = [ordered]@{
-    clientId     = $GoogleClientId
-    clientSecret = $GoogleClientSecret
-    adminEmails  = $adminEmailList
+    clientId    = $GoogleClientId.Trim()
+    adminEmails = $adminEmailList
+  }
+  if (-not [string]::IsNullOrWhiteSpace($GoogleClientSecret)) {
+    $googleCfg.clientSecret = $GoogleClientSecret.Trim()
   }
   if (-not [string]::IsNullOrWhiteSpace($GoogleRedirectUri)) {
-    $googleCfg.redirectUri = $GoogleRedirectUri
+    $googleCfg.redirectUri = $GoogleRedirectUri.Trim()
   }
   $configObj.googleOAuth = $googleCfg
 }

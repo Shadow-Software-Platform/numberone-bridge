@@ -215,6 +215,8 @@ export type EntityStatus = z.infer<typeof EntityStatusSchema>;
  */
 export const BRIDGE_EVENT_TYPES = [
   'principal.registered',
+  'principal.updated',
+  'principal.deleted',
   'principal.token.issued',
   'principal.token.revoked',
   'tenant.created',
@@ -540,11 +542,16 @@ export interface StreamMetrics {
   activityStatus: ActivityStatus;
 }
 
+export const ARCHIVED_CATEGORY_SLUG = 'archived';
+export const ARCHIVED_CATEGORY_NAME = 'Archived';
+
 export interface PrincipalRecord {
   principalId: string;
   displayName: string;
   kind: 'human' | 'service' | 'system';
   email?: string;
+  isAdmin?: boolean;
+  status?: 'active' | 'deleted';
   createdAt: string;
   updatedAt: string;
 }
@@ -579,10 +586,18 @@ export interface GroupRecord {
   slug: string;
   name: string;
   description: string;
+  systemCategory?: 'archived';
   status: EntityStatus;
   members: Record<string, GroupRole>;
   createdAt: string;
   updatedAt: string;
+}
+
+export function isArchivedSystemGroup(
+  group?: Pick<GroupRecord, 'slug' | 'systemCategory'> | null
+): boolean {
+  if (!group) return false;
+  return group.systemCategory === 'archived' || group.slug === ARCHIVED_CATEGORY_SLUG;
 }
 
 export interface RepoStreamRecord {

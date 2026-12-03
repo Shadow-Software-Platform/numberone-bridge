@@ -47,18 +47,26 @@ bridge-main-viewer --cli --url http://127.0.0.1:8080
 bridge-main-viewer --web --app-window --url https://bridge.corp.example.com:8080 --token n1b_...
 ```
 
-### Production Service Mode (Port 8080, Google OAuth / Token Auth, Optional TLS / Reverse Proxy)
+### Production Service Mode (Port 8080, Simplest Google OAuth, Settings Maintenance & Persistent `Archived`)
+
+**Step 1 (Required on install)**: Configure your Administrator Google email (via `n1-bridge setup`, `BRIDGE_ADMIN_EMAIL`, or the Linux/Windows service installers).  
+**Step 2 (Simplest Google OAuth — Client ID only, no Client Secret needed)**:
 
 ```bash
+# Optional interactive first-time setup wizard (Step 1 required: Admin email, Step 2: Google Client ID)
+n1-bridge setup --admin-email onimurasame@gmail.com --google-client-id "your-client-id.apps.googleusercontent.com"
+
+# Or run directly with environment variables (Client Secret is optional!)
+BRIDGE_ADMIN_EMAIL="onimurasame@gmail.com" \
 BRIDGE_GOOGLE_CLIENT_ID="your-client-id.apps.googleusercontent.com" \
-BRIDGE_GOOGLE_CLIENT_SECRET="GOCSPX-your-client-secret" \
-BRIDGE_ADMIN_EMAILS="onimurasame@gmail.com" \
 BRIDGE_ADMIN_TOKEN="replace-with-strong-secret" \
 BRIDGE_TRUST_PROXY="true" \
 node dist/cli.js serve --service --host 0.0.0.0 --port 8080 --data-dir /var/lib/numberone-bridge
 ```
 
-When `BRIDGE_GOOGLE_CLIENT_ID` and `BRIDGE_GOOGLE_CLIENT_SECRET` are configured, `bridge-main-viewer` enables **Sign in with Google** (Authorization Code + PKCE `S256` + OIDC `RS256` JWKS verification + HttpOnly `SameSite=Lax` session cookie) so you can authenticate directly in the browser without copying a Bearer token. Register `<your-origin>/api/v1/auth/google/callback` as an Authorized Redirect URI in Google Cloud Console. `BRIDGE_ADMIN_EMAILS` defaults to `onimurasame@gmail.com` (`isSystemAdmin: true`); sign-in is fail-closed by default unless additional emails/domains are granted via `BRIDGE_GOOGLE_ALLOWED_EMAILS`, `BRIDGE_GOOGLE_ALLOWED_DOMAINS`, registered principals, or `BRIDGE_GOOGLE_ALLOW_ANY_EMAIL=true`.
+- **Simplest Google OAuth (`gis` mode)**: Set only `BRIDGE_GOOGLE_CLIENT_ID` and add your origin (e.g. `http://localhost:8080` or `https://<your-domain>`) to **Authorized JavaScript origins** in Google Cloud Console. Bridge cryptographically verifies Google's `RS256` OIDC ID token via Google JWKS + single-use nonce and issues an `HttpOnly; SameSite=Lax` signed session cookie (auto-persisting a 256-bit key in `<dataDir>/.oauth-session.key`). *(If you also set `BRIDGE_GOOGLE_CLIENT_SECRET`, Bridge additionally enables the server-side Authorization Code + PKCE `S256` redirect flow at `/api/v1/auth/google/login`.)*
+- **Admin Login & Settings → Maintenance (`⚙`)**: Sign in with Google as your Step 1 Admin email (defaults to `onimurasame@gmail.com`) and open **Settings (`⚙`) → Maintenance** to **Add, Update, and Delete Users, Tenants, and Categories** live over SSE. Users added in Maintenance are immediately authorized for Google OAuth sign-in; deleted users are immediately blocked and have API tokens revoked.
+- **Persistent `Archived` Category**: Every Tenant automatically includes a protected, persistent **`Archived`** category (cannot be deleted or renamed). Move unused or retired streams into `Archived` (via the one-click Archive icon or Move control) to hide them from active dashboard totals and the optical stream canvas, and toggle **Archived (`N`)** whenever you want to inspect or restore them.
 
 Generate native service descriptors directly from the CLI:
 

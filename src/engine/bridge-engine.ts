@@ -3,6 +3,8 @@ import {
   AggregatedView,
   AggregationGroupBy,
   AppendBridgeEventInput,
+  ARCHIVED_CATEGORY_NAME,
+  ARCHIVED_CATEGORY_SLUG,
   AuthenticatedPrincipal,
   BridgeEvent,
   GroupRole,
@@ -12,6 +14,7 @@ import {
   RepoStreamSummaryView,
   TenantRole
 } from '../core/types.js';
+import { generateUlid } from '../core/ulid.js';
 import {
   BridgeError,
   planArchiveGroup,
@@ -19,6 +22,7 @@ import {
   planArchiveTenant,
   planCreateGroup,
   planCreateTenant,
+  planDeletePrincipal,
   planGrantGroupRole,
   planGrantRepoRole,
   planGrantTenantRole,
@@ -32,6 +36,7 @@ import {
   planRevokeTenantRole,
   planTransferRepoOwnership,
   planUpdateGroup,
+  planUpdatePrincipal,
   planUpdateRepo,
   planUpdateTenant
 } from '../domain/commands.js';
@@ -86,9 +91,45 @@ export class BridgeEngine {
     if (this.started) return this.store.getHead();
     const head = await this.store.open();
     await this.hydrateProjection();
+    await this.ensureArchivedCategoriesForActiveTenants();
     this.sseHub.start();
     this.started = true;
-    return head;
+    return this.store.getHead() ?? head;
+  }
+
+  /**
+   * Ensures every active Tenant (including those from upgraded pre-existing journals)
+   * has a persistent `Archived` category for hiding unused streams.
+   */
+  public async ensureArchivedCategoriesForActiveTenants(): Promise<void> {
+    await this.commandQueue.enqueue(async () => {
+      const missing: AppendBridgeEventInput[] = [];
+      for (const tenant of Object.values(this.projection.tenants)) {
+        if (tenant.status !== 'active') continue;
+        if (!this.projection.findArchivedGroupForTenant(tenant.tenantId)) {
+          const groupId = `grp_${generateUlid()}`;
+          missing.push({
+            type: 'group.created',
+            actorId: 'system:admin',
+            tenantId: tenant.tenantId,
+            groupId,
+            ownerId: tenant.ownerId,
+            payload: {
+              groupId,
+              tenantId: tenant.tenantId,
+              slug: ARCHIVED_CATEGORY_SLUG,
+              name: ARCHIVED_CATEGORY_NAME,
+              description: 'Persistent category for hidden and unused streams',
+              systemCategory: 'archived',
+              ownerId: tenant.ownerId
+            }
+          });
+        }
+      }
+      if (missing.length > 0) {
+        await this.commitPlannedEvents(missing);
+      }
+    });
   }
 
   public async stop(): Promise<void> {
@@ -212,6 +253,33 @@ export class BridgeEngine {
     });
   }
 
+  public async updatePrincipal(
+    actor: AuthenticatedPrincipal,
+    principalId: string,
+    input: unknown
+  ) {
+    return this.commandQueue.enqueue(async () => {
+      const planned = planUpdatePrincipal(this.projection, actor, principalId, input);
+      const events = await this.commitPlannedEvents(planned);
+      return {
+        principal: this.projection.principals[principalId]!,
+        events
+      };
+    });
+  }
+
+  public async deletePrincipal(actor: AuthenticatedPrincipal, principalId: string) {
+    return this.commandQueue.enqueue(async () => {
+      const planned = planDeletePrincipal(this.projection, actor, principalId);
+      const events = await this.commitPlannedEvents(planned);
+      return {
+        principalId,
+        deleted: true,
+        events
+      };
+    });
+  }
+
   public async issueApiToken(actor: AuthenticatedPrincipal, input: unknown) {
     return this.commandQueue.enqueue(async () => {
       const planned = planIssueApiToken(this.projection, actor, input);
@@ -231,6 +299,7 @@ export class BridgeEngine {
       const events = await this.commitPlannedEvents(planned.events);
       return {
         tenant: this.projection.tenants[planned.tenantId]!,
+        archivedGroup: this.projection.groups[planned.archivedGroupId]!,
         events
       };
     });
@@ -438,6 +507,7 @@ export class BridgeEngine {
       ownerId?: string;
       repoId?: string;
       search?: string;
+      includeArchived?: boolean;
     }
   ): AggregatedView {
     return this.projection.buildAggregatedView(actor, options);

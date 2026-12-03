@@ -314,6 +314,8 @@ export function canReadBridgeEvent(
   }
   if (
     event.type === 'principal.registered' ||
+    event.type === 'principal.updated' ||
+    event.type === 'principal.deleted' ||
     event.type === 'principal.token.issued' ||
     event.type === 'principal.token.revoked'
   ) {

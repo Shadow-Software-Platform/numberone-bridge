@@ -519,17 +519,19 @@ export async function resolveBridgeServiceConfig(options: {
     (env.BRIDGE_GOOGLE_CLIENT_SECRET?.trim() || undefined) ??
     fileCfg.googleOAuth?.clientSecret?.trim();
 
-  if (Boolean(googleClientId) !== Boolean(googleClientSecret)) {
+  if (googleClientSecret && !googleClientId) {
     throw new Error(
-      'Incomplete Google OAuth configuration: both BRIDGE_GOOGLE_CLIENT_ID (--google-client-id) and BRIDGE_GOOGLE_CLIENT_SECRET (--google-client-secret) are required.'
+      'Incomplete Google OAuth configuration: BRIDGE_GOOGLE_CLIENT_ID (--google-client-id) is required when BRIDGE_GOOGLE_CLIENT_SECRET is set.'
     );
   }
 
   let googleOAuth: GoogleOAuthConfig | undefined;
-  if (googleClientId && googleClientSecret) {
+  if (googleClientId) {
     const rawAdminEmails =
       parseListString(flagString(flags, 'admin-emails')) ??
+      parseListString(flagString(flags, 'admin-email')) ??
       parseListString(env.BRIDGE_ADMIN_EMAILS) ??
+      parseListString(env.BRIDGE_ADMIN_EMAIL) ??
       fileCfg.googleOAuth?.adminEmails ??
       fileCfg.adminEmails;
     const normalizedAdminEmails = normalizeEmailList(rawAdminEmails);
@@ -584,7 +586,7 @@ export async function resolveBridgeServiceConfig(options: {
 
     googleOAuth = {
       clientId: googleClientId,
-      clientSecret: googleClientSecret,
+      ...(googleClientSecret ? { clientSecret: googleClientSecret } : {}),
       ...(redirectUri ? { redirectUri } : {}),
       adminEmails,
       ...(allowedEmails.length > 0 ? { allowedEmails } : {}),

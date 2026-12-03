@@ -103,7 +103,7 @@ class MinimalCdpClient {
     });
   }
 
-  public static async launch(url: string): Promise<MinimalCdpClient> {
+  public static async launch(url: string, initScript?: string): Promise<MinimalCdpClient> {
     const chromeBin = findChromiumBinary();
     if (!chromeBin) {
       throw new Error('No Chrome/Chromium binary available.');
@@ -213,6 +213,9 @@ class MinimalCdpClient {
     await client.send('Page.enable');
     await client.send('Runtime.enable');
     await client.send('Network.enable');
+    if (initScript) {
+      await client.send('Page.addScriptToEvaluateOnNewDocument', { source: initScript });
+    }
     await client.send('Page.navigate', { url });
     return client;
   }
@@ -972,4 +975,359 @@ describeBrowser('Real Headless Chromium Browser E2E — Category Maintenance, Mo
     );
     expect(forbiddenReads).toEqual([]);
   }, 40_000);
+
+  it('completes Client-ID-only GIS Google login (no clientSecret), Settings Maintenance CRUD (Users/Tenants/Categories), and Persistent Archived stream hiding & restore', async () => {
+    // 1. Local mock RSA-2048 JWKS + GIS credential signer (no clientSecret!)
+    const { publicKey, privateKey } = crypto.generateKeyPairSync('rsa', { modulusLength: 2048 });
+    const jwk = publicKey.export({ format: 'jwk' }) as Record<string, unknown>;
+    const kid = 'e2e-gis-key-1';
+    const clientId = 'gis-e2e-client.apps.googleusercontent.com';
+
+    const signGisJwt = (nonce: string) => {
+      const now = Math.floor(Date.now() / 1000);
+      const hdr = Buffer.from(JSON.stringify({ alg: 'RS256', typ: 'JWT', kid })).toString('base64url');
+      const pay = Buffer.from(
+        JSON.stringify({
+          iss: 'https://accounts.google.com',
+          aud: clientId,
+          azp: clientId,
+          sub: 'gis-sub-onimurasame',
+          email: 'onimurasame@gmail.com',
+          email_verified: true,
+          name: 'Oni Murasame',
+          ...(nonce ? { nonce } : {}),
+          iat: now,
+          exp: now + 3600
+        })
+      ).toString('base64url');
+      const sig = crypto.sign('RSA-SHA256', Buffer.from(`${hdr}.${pay}`, 'ascii'), privateKey).toString('base64url');
+      return `${hdr}.${pay}.${sig}`;
+    };
+
+    const mockJwks = http.createServer((req, res) => {
+      const u = new URL(req.url ?? '/', 'http://127.0.0.1');
+      if (u.pathname === '/jwks') {
+        res.statusCode = 200;
+        res.setHeader('Content-Type', 'application/json');
+        res.end(JSON.stringify({ keys: [{ ...jwk, kid, alg: 'RS256', use: 'sig' }] }));
+        return;
+      }
+      if (u.pathname === '/sign-gis') {
+        res.statusCode = 200;
+        res.setHeader('Access-Control-Allow-Origin', '*');
+        res.setHeader('Content-Type', 'application/json');
+        res.end(JSON.stringify({ credential: signGisJwt(u.searchParams.get('nonce') ?? '') }));
+        return;
+      }
+      res.statusCode = 404;
+      res.end();
+    });
+    activeMockServers.push(mockJwks);
+    await new Promise<void>((resolve) => mockJwks.listen(0, '127.0.0.1', () => resolve()));
+    const mockUrl = `http://127.0.0.1:${(mockJwks.address() as AddressInfo).port}`;
+
+    // 2. Start Bridge in simplest Client-ID-only GIS mode (NO clientSecret!)
+    const dataDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'n1-bridge-e2e-gis-'));
+    tempDirs.push(dataDir);
+    const engine = new BridgeEngine({ dataDir, sse: { heartbeatMs: 60_000 } });
+    const server = new BridgeHttpServer({
+      engine,
+      host: '127.0.0.1',
+      port: 0,
+      auth: {
+        adminToken: 'seed-gis-token',
+        allowDevHeaderAuth: false,
+        googleOAuth: {
+          clientId,
+          jwksEndpoint: `${mockUrl}/jwks`
+        }
+      }
+    });
+    activeServers.push(server);
+    const { url } = await server.listen();
+
+    // Seed one tenant + active category + two streams
+    const seedHdr = { 'Content-Type': 'application/json', Authorization: 'Bearer seed-gis-token' };
+    const ten = ((await (
+      await fetch(`${url}/api/v1/tenants`, {
+        method: 'POST',
+        headers: seedHdr,
+        body: JSON.stringify({ slug: 'studio-hq', name: 'Studio HQ' })
+      })
+    ).json()) as { tenant: { tenantId: string } }).tenant;
+    const grp = ((await (
+      await fetch(`${url}/api/v1/tenants/${ten.tenantId}/groups`, {
+        method: 'POST',
+        headers: seedHdr,
+        body: JSON.stringify({ slug: 'active-apps', name: 'Active Apps' })
+      })
+    ).json()) as { group: { groupId: string } }).group;
+    const repoActive = ((await (
+      await fetch(`${url}/api/v1/groups/${grp.groupId}/repos`, {
+        method: 'POST',
+        headers: seedHdr,
+        body: JSON.stringify({ slug: 'live-api', name: 'live-api' })
+      })
+    ).json()) as { repo: { repoId: string } }).repo;
+    const repoRetire = ((await (
+      await fetch(`${url}/api/v1/groups/${grp.groupId}/repos`, {
+        method: 'POST',
+        headers: seedHdr,
+        body: JSON.stringify({ slug: 'legacy-app', name: 'legacy-app' })
+      })
+    ).json()) as { repo: { repoId: string } }).repo;
+
+    // 3. Inject offline mock Google Identity Services SDK before page load
+    const gisMockInitScript = `
+      window.__mockGisConfig = null;
+      window.google = {
+        accounts: {
+          id: {
+            initialize(cfg) {
+              window.__mockGisConfig = cfg;
+            },
+            renderButton(el) {
+              const btn = document.createElement('button');
+              btn.type = 'button';
+              btn.className = 'mock-gis-btn';
+              btn.textContent = 'Sign in with Google (GIS)';
+              btn.addEventListener('click', async () => {
+                const nonce = window.__mockGisConfig?.nonce || '';
+                const r = await fetch(${JSON.stringify(mockUrl)} + '/sign-gis?nonce=' + encodeURIComponent(nonce));
+                const data = await r.json();
+                window.__mockGisConfig?.callback?.({ credential: data.credential });
+              });
+              el.appendChild(btn);
+            },
+            prompt() {}
+          }
+        }
+      };
+    `;
+
+    const browser = await MinimalCdpClient.launch(url, gisMockInitScript);
+
+    // Unauthenticated GIS banner renders the Google Sign-In button inside #gis-banner-btn-slot
+    await browser.waitForCondition(
+      `document.querySelector('#gis-banner-btn-slot .mock-gis-btn') !== null`,
+      10_000,
+      'GIS button rendered in auth banner'
+    );
+
+    // Click GIS button -> posts RS256 ID token to /api/v1/auth/google/id-token -> LIVE SSE as Admin!
+    await browser.eval(`document.querySelector('#gis-banner-btn-slot .mock-gis-btn').click()`);
+    await browser.waitForCondition(
+      `document.getElementById('auth-user-chip')?.hidden === false && document.getElementById('settings-btn')?.hidden === false && document.querySelector('.stream-entry[data-repo-id="${repoRetire.repoId}"]') !== null`,
+      12_000,
+      'signed in via Client-ID-only GIS as admin and hydrated streams'
+    );
+
+    // 4. Open Settings -> Maintenance and test Users CRUD (Add -> Edit -> Delete)
+    await browser.eval(`document.getElementById('settings-btn').click()`);
+    await browser.waitForCondition(
+      `document.getElementById('settings-dialog')?.open === true && document.getElementById('settings-add-user-form') !== null`,
+      5000,
+      'Settings Maintenance modal opened on Users tab'
+    );
+
+    // Add user Alice Dev
+    await browser.eval(`(() => {
+      const f = document.getElementById('settings-add-user-form');
+      f.querySelector('input[name="displayName"]').value = 'Alice Dev';
+      f.querySelector('input[name="email"]').value = 'alice@example.com';
+      f.querySelector('input[name="isAdmin"]').checked = true;
+      f.querySelector('button[type="submit"]').click();
+    })()`);
+    await browser.waitForCondition(
+      `document.querySelector('.settings-row[data-principal-id="user:alice@example.com"]') !== null`,
+      8000,
+      'Alice Dev added live via SSE in Settings -> Users'
+    );
+
+    // Edit Alice Dev -> Alice Lead
+    await browser.eval(`document.querySelector('.settings-row[data-principal-id="user:alice@example.com"] [data-edit-btn]').click()`);
+    await browser.waitForCondition(
+      `document.querySelector('form[data-edit-user="user:alice@example.com"]') !== null`,
+      5000,
+      'Alice inline edit form open'
+    );
+    await browser.eval(`(() => {
+      const f = document.querySelector('form[data-edit-user="user:alice@example.com"]');
+      f.querySelector('input[name="displayName"]').value = 'Alice Lead';
+      f.querySelector('button[type="submit"]').click();
+    })()`);
+    await browser.waitForCondition(
+      `document.querySelector('.settings-row[data-principal-id="user:alice@example.com"]')?.textContent?.includes('Alice Lead') === true`,
+      8000,
+      'Alice updated live to Alice Lead'
+    );
+
+    // Delete Alice Lead
+    await browser.eval(`document.querySelector('.settings-row[data-principal-id="user:alice@example.com"] [data-delete-btn]').click()`);
+    await browser.waitForCondition(
+      `document.querySelector('.settings-row[data-principal-id="user:alice@example.com"]') === null`,
+      8000,
+      'Alice deleted live from Settings -> Users'
+    );
+
+    // 5. Settings -> Tenants tab CRUD (Add -> Edit -> verify persistent Archived category -> Delete)
+    await browser.eval(`document.getElementById('settings-tab-tenants').click()`);
+    await browser.waitForCondition(
+      `document.getElementById('settings-add-tenant-form') !== null`,
+      5000,
+      'Settings Tenants tab active'
+    );
+    await browser.eval(`(() => {
+      const f = document.getElementById('settings-add-tenant-form');
+      const n = f.querySelector('input[name="name"]');
+      n.value = 'Ops Hub';
+      n.dispatchEvent(new Event('input', { bubbles: true }));
+      f.querySelector('button[type="submit"]').click();
+    })()`);
+    await browser.waitForCondition(
+      `Array.from(document.querySelectorAll('#settings-tenants-list .settings-row')).some(r => r.textContent.includes('Ops Hub'))`,
+      8000,
+      'Ops Hub tenant created live'
+    );
+    await browser.eval(`(() => {
+      const row = Array.from(document.querySelectorAll('#settings-tenants-list .settings-row')).find(r => r.textContent.includes('Ops Hub'));
+      row.querySelector('[data-edit-btn]').click();
+    })()`);
+    await browser.waitForCondition(`document.querySelector('form[data-edit-tenant]') !== null`, 5000, 'Tenant inline edit open');
+    await browser.eval(`(() => {
+      const f = document.querySelector('form[data-edit-tenant]');
+      f.querySelector('input[name="name"]').value = 'Ops Hub Pro';
+      f.querySelector('button[type="submit"]').click();
+    })()`);
+    await browser.waitForCondition(
+      `Array.from(document.querySelectorAll('#settings-tenants-list .settings-row')).some(r => r.textContent.includes('Ops Hub Pro'))`,
+      8000,
+      'Tenant updated live to Ops Hub Pro'
+    );
+
+    // 6. Settings -> Categories tab: verify persistent Archived has NO delete button, and Add/Edit/Delete a custom category
+    await browser.eval(`document.getElementById('settings-tab-categories').click()`);
+    await browser.waitForCondition(
+      `document.getElementById('settings-add-category-form') !== null`,
+      5000,
+      'Settings Categories tab active'
+    );
+
+    const archivedProtection = await browser.eval<{
+      archivedRowsCount: number;
+      anyDeleteOnArchived: boolean;
+      anyEditOnArchived: boolean;
+    }>(`(() => {
+      const rows = Array.from(document.querySelectorAll('#settings-categories-list .settings-row.is-system-archived'));
+      return {
+        archivedRowsCount: rows.length,
+        anyDeleteOnArchived: rows.some(r => r.querySelector('[data-delete-btn]') !== null),
+        anyEditOnArchived: rows.some(r => r.querySelector('[data-edit-btn]') !== null)
+      };
+    })()`);
+    expect(archivedProtection.archivedRowsCount).toBe(2); // Studio HQ + Ops Hub Pro each have persistent Archived
+    expect(archivedProtection.anyDeleteOnArchived).toBe(false);
+    expect(archivedProtection.anyEditOnArchived).toBe(false);
+
+    // Add -> Edit -> Delete a custom category in Settings -> Categories
+    await browser.eval(`(() => {
+      const f = document.getElementById('settings-add-category-form');
+      const n = f.querySelector('input[name="name"]');
+      n.value = 'Temp Services';
+      n.dispatchEvent(new Event('input', { bubbles: true }));
+      f.querySelector('button[type="submit"]').click();
+    })()`);
+    await browser.waitForCondition(
+      `Array.from(document.querySelectorAll('#settings-categories-list .settings-row')).some(r => r.textContent.includes('Temp Services'))`,
+      8000,
+      'Temp Services category added'
+    );
+    await browser.eval(`(() => {
+      const row = Array.from(document.querySelectorAll('#settings-categories-list .settings-row')).find(r => r.textContent.includes('Temp Services'));
+      row.querySelector('[data-edit-btn]').click();
+    })()`);
+    await browser.waitForCondition(`document.querySelector('form[data-edit-category]') !== null`, 5000, 'Category inline edit open');
+    await browser.eval(`(() => {
+      const f = document.querySelector('form[data-edit-category]');
+      f.querySelector('input[name="name"]').value = 'Temp Renamed';
+      f.querySelector('button[type="submit"]').click();
+    })()`);
+    await browser.waitForCondition(
+      `Array.from(document.querySelectorAll('#settings-categories-list .settings-row')).some(r => r.textContent.includes('Temp Renamed'))`,
+      8000,
+      'Category renamed live'
+    );
+    await browser.eval(`(() => {
+      const row = Array.from(document.querySelectorAll('#settings-categories-list .settings-row')).find(r => r.textContent.includes('Temp Renamed'));
+      row.querySelector('[data-delete-btn]').click();
+    })()`);
+    await browser.waitForCondition(
+      `!Array.from(document.querySelectorAll('#settings-categories-list .settings-row')).some(r => r.textContent.includes('Temp Renamed'))`,
+      8000,
+      'Category deleted live'
+    );
+
+    // Delete Ops Hub Pro tenant cleanly from Settings -> Tenants
+    await browser.eval(`document.getElementById('settings-tab-tenants').click()`);
+    await browser.waitForCondition(`document.getElementById('settings-tenants-list') !== null`, 5000, 'Back on Tenants tab');
+    await browser.eval(`(() => {
+      const row = Array.from(document.querySelectorAll('#settings-tenants-list .settings-row')).find(r => r.textContent.includes('Ops Hub Pro'));
+      row.querySelector('[data-delete-btn]').click();
+    })()`);
+    await browser.waitForCondition(
+      `!Array.from(document.querySelectorAll('#settings-tenants-list .settings-row')).some(r => r.textContent.includes('Ops Hub Pro'))`,
+      8000,
+      'Ops Hub Pro tenant deleted live'
+    );
+
+    // Close Settings dialog
+    await browser.eval(`document.getElementById('settings-close-btn').click()`);
+    await browser.waitForCondition(`document.getElementById('settings-dialog')?.open === false`, 3000, 'Settings dialog closed');
+
+    // 7. Persistent 'Archived' Category workflow: Archive legacy-app -> hides from active dashboard -> toggle Archived (1) -> Restore!
+    await browser.eval(
+      `document.querySelector('.stream-entry[data-repo-id="${repoRetire.repoId}"] [data-ref="archiveBtn"]').click()`
+    );
+    await browser.waitForCondition(
+      `document.querySelector('.stream-entry[data-repo-id="${repoRetire.repoId}"]') === null && document.getElementById('archived-count-badge')?.textContent?.trim() === '1' && document.querySelector('.stream-entry[data-repo-id="${repoActive.repoId}"]') !== null`,
+      8000,
+      'legacy-app hidden in persistent Archived category and Archived badge incremented to 1'
+    );
+
+    // Toggle Archived (1) pill -> reveals persistent Archived band containing legacy-app
+    await browser.eval(`document.getElementById('toggle-archived-btn').click()`);
+    await browser.waitForCondition(
+      `document.querySelector('.group-band.is-system-archived') !== null && document.querySelector('.group-band.is-system-archived .stream-entry[data-repo-id="${repoRetire.repoId}"]') !== null`,
+      5000,
+      'persistent Archived category band and hidden legacy-app revealed'
+    );
+
+    // Restore legacy-app back to Active Apps via Move/Restore glyph
+    await browser.eval(
+      `document.querySelector('.stream-entry[data-repo-id="${repoRetire.repoId}"] [data-ref="moveBtn"]').click()`
+    );
+    await browser.waitForCondition(
+      `document.querySelector('.stream-entry[data-repo-id="${repoRetire.repoId}"] .move-cat-bar') !== null`,
+      5000,
+      'Restore bar opened on archived stream'
+    );
+    await browser.eval(`(() => {
+      const form = document.querySelector('.stream-entry[data-repo-id="${repoRetire.repoId}"] .move-cat-bar');
+      form.querySelector('select[name="targetGroupId"]').value = '${grp.groupId}';
+      form.querySelector('button[type="submit"]').click();
+    })()`);
+    await browser.waitForCondition(
+      `document.getElementById('archived-count-badge')?.textContent?.trim() === '0' && document.querySelector('.group-band:not(.is-system-archived) .stream-entry[data-repo-id="${repoRetire.repoId}"]') !== null`,
+      8000,
+      'legacy-app restored back to Active Apps category'
+    );
+
+    expect(browser.pageErrors).toEqual([]);
+    const forbiddenReads = browser.networkRequests.filter(
+      (r) =>
+        r.method === 'GET' &&
+        /\/api\/v1\/(aggregations|repos|events|tenants|groups|principals|users)/.test(r.url)
+    );
+    expect(forbiddenReads).toEqual([]);
+  }, 45_000);
 });

@@ -14,21 +14,94 @@ LOG_DIR="${LOG_DIR:-/var/log/numberone-bridge}"
 BRIDGE_HOST="${BRIDGE_HOST:-0.0.0.0}"
 BRIDGE_PORT="${BRIDGE_PORT:-8080}"
 BRIDGE_ADMIN_TOKEN="${BRIDGE_ADMIN_TOKEN:-}"
+BRIDGE_ADMIN_EMAIL="${BRIDGE_ADMIN_EMAIL:-}"
+BRIDGE_ADMIN_EMAILS="${BRIDGE_ADMIN_EMAILS:-}"
 BRIDGE_GOOGLE_CLIENT_ID="${BRIDGE_GOOGLE_CLIENT_ID:-}"
 BRIDGE_GOOGLE_CLIENT_SECRET="${BRIDGE_GOOGLE_CLIENT_SECRET:-}"
 BRIDGE_GOOGLE_REDIRECT_URI="${BRIDGE_GOOGLE_REDIRECT_URI:-}"
-BRIDGE_ADMIN_EMAILS="${BRIDGE_ADMIN_EMAILS:-onimurasame@gmail.com}"
 BRIDGE_GOOGLE_ALLOWED_EMAILS="${BRIDGE_GOOGLE_ALLOWED_EMAILS:-}"
 BRIDGE_GOOGLE_ALLOWED_DOMAINS="${BRIDGE_GOOGLE_ALLOWED_DOMAINS:-}"
 BRIDGE_GOOGLE_ALLOW_ANY_EMAIL="${BRIDGE_GOOGLE_ALLOW_ANY_EMAIL:-false}"
 BRIDGE_OAUTH_SESSION_SECRET="${BRIDGE_OAUTH_SESSION_SECRET:-}"
 ENABLE_DEMO="${ENABLE_DEMO:-false}"
 
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --admin-email)
+      BRIDGE_ADMIN_EMAIL="${2:-}"
+      shift 2
+      ;;
+    --admin-emails)
+      BRIDGE_ADMIN_EMAILS="${2:-}"
+      shift 2
+      ;;
+    --google-client-id)
+      BRIDGE_GOOGLE_CLIENT_ID="${2:-}"
+      shift 2
+      ;;
+    --google-client-secret)
+      BRIDGE_GOOGLE_CLIENT_SECRET="${2:-}"
+      shift 2
+      ;;
+    *)
+      shift
+      ;;
+  esac
+done
+
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
+ENV_FILE="${CONF_DIR}/bridge.env"
+
+# ---- STEP 1 (REQUIRED): Admin Google Email ----
+# Must be configured first so the administrator can immediately sign in with Google OAuth
+# and manage Users, Tenants, and Categories in Settings -> Maintenance.
+EFFECTIVE_ADMIN_EMAILS="${BRIDGE_ADMIN_EMAILS:-${BRIDGE_ADMIN_EMAIL}}"
+if [[ -z "${EFFECTIVE_ADMIN_EMAILS}" && -f "${ENV_FILE}" ]]; then
+  EXISTING_ADMINS="$(grep -E '^BRIDGE_ADMIN_EMAILS=' "${ENV_FILE}" 2>/dev/null | head -n 1 | cut -d= -f2- || true)"
+  EFFECTIVE_ADMIN_EMAILS="${EXISTING_ADMINS}"
+fi
+
+if [[ -z "${EFFECTIVE_ADMIN_EMAILS}" ]]; then
+  if [[ -t 0 ]]; then
+    echo "=== Step 1 (Required): Administrator Google Email ==="
+    read -r -p "Enter Admin Google email [onimurasame@gmail.com]: " INPUT_ADMIN_EMAIL
+    EFFECTIVE_ADMIN_EMAILS="${INPUT_ADMIN_EMAIL:-onimurasame@gmail.com}"
+  else
+    echo "Error (Step 1): BRIDGE_ADMIN_EMAIL (or --admin-email / BRIDGE_ADMIN_EMAILS) is required as the first step of installation (e.g. BRIDGE_ADMIN_EMAIL=onimurasame@gmail.com)." >&2
+    exit 1
+  fi
+fi
+
+# Validate every configured admin email address
+IFS=',; ' read -r -a ADMIN_EMAIL_ARRAY <<< "${EFFECTIVE_ADMIN_EMAILS}"
+VALIDATED_ADMINS=()
+for raw_email in "${ADMIN_EMAIL_ARRAY[@]}"; do
+  trimmed_email="$(echo "${raw_email}" | tr '[:upper:]' '[:lower:]' | xargs)"
+  [[ -z "${trimmed_email}" ]] && continue
+  if [[ ! "${trimmed_email}" =~ ^[^[:space:]@]+@[^[:space:]@]+\.[^[:space:]@]+$ ]]; then
+    echo "Error (Step 1): Invalid admin email address '${trimmed_email}'." >&2
+    exit 1
+  fi
+  VALIDATED_ADMINS+=("${trimmed_email}")
+done
+
+if [[ "${#VALIDATED_ADMINS[@]}" -eq 0 ]]; then
+  echo "Error (Step 1): At least one valid admin email address is required (e.g. onimurasame@gmail.com)." >&2
+  exit 1
+fi
+BRIDGE_ADMIN_EMAILS="$(IFS=,; echo "${VALIDATED_ADMINS[*]}")"
+echo "[n1-bridge] Step 1 complete — Admin email(s): ${BRIDGE_ADMIN_EMAILS}"
+
+# ---- STEP 2 (Simplest Google OAuth — Client ID only, no secret required) ----
+if [[ -z "${BRIDGE_GOOGLE_CLIENT_ID}" && ! -f "${ENV_FILE}" && -t 0 ]]; then
+  echo "=== Step 2: Google OAuth Web Client ID (no Client Secret required) ==="
+  read -r -p "Enter Google OAuth Client ID (or press Enter to configure later in ${ENV_FILE}): " INPUT_CLIENT_ID
+  BRIDGE_GOOGLE_CLIENT_ID="${INPUT_CLIENT_ID:-}"
+fi
 
 if [[ "${EUID}" -ne 0 ]]; then
-  echo "Error: run install-linux-service.sh as root (e.g. sudo ./deploy/linux/install-linux-service.sh)." >&2
+  echo "Error: run install-linux-service.sh as root (e.g. sudo BRIDGE_ADMIN_EMAIL=onimurasame@gmail.com ./deploy/linux/install-linux-service.sh)." >&2
   exit 1
 fi
 
@@ -83,7 +156,6 @@ ln -sf "${INSTALL_DIR}/dist/cli.js" /usr/local/bin/n1-bridge
 ln -sf "${INSTALL_DIR}/dist/cli.js" /usr/local/bin/numberone-bridge
 ln -sf "${INSTALL_DIR}/dist/viewer/cli.js" /usr/local/bin/bridge-main-viewer
 
-ENV_FILE="${CONF_DIR}/bridge.env"
 if [[ ! -f "${ENV_FILE}" ]]; then
   if [[ -z "${BRIDGE_ADMIN_TOKEN}" && "${ENABLE_DEMO}" != "true" ]]; then
     BRIDGE_ADMIN_TOKEN="n1b_admin_$("${NODE_BIN}" -e "console.log(require('node:crypto').randomBytes(24).toString('hex'))")"
@@ -100,10 +172,12 @@ BRIDGE_TRUST_PROXY=true
 BRIDGE_LOG_FORMAT=json
 BRIDGE_SHUTDOWN_DRAIN_MS=2000
 BRIDGE_ADMIN_TOKEN=${BRIDGE_ADMIN_TOKEN}
+# Required Step 1 Admin Google email(s)
+BRIDGE_ADMIN_EMAILS=${BRIDGE_ADMIN_EMAILS}
+# Simplest Google OAuth: set BRIDGE_GOOGLE_CLIENT_ID only (no Client Secret needed!)
 BRIDGE_GOOGLE_CLIENT_ID=${BRIDGE_GOOGLE_CLIENT_ID}
 BRIDGE_GOOGLE_CLIENT_SECRET=${BRIDGE_GOOGLE_CLIENT_SECRET}
 BRIDGE_GOOGLE_REDIRECT_URI=${BRIDGE_GOOGLE_REDIRECT_URI}
-BRIDGE_ADMIN_EMAILS=${BRIDGE_ADMIN_EMAILS}
 BRIDGE_GOOGLE_ALLOWED_EMAILS=${BRIDGE_GOOGLE_ALLOWED_EMAILS}
 BRIDGE_GOOGLE_ALLOWED_DOMAINS=${BRIDGE_GOOGLE_ALLOWED_DOMAINS}
 BRIDGE_GOOGLE_ALLOW_ANY_EMAIL=${BRIDGE_GOOGLE_ALLOW_ANY_EMAIL}

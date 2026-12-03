@@ -8,7 +8,9 @@ import {
   verify as cryptoVerify,
   type KeyObject
 } from 'node:crypto';
+import fsp from 'node:fs/promises';
 import type { IncomingMessage } from 'node:http';
+import path from 'node:path';
 import { AuthenticatedPrincipal } from '../core/types.js';
 import { BridgeError } from '../domain/commands.js';
 import type { BridgeProjection } from '../projections/bridge-projection.js';
@@ -35,10 +37,12 @@ const JWKS_FORCE_REFRESH_COOLDOWN_MS = 30_000;
 const MAX_REVOKED_SESSIONS = 10_000;
 
 export type CookieSecureMode = 'auto' | 'true' | 'false';
+export type GoogleOAuthMode = 'gis' | 'oauth_code';
 
 export interface GoogleOAuthConfig {
   clientId: string;
-  clientSecret: string;
+  /** Optional Client Secret. When omitted, Bridge runs in simplest Client-ID-only Google Identity Services (GIS) mode. */
+  clientSecret?: string;
   redirectUri?: string;
   /** Admin emails granted `isSystemAdmin: true`. Defaults to `['onimurasame@gmail.com']`. */
   adminEmails?: string[];
@@ -48,7 +52,7 @@ export interface GoogleOAuthConfig {
   allowedDomains?: string[];
   /** Allow any verified Google account to sign in as a standard RBAC-scoped principal (default: false). */
   allowAnyEmail?: boolean;
-  /** Optional explicit HMAC session signing secret. If omitted, derived via HKDF-SHA256 from clientSecret. */
+  /** Optional explicit HMAC session signing secret. If omitted, derived via HKDF from clientSecret or persisted 256-bit key in dataDir. */
   sessionSecret?: string;
   /** Session cookie lifetime in seconds (default: 604800 = 7 days). */
   sessionTtlSeconds?: number;
@@ -363,7 +367,8 @@ export function assertCookieCsrfSafe(
  */
 export class GoogleOAuthManager {
   public readonly clientId: string;
-  private readonly clientSecret: string;
+  private readonly clientSecret?: string;
+  public readonly mode: GoogleOAuthMode;
   public readonly redirectUri?: string;
   public readonly adminEmails: ReadonlySet<string>;
   public readonly allowedEmails: ReadonlySet<string>;
@@ -376,22 +381,24 @@ export class GoogleOAuthManager {
   private readonly tokenEndpoint: string;
   private readonly jwksEndpoint: string;
   private readonly allowedIssuers: ReadonlySet<string>;
+  private readonly hasExplicitSecretSource: boolean;
 
-  private readonly sessionKey: Buffer;
-  private readonly txKey: Buffer;
+  private sessionKey: Buffer;
+  private txKey: Buffer;
 
   private jwksCache: CachedJwks | null = null;
   private readonly revokedSessionIds = new Map<string, number>(); // sid -> expSec
 
   constructor(config: GoogleOAuthConfig) {
     const clientId = config.clientId?.trim();
-    const clientSecret = config.clientSecret?.trim();
-    if (!clientId || !clientSecret) {
-      throw new Error('GoogleOAuthManager requires both non-empty clientId and clientSecret.');
+    const clientSecret = config.clientSecret?.trim() || undefined;
+    if (!clientId) {
+      throw new Error('GoogleOAuthManager requires a non-empty clientId.');
     }
 
     this.clientId = clientId;
     this.clientSecret = clientSecret;
+    this.mode = clientSecret ? 'oauth_code' : 'gis';
     this.redirectUri = config.redirectUri?.trim() || undefined;
 
     const normalizedAdmins = normalizeEmailList(
@@ -418,14 +425,84 @@ export class GoogleOAuthManager {
     this.jwksEndpoint = config.jwksEndpoint ?? DEFAULT_GOOGLE_JWKS_URL;
     this.allowedIssuers = new Set(config.allowedIssuers ?? [...DEFAULT_GOOGLE_ISSUERS]);
 
-    const ikm = Buffer.from(config.sessionSecret?.trim() || this.clientSecret, 'utf8');
-    const salt = Buffer.from(`n1-bridge-oauth:${this.clientId}`, 'utf8');
-    this.sessionKey = Buffer.from(hkdfSync('sha256', ikm, salt, 'numberone-bridge:oauth-session:v1', 32));
-    this.txKey = Buffer.from(hkdfSync('sha256', ikm, salt, 'numberone-bridge:oauth-tx:v1', 32));
+    const explicitIkm = config.sessionSecret?.trim() || this.clientSecret;
+    this.hasExplicitSecretSource = Boolean(explicitIkm);
+    const ikm = explicitIkm ? Buffer.from(explicitIkm, 'utf8') : randomBytes(32);
+    const { sessionKey, txKey } = this.deriveKeys(ikm);
+    this.sessionKey = sessionKey;
+    this.txKey = txKey;
   }
 
-  public isAdminEmail(email: string): boolean {
-    return this.adminEmails.has(normalizeEmail(email));
+  private deriveKeys(ikm: Buffer): { sessionKey: Buffer; txKey: Buffer } {
+    const salt = Buffer.from(`n1-bridge-oauth:${this.clientId}`, 'utf8');
+    return {
+      sessionKey: Buffer.from(hkdfSync('sha256', ikm, salt, 'numberone-bridge:oauth-session:v1', 32)),
+      txKey: Buffer.from(hkdfSync('sha256', ikm, salt, 'numberone-bridge:oauth-tx:v1', 32))
+    };
+  }
+
+  /**
+   * For Client-ID-only GIS mode (when neither `sessionSecret` nor `clientSecret` was provided),
+   * persists a cryptographically random 256-bit secret key in `<dataDir>/.oauth-session.key`
+   * (mode 0600, 100% async) so sessions survive restarts without ever deriving keys from public clientId.
+   */
+  public async ensureSessionKey(dataDir: string): Promise<void> {
+    if (this.hasExplicitSecretSource || !dataDir) return;
+    const keyPath = path.join(path.resolve(dataDir), '.oauth-session.key');
+    await fsp.mkdir(path.dirname(keyPath), { recursive: true });
+    let secretHex: string | null = null;
+    try {
+      const existing = (await fsp.readFile(keyPath, 'utf8')).trim();
+      if (/^[0-9a-f]{64,}$/i.test(existing)) {
+        secretHex = existing;
+      }
+    } catch {
+      // Key file not created yet
+    }
+    if (!secretHex) {
+      const fresh = randomBytes(32).toString('hex');
+      try {
+        await fsp.writeFile(keyPath, `${fresh}\n`, { encoding: 'utf8', mode: 0o600, flag: 'wx' });
+        secretHex = fresh;
+      } catch {
+        // Concurrent creator wrote the key first; read it
+        try {
+          const raceExisting = (await fsp.readFile(keyPath, 'utf8')).trim();
+          secretHex = /^[0-9a-f]{64,}$/i.test(raceExisting) ? raceExisting : fresh;
+        } catch {
+          secretHex = fresh;
+        }
+      }
+    }
+    const { sessionKey, txKey } = this.deriveKeys(Buffer.from(secretHex, 'hex'));
+    this.sessionKey = sessionKey;
+    this.txKey = txKey;
+  }
+
+  public hasRedirectFlow(): boolean {
+    return Boolean(this.clientSecret);
+  }
+
+  public isAdminEmail(email: string, projection?: BridgeProjection): boolean {
+    const normalized = normalizeEmail(email);
+    if (this.adminEmails.has(normalized)) return true;
+    if (projection) {
+      const byId = projection.principals[emailToPrincipalId(normalized)];
+      if (byId && byId.status !== 'deleted' && byId.isAdmin === true) {
+        return true;
+      }
+      for (const principal of Object.values(projection.principals)) {
+        if (
+          principal.status !== 'deleted' &&
+          principal.isAdmin === true &&
+          principal.email &&
+          normalizeEmail(principal.email) === normalized
+        ) {
+          return true;
+        }
+      }
+    }
+    return false;
   }
 
   public isEmailAuthorized(
@@ -436,6 +513,13 @@ export class GoogleOAuthManager {
     const normalized = normalizeEmail(email);
     if (!normalized || !normalized.includes('@')) return false;
     if (this.adminEmails.has(normalized)) return true;
+
+    // If explicitly deleted in Settings Maintenance, deny access immediately
+    if (projection) {
+      const direct = projection.principals[emailToPrincipalId(normalized)];
+      if (direct?.status === 'deleted') return false;
+    }
+
     if (this.allowAnyEmail) return true;
     if (this.allowedEmails.has(normalized)) return true;
 
@@ -454,7 +538,11 @@ export class GoogleOAuthManager {
 
     if (projection) {
       for (const principal of Object.values(projection.principals)) {
-        if (principal.email && normalizeEmail(principal.email) === normalized) {
+        if (
+          principal.status !== 'deleted' &&
+          principal.email &&
+          normalizeEmail(principal.email) === normalized
+        ) {
           return true;
         }
       }
@@ -474,12 +562,46 @@ export class GoogleOAuthManager {
     return `${requestOrigin}${basePath}/api/v1/auth/google/callback`;
   }
 
+  public createNonceCookie(options: {
+    basePath: string;
+    isHttps: boolean;
+  }): { nonce: string; setCookieHeader: string } {
+    const nonce = randomBytes(32).toString('base64url');
+    const tx: OAuthTxPayload = {
+      v: 1,
+      state: 'gis',
+      nonce,
+      codeVerifier: 'gis',
+      returnTo: options.basePath ? `${options.basePath}/` : '/',
+      redirectUri: '',
+      exp: Math.floor(Date.now() / 1000) + OAUTH_TX_TTL_SECONDS
+    };
+    const signedTx = this.signToken(tx, this.txKey);
+    const setCookieHeader = serializeCookie({
+      name: OAUTH_TX_COOKIE_NAME,
+      value: signedTx,
+      path: options.basePath || '/',
+      maxAgeSeconds: OAUTH_TX_TTL_SECONDS,
+      secure: this.resolveCookieSecure(options.isHttps),
+      sameSite: 'Lax',
+      httpOnly: true
+    });
+    return { nonce, setCookieHeader };
+  }
+
   public createLoginTransaction(options: {
     requestOrigin: string;
     basePath: string;
     returnTo?: string | null;
     isHttps: boolean;
   }): { authorizationUrl: string; setCookieHeader: string } {
+    if (!this.clientSecret) {
+      throw new BridgeError(
+        400,
+        'OAUTH_REDIRECT_DISABLED',
+        'Server-side OAuth redirect requires BRIDGE_GOOGLE_CLIENT_SECRET. Use Google Sign-In ID token flow (/api/v1/auth/google/id-token).'
+      );
+    }
     const state = randomBytes(32).toString('base64url');
     const nonce = randomBytes(32).toString('base64url');
     const codeVerifier = randomBytes(32).toString('base64url');
@@ -593,6 +715,13 @@ export class GoogleOAuthManager {
     code: string,
     tx: OAuthTxPayload
   ): Promise<VerifiedGoogleIdentity> {
+    if (!this.clientSecret) {
+      throw new BridgeError(
+        400,
+        'OAUTH_REDIRECT_DISABLED',
+        'Server-side OAuth code exchange requires BRIDGE_GOOGLE_CLIENT_SECRET.'
+      );
+    }
     const form = new URLSearchParams({
       code,
       client_id: this.clientId,
@@ -636,7 +765,7 @@ export class GoogleOAuthManager {
     return this.verifyIdToken(idToken, tx.nonce);
   }
 
-  public async verifyIdToken(idToken: string, expectedNonce: string): Promise<VerifiedGoogleIdentity> {
+  public async verifyIdToken(idToken: string, expectedNonce?: string): Promise<VerifiedGoogleIdentity> {
     const parts = idToken.split('.');
     if (parts.length !== 3) {
       throw new BridgeError(401, 'INVALID_ID_TOKEN', 'Malformed OIDC ID token.');
@@ -696,9 +825,11 @@ export class GoogleOAuthManager {
       throw new BridgeError(401, 'INVALID_ID_TOKEN', 'OIDC ID token is not yet valid.');
     }
 
-    const nonce = typeof claims.nonce === 'string' ? claims.nonce : '';
-    if (!timingSafeStringEquals(nonce, expectedNonce)) {
-      throw new BridgeError(401, 'INVALID_ID_TOKEN', 'OIDC ID token nonce mismatch.');
+    if (expectedNonce !== undefined) {
+      const nonce = typeof claims.nonce === 'string' ? claims.nonce : '';
+      if (!timingSafeStringEquals(nonce, expectedNonce)) {
+        throw new BridgeError(401, 'INVALID_ID_TOKEN', 'OIDC ID token nonce mismatch.');
+      }
     }
 
     const sub = typeof claims.sub === 'string' ? claims.sub.trim() : '';
@@ -732,7 +863,7 @@ export class GoogleOAuthManager {
 
   public createSessionCookie(
     identity: VerifiedGoogleIdentity,
-    options: { basePath: string; isHttps: boolean }
+    options: { basePath: string; isHttps: boolean; projection?: BridgeProjection }
   ): { session: OAuthSessionPayload; actor: AuthenticatedPrincipal; setCookieHeader: string } {
     const nowSec = Math.floor(Date.now() / 1000);
     const principalId = emailToPrincipalId(identity.email);
@@ -764,7 +895,7 @@ export class GoogleOAuthManager {
       displayName: identity.displayName,
       email: identity.email,
       ...(identity.picture ? { picture: identity.picture } : {}),
-      isSystemAdmin: this.isAdminEmail(identity.email),
+      isSystemAdmin: this.isAdminEmail(identity.email, options.projection),
       authMethod: 'google_oauth'
     };
 
@@ -788,12 +919,17 @@ export class GoogleOAuthManager {
       return null;
     }
 
-    const isAdmin = this.isAdminEmail(session.email);
+    const known = projection?.principals[session.principalId];
+    const isBootstrapAdmin = this.adminEmails.has(normalizeEmail(session.email));
+    if (known?.status === 'deleted' && !isBootstrapAdmin) {
+      return null;
+    }
+
+    const isAdmin = this.isAdminEmail(session.email, projection);
     if (!isAdmin && !this.isEmailAuthorized(session.email, undefined, projection)) {
       return null;
     }
 
-    const known = projection?.principals[session.principalId];
     return {
       principalId: session.principalId,
       displayName: known?.displayName ?? session.displayName,

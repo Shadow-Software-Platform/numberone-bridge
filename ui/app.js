@@ -105,7 +105,174 @@ async function sendCommand(apiPath, method, bodyObj = {}) {
   return data;
 }
 
+function getGoogleOAuthMeta() {
+  const tm = typeof transport !== 'undefined' ? transport.getMetrics() : null;
+  const enabled = Boolean(
+    store?.server?.googleOAuthEnabled ||
+      tm?.serverGoogleOAuthEnabled ||
+      viewerConfig.googleOAuthEnabled
+  );
+  const mode =
+    store?.server?.googleOAuthMode ||
+    tm?.serverGoogleOAuthMode ||
+    viewerConfig.googleOAuthMode ||
+    (enabled ? 'oauth_code' : null);
+  const clientId =
+    store?.server?.googleClientId ||
+    tm?.serverGoogleClientId ||
+    viewerConfig.googleClientId ||
+    null;
+  return { enabled, mode, clientId };
+}
+
+let gisScriptPromise = null;
+let gisInitInFlight = null;
+let gisInitializedClientId = null;
+
+function ensureGisScriptLoaded() {
+  if (typeof window !== 'undefined' && window.google?.accounts?.id) {
+    return Promise.resolve(true);
+  }
+  if (gisScriptPromise) return gisScriptPromise;
+  gisScriptPromise = new Promise((resolve) => {
+    const existing = document.querySelector('script[data-n1b-gis="1"]');
+    if (existing) {
+      existing.addEventListener('load', () => resolve(Boolean(window.google?.accounts?.id)), { once: true });
+      existing.addEventListener('error', () => resolve(false), { once: true });
+      return;
+    }
+    const script = document.createElement('script');
+    script.src = 'https://accounts.google.com/gsi/client';
+    script.async = true;
+    script.defer = true;
+    script.dataset.n1bGis = '1';
+    script.onload = () => resolve(Boolean(window.google?.accounts?.id));
+    script.onerror = () => resolve(false);
+    document.head.appendChild(script);
+  });
+  return gisScriptPromise;
+}
+
+async function handleGisCredentialResponse(response) {
+  const credential = typeof response?.credential === 'string' ? response.credential.trim() : '';
+  if (!credential) {
+    store.setAuthError('oauth_failed');
+    return;
+  }
+  const modalFb = $('modal-oauth-feedback');
+  if (modalFb) modalFb.hidden = true;
+  try {
+    await sendCommand('/api/v1/auth/google/id-token', 'POST', { credential });
+    const dlg = $('token-dialog');
+    if (dlg?.open) dlg.close();
+    gisInitializedClientId = null;
+    store.setAuthError(null);
+    renderer.resetCaches();
+    store.resetForPrincipalSwitch();
+    connectActiveSse({ resumeCursor: false });
+  } catch (err) {
+    const msg = err?.message || 'Google sign-in failed.';
+    if (/not authorized|email/i.test(msg)) {
+      store.setAuthError('email_not_allowed');
+    } else {
+      store.setAuthError('oauth_failed');
+    }
+    const bannerMsg = $('auth-banner-msg');
+    if (bannerMsg) bannerMsg.textContent = msg;
+    if (modalFb) {
+      modalFb.hidden = false;
+      modalFb.className = 'cmd-feedback err';
+      modalFb.textContent = msg;
+    }
+  }
+}
+
+async function renderGisButtons({ forceRefresh = false } = {}) {
+  const { enabled, mode, clientId } = getGoogleOAuthMeta();
+  if (!enabled || mode !== 'gis' || !clientId) return false;
+  if (gisInitInFlight) return gisInitInFlight;
+
+  gisInitInFlight = (async () => {
+    const loaded = await ensureGisScriptLoaded();
+    if (!loaded || !window.google?.accounts?.id) return false;
+
+    const safeBase = getSafeApiBase();
+    const isCrossOrigin = safeBase.startsWith('http://') || safeBase.startsWith('https://');
+    let nonce;
+    if (forceRefresh || gisInitializedClientId !== clientId) {
+      try {
+        const res = await fetch(`${safeBase}/api/v1/auth/google/nonce`, {
+          cache: 'no-store',
+          credentials: isCrossOrigin ? 'include' : 'same-origin'
+        });
+        if (res.ok) {
+          const data = await res.json();
+          if (typeof data?.nonce === 'string' && data.nonce) nonce = data.nonce;
+        }
+      } catch {
+        // Proceed cleanly even if nonce endpoint had transient network issue
+      }
+
+      window.google.accounts.id.initialize({
+        client_id: clientId,
+        ...(nonce ? { nonce } : {}),
+        callback: (resp) => {
+          void handleGisCredentialResponse(resp);
+        },
+        auto_select: false,
+        ux_mode: 'popup'
+      });
+      gisInitializedClientId = clientId;
+    }
+
+    const theme = document.documentElement.dataset.theme === 'light' ? 'outline' : 'filled_black';
+    const slots = [
+      { slotId: 'gis-banner-btn-slot', fallbackId: 'auth-banner-google-btn', size: 'medium', width: 200 },
+      { slotId: 'gis-modal-btn-slot', fallbackId: 'modal-google-login-btn', size: 'large', width: 320 }
+    ];
+    for (const s of slots) {
+      const slot = $(s.slotId);
+      const fallback = $(s.fallbackId);
+      if (!slot) continue;
+      slot.hidden = false;
+      if (forceRefresh || slot.childElementCount === 0) {
+        slot.innerHTML = '';
+        window.google.accounts.id.renderButton(slot, {
+          type: 'standard',
+          theme,
+          size: s.size,
+          text: 'signin_with',
+          shape: 'rectangular',
+          width: s.width
+        });
+      }
+      if (fallback && slot.childElementCount > 0) {
+        fallback.hidden = true;
+      }
+    }
+    return true;
+  })().finally(() => {
+    gisInitInFlight = null;
+  });
+
+  return gisInitInFlight;
+}
+
 function startGoogleLogin() {
+  const { mode } = getGoogleOAuthMeta();
+  if (mode === 'gis') {
+    void (async () => {
+      const ok = await renderGisButtons({ forceRefresh: true });
+      if (ok && typeof window.google?.accounts?.id?.prompt === 'function') {
+        window.google.accounts.id.prompt();
+      }
+      const dlg = $('token-dialog');
+      if (dlg && !dlg.open) {
+        $('auth-token-btn')?.click();
+      }
+    })();
+    return;
+  }
   const safeBase = getSafeApiBase();
   const returnTo = `${window.location.pathname}${window.location.search}`;
   const loginUrl = `${safeBase}/api/v1/auth/google/login?returnTo=${encodeURIComponent(returnTo)}`;
@@ -118,8 +285,11 @@ async function signOutOAuth() {
   } catch {
     // Even if server logout returned an error, clear local session state and reconnect
   }
+  gisInitializedClientId = null;
   const dialog = $('token-dialog');
   if (dialog?.open) dialog.close();
+  const settingsDialog = $('settings-dialog');
+  if (settingsDialog?.open) settingsDialog.close();
   store.setAuthError(null);
   renderer.resetCaches();
   store.resetForPrincipalSwitch();
@@ -134,7 +304,25 @@ function showCommandFeedback(message, isError = false) {
   el.textContent = message;
 }
 
+function showSettingsFeedback(message, isError = false) {
+  const el = $('settings-feedback');
+  if (!el) return;
+  if (!message) {
+    el.hidden = true;
+    return;
+  }
+  el.hidden = false;
+  el.className = `cmd-feedback ${isError ? 'err' : 'ok'}`;
+  el.textContent = message;
+}
+
 const renderer = new BridgeRenderer({
+  onAuthBannerVisible: () => {
+    const { mode } = getGoogleOAuthMeta();
+    if (mode === 'gis') {
+      void renderGisButtons();
+    }
+  },
   onInspectStream: (repoId, taskStreamId = '') => store.selectStream(repoId, taskStreamId),
   onToggleStreamPause: (repoId) => store.toggleStreamPause(repoId),
   onToggleStreamTasks: (repoId, currentlyExpanded) =>
@@ -146,6 +334,25 @@ const renderer = new BridgeRenderer({
   onInspectorCategoryChange: (category) => store.setInspectorCategoryFilter(category),
   onInspectorTaskFilterChange: (taskStreamId) => store.setInspectorTaskFilter(taskStreamId),
   onOpenMoveStream: (repoId) => store.setCategoryAction({ mode: 'move-stream', repoId }),
+  onArchiveStream: async (repoId) => {
+    const stream = store.streamsById.get(repoId);
+    if (!stream) return { ok: false };
+    const archivedGroup = store.getArchivedGroupForTenant(stream.tenantId);
+    if (!archivedGroup) {
+      store.showCategoryNotice('Persistent Archived category not found for this tenant.', true);
+      return { ok: false };
+    }
+    try {
+      await sendCommand(`/api/v1/repos/${encodeURIComponent(repoId)}/move`, 'POST', {
+        targetGroupId: archivedGroup.groupId
+      });
+      store.showCategoryNotice(`Archived ${stream.name} (hidden in Archived)`);
+      return { ok: true };
+    } catch (err) {
+      store.showCategoryNotice(err.message, true);
+      return { ok: false, message: err.message };
+    }
+  },
   onCreateCategory: async (tenantId, { name, slug, description }) => {
     try {
       const res = await sendCommand(`/api/v1/tenants/${encodeURIComponent(tenantId)}/groups`, 'POST', {
@@ -214,6 +421,124 @@ const renderer = new BridgeRenderer({
       return { ok: false, message: msg };
     }
   },
+  // ---- Settings -> Maintenance CRUD Actions ----
+  onSettingsAddUser: async ({ displayName, email, kind, isAdmin }) => {
+    try {
+      const res = await sendCommand('/api/v1/users', 'POST', {
+        displayName,
+        email,
+        kind,
+        isAdmin: Boolean(isAdmin)
+      });
+      showSettingsFeedback(`User added · ${res.principal?.displayName || displayName}`);
+      return { ok: true };
+    } catch (err) {
+      showSettingsFeedback(err.message, true);
+      return { ok: false, message: err.message };
+    }
+  },
+  onSettingsUpdateUser: async (principalId, payload) => {
+    try {
+      const res = await sendCommand(`/api/v1/users/${encodeURIComponent(principalId)}`, 'PATCH', payload);
+      showSettingsFeedback(`User updated · ${res.principal?.displayName || principalId}`);
+      return { ok: true };
+    } catch (err) {
+      showSettingsFeedback(err.message, true);
+      return { ok: false, message: err.message };
+    }
+  },
+  onSettingsDeleteUser: async (principalId, displayName) => {
+    try {
+      await sendCommand(`/api/v1/users/${encodeURIComponent(principalId)}`, 'DELETE', {});
+      showSettingsFeedback(`User deleted · ${displayName || principalId}`);
+      return { ok: true };
+    } catch (err) {
+      showSettingsFeedback(err.message, true);
+      return { ok: false, message: err.message };
+    }
+  },
+  onSettingsAddTenant: async ({ name, slug, description }) => {
+    try {
+      const res = await sendCommand('/api/v1/tenants', 'POST', {
+        name,
+        slug,
+        description: description || ''
+      });
+      showSettingsFeedback(`Tenant created · ${res.tenant?.name || name} (with persistent Archived category)`);
+      return { ok: true };
+    } catch (err) {
+      showSettingsFeedback(err.message, true);
+      return { ok: false, message: err.message };
+    }
+  },
+  onSettingsUpdateTenant: async (tenantId, { name, description }) => {
+    try {
+      const res = await sendCommand(`/api/v1/tenants/${encodeURIComponent(tenantId)}`, 'PATCH', {
+        name,
+        description
+      });
+      showSettingsFeedback(`Tenant updated · ${res.tenant?.name || name}`);
+      return { ok: true };
+    } catch (err) {
+      showSettingsFeedback(err.message, true);
+      return { ok: false, message: err.message };
+    }
+  },
+  onSettingsDeleteTenant: async (tenantId, name) => {
+    try {
+      await sendCommand(`/api/v1/tenants/${encodeURIComponent(tenantId)}`, 'DELETE', {});
+      showSettingsFeedback(`Tenant deleted · ${name || tenantId}`);
+      return { ok: true };
+    } catch (err) {
+      showSettingsFeedback(err.message, true);
+      return { ok: false, message: err.message };
+    }
+  },
+  onSettingsAddCategory: async (tenantId, { name, slug, description }) => {
+    try {
+      const res = await sendCommand(`/api/v1/tenants/${encodeURIComponent(tenantId)}/groups`, 'POST', {
+        name,
+        slug,
+        description: description || ''
+      });
+      showSettingsFeedback(`Category created · ${res.group?.name || name}`);
+      return { ok: true };
+    } catch (err) {
+      showSettingsFeedback(err.message, true);
+      return { ok: false, message: err.message };
+    }
+  },
+  onSettingsUpdateCategory: async (groupId, { name, description }) => {
+    try {
+      const res = await sendCommand(`/api/v1/groups/${encodeURIComponent(groupId)}`, 'PATCH', {
+        name,
+        description
+      });
+      showSettingsFeedback(`Category updated · ${res.group?.name || name}`);
+      return { ok: true };
+    } catch (err) {
+      showSettingsFeedback(err.message, true);
+      return { ok: false, message: err.message };
+    }
+  },
+  onSettingsDeleteCategory: async (groupId, name, reassignToGroupId) => {
+    try {
+      if (reassignToGroupId) {
+        const toMove = Array.from(store.streamsById.values()).filter((s) => s.groupId === groupId);
+        for (const stream of toMove) {
+          await sendCommand(`/api/v1/repos/${encodeURIComponent(stream.repoId)}/move`, 'POST', {
+            targetGroupId: reassignToGroupId
+          });
+        }
+      }
+      await sendCommand(`/api/v1/groups/${encodeURIComponent(groupId)}`, 'DELETE', {});
+      showSettingsFeedback(`Category deleted · ${name || groupId}`);
+      return { ok: true };
+    } catch (err) {
+      showSettingsFeedback(err.message, true);
+      return { ok: false, message: err.message };
+    }
+  },
   onEmitStreamEvent: async (repoId, { type, harness, summary }) => {
     try {
       await sendCommand(`/api/v1/repos/${encodeURIComponent(repoId)}/streams/events`, 'POST', {
@@ -275,8 +600,12 @@ const transport = new SseTransport({
   onRuntimeStatus: (payload) => store.applyRuntimeStatus(payload),
   onIntegrityVerified: (report) => store.applyIntegrityReport(report),
   onAuthRequired: (_msg, info) => {
-    if (info && typeof info.googleOAuthEnabled === 'boolean') {
-      store.setGoogleOAuthEnabled(info.googleOAuthEnabled);
+    if (info) {
+      store.setGoogleOAuthConfig({
+        enabled: info.googleOAuthEnabled,
+        mode: info.googleOAuthMode,
+        clientId: info.googleClientId
+      });
     }
     store.markTransportDirty();
   }
@@ -642,7 +971,39 @@ function wireEvents() {
       }
     }
     dialogEl?.showModal();
+    if (oauthEnabled && !isGoogle && getGoogleOAuthMeta().mode === 'gis') {
+      void renderGisButtons();
+    }
   };
+
+  // Settings -> Maintenance Modal controls
+  const settingsDialog = $('settings-dialog');
+  const openSettingsDialog = () => {
+    if (!store.actor) return;
+    showSettingsFeedback('');
+    store.setSettingsEdit(null);
+    renderer.renderSettingsMaintenance(store, true);
+    if (settingsDialog && !settingsDialog.open) {
+      settingsDialog.showModal();
+    }
+  };
+  $('settings-btn')?.addEventListener('click', openSettingsDialog);
+  $('settings-close-btn')?.addEventListener('click', () => settingsDialog?.close());
+  document.querySelectorAll('[data-settings-tab]').forEach((tabBtn) => {
+    tabBtn.addEventListener('click', () => {
+      showSettingsFeedback('');
+      store.setSettingsTab(tabBtn.dataset.settingsTab);
+      renderer.renderSettingsMaintenance(store, true);
+    });
+  });
+
+  // Persistent Archived category visibility toggle (0ms client-side, zero REST reads)
+  $('toggle-archived-btn')?.addEventListener('click', () => {
+    if (store.dashboardCollapsed) {
+      store.setDashboardCollapsed(false);
+    }
+    store.toggleShowArchived();
+  });
 
   $('auth-banner-open-btn').addEventListener('click', openAuthDialog);
   $('auth-banner-google-btn')?.addEventListener('click', startGoogleLogin);

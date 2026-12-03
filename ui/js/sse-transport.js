@@ -38,6 +38,10 @@ export class SseTransport {
       serverGoogleOAuthEnabled: Boolean(
         typeof window !== 'undefined' && window.__BRIDGE_MAIN_VIEWER_CONFIG__?.googleOAuthEnabled
       ),
+      serverGoogleOAuthMode:
+        (typeof window !== 'undefined' && window.__BRIDGE_MAIN_VIEWER_CONFIG__?.googleOAuthMode) || null,
+      serverGoogleClientId:
+        (typeof window !== 'undefined' && window.__BRIDGE_MAIN_VIEWER_CONFIG__?.googleClientId) || null,
       targetBaseUrl: '',
       heartbeatMs: 15000,
       lastErrorDetail: ''
@@ -250,6 +254,12 @@ export class SseTransport {
     if (typeof srv.googleOAuthEnabled === 'boolean') {
       this.metrics.serverGoogleOAuthEnabled = srv.googleOAuthEnabled;
     }
+    if (typeof srv.googleOAuthMode === 'string' || srv.googleOAuthMode === null) {
+      this.metrics.serverGoogleOAuthMode = srv.googleOAuthMode;
+    }
+    if (typeof srv.googleClientId === 'string' || srv.googleClientId === null) {
+      this.metrics.serverGoogleClientId = srv.googleClientId;
+    }
     if (srv.sse) {
       this.metrics.serverEventLoopLagMs = srv.sse.eventLoopLagMs ?? this.metrics.serverEventLoopLagMs;
       this.metrics.serverActiveClients = srv.sse.activeClients ?? this.metrics.serverActiveClients;
@@ -297,7 +307,11 @@ export class SseTransport {
         const health = await res.json();
         const devAuth = Boolean(health?.features?.devHeaderAuth);
         const googleOAuth = Boolean(health?.features?.googleOAuthEnabled);
+        const googleOAuthMode = health?.features?.googleOAuthMode || null;
+        const googleClientId = health?.features?.googleClientId || null;
         this.metrics.serverGoogleOAuthEnabled = googleOAuth;
+        this.metrics.serverGoogleOAuthMode = googleOAuthMode;
+        this.metrics.serverGoogleClientId = googleClientId;
         if (!devAuth) {
           // Server is healthy, so EventSource failed because authentication (Google OAuth or Bearer token) is required
           failedEs.close();
@@ -308,7 +322,11 @@ export class SseTransport {
               ? 'Sign in with Google or provide a Bearer token to open the live SSE stream.'
               : 'Authentication required (HTTP 401). Configure a Bearer token to open SSE.';
           this._setState('unauthorized');
-          this.handlers.onAuthRequired?.(this.metrics.lastErrorDetail, { googleOAuthEnabled: googleOAuth });
+          this.handlers.onAuthRequired?.(this.metrics.lastErrorDetail, {
+            googleOAuthEnabled: googleOAuth,
+            googleOAuthMode,
+            googleClientId
+          });
           return;
         }
       }

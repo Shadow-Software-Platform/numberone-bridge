@@ -1,10 +1,14 @@
+import { execFile } from 'node:child_process';
 import crypto from 'node:crypto';
 import fsp from 'node:fs/promises';
 import http, { IncomingMessage, Server, ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
+import { promisify } from 'node:util';
 import { afterEach, describe, expect, it } from 'vitest';
+
+const execFileAsync = promisify(execFile);
 import { redactSecrets } from '../src/core/redactor.js';
 import { BridgeEngine } from '../src/engine/bridge-engine.js';
 import { resolveBridgeServiceConfig } from '../src/runtime/config.js';
@@ -277,12 +281,24 @@ describe('Google OAuth 2.0 / OIDC Authentication & Admin RBAC', () => {
     expect(resolved.googleOAuth?.allowAnyEmail).toBe(false);
     expect(resolved.googleOAuth?.cookieSecure).toBe('auto');
 
-    // Partial Google OAuth config fails fast with clear error
+    // Simplest Client-ID-only GIS mode works WITHOUT a client secret
+    const gisOnly = await resolveBridgeServiceConfig({
+      env: {
+        BRIDGE_GOOGLE_CLIENT_ID: 'only-client-id.apps.googleusercontent.com',
+        BRIDGE_ADMIN_EMAIL: 'onimurasame@gmail.com'
+      }
+    });
+    expect(gisOnly.googleOAuth).toBeDefined();
+    expect(gisOnly.googleOAuth?.clientId).toBe('only-client-id.apps.googleusercontent.com');
+    expect(gisOnly.googleOAuth?.clientSecret).toBeUndefined();
+    expect(gisOnly.googleOAuth?.adminEmails).toEqual(['onimurasame@gmail.com']);
+
+    // Setting client secret without client ID still fails fast
     await expect(
       resolveBridgeServiceConfig({
-        env: { BRIDGE_GOOGLE_CLIENT_ID: 'only-client-id' }
+        env: { BRIDGE_GOOGLE_CLIENT_SECRET: 'GOCSPX-orphan-secret' }
       })
-    ).rejects.toThrow(/BRIDGE_GOOGLE_CLIENT_ID.*BRIDGE_GOOGLE_CLIENT_SECRET/);
+    ).rejects.toThrow(/BRIDGE_GOOGLE_CLIENT_ID/);
 
     // Explicit admin email list & allowlists override cleanly
     const custom = await resolveBridgeServiceConfig({
@@ -737,10 +753,439 @@ describe('Google OAuth 2.0 / OIDC Authentication & Admin RBAC', () => {
     for (const content of [envExample, linuxInstaller, compose]) {
       expect(content).toContain('BRIDGE_GOOGLE_CLIENT_ID');
       expect(content).toContain('BRIDGE_GOOGLE_CLIENT_SECRET');
+      expect(content).toContain('BRIDGE_ADMIN_EMAIL');
       expect(content).toContain('onimurasame@gmail.com');
     }
+    expect(winInstaller).toContain('AdminEmail');
     expect(winInstaller).toContain('GoogleClientId');
     expect(winInstaller).toContain('GoogleClientSecret');
     expect(winInstaller).toContain('onimurasame@gmail.com');
+    expect(winInstaller).toContain('Step 1 Error:');
+
+    // Linux installer strictly requires Step 1 Admin Email when run non-interactively
+    if (process.platform !== 'win32') {
+      const fakeConfDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'n1-bridge-inst-'));
+      tempDirs.push(fakeConfDir);
+
+      let missingFailed = false;
+      try {
+        await execFileAsync('bash', [path.join(repoRoot, 'deploy/linux/install-linux-service.sh')], {
+          env: { PATH: process.env.PATH ?? '', CONF_DIR: fakeConfDir }
+        });
+      } catch (err) {
+        missingFailed = true;
+        const stderr = (err as { stderr?: string }).stderr ?? '';
+        expect(stderr).toMatch(/Step 1.*BRIDGE_ADMIN_EMAIL/);
+      }
+      expect(missingFailed).toBe(true);
+
+      let invalidFailed = false;
+      try {
+        await execFileAsync(
+          'bash',
+          [path.join(repoRoot, 'deploy/linux/install-linux-service.sh'), '--admin-email', 'not-an-email'],
+          { env: { PATH: process.env.PATH ?? '', CONF_DIR: fakeConfDir } }
+        );
+      } catch (err) {
+        invalidFailed = true;
+        const stderr = (err as { stderr?: string }).stderr ?? '';
+        expect(stderr).toMatch(/Step 1.*Invalid admin email/);
+      }
+      expect(invalidFailed).toBe(true);
+    }
+  });
+
+  it('supports simplest Client-ID-only GIS OAuth (no clientSecret), persists session key across restarts, and enforces nonce & CSRF', async () => {
+    const provider = new MockGoogleOidcProvider();
+    const providerUrl = await provider.listen();
+    const dataDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'n1-bridge-gis-'));
+    tempDirs.push(dataDir);
+
+    const clientId = 'gis-only-client.apps.googleusercontent.com';
+    const startGisServer = async () => {
+      const engine = new BridgeEngine({ dataDir, sse: { heartbeatMs: 60_000 } });
+      const server = new BridgeHttpServer({
+        engine,
+        host: '127.0.0.1',
+        port: 0,
+        auth: {
+          allowDevHeaderAuth: false,
+          googleOAuth: {
+            clientId,
+            // Notice: NO clientSecret and NO sessionSecret!
+            jwksEndpoint: `${providerUrl}/jwks`
+          }
+        }
+      });
+      activeServers.push(server);
+      const addr = await server.listen();
+      return { server, engine, url: addr.url };
+    };
+
+    const inst1 = await startGisServer();
+
+    // 1. Persisted random 256-bit key exists in <dataDir>/.oauth-session.key
+    const keyPath = path.join(dataDir, '.oauth-session.key');
+    const persistedKey = (await fsp.readFile(keyPath, 'utf8')).trim();
+    expect(persistedKey).toMatch(/^[0-9a-f]{64}$/);
+
+    // 2. Auth status reports mode: 'gis' with nonceUrl + idTokenUrl and loginUrl: null
+    const statusRes = await fetch(`${inst1.url}/api/v1/auth/status`);
+    expect(statusRes.status).toBe(200);
+    const statusBody = (await statusRes.json()) as {
+      methods: {
+        googleOAuth: {
+          enabled: boolean;
+          mode: string;
+          clientId: string;
+          loginUrl: string | null;
+          nonceUrl: string | null;
+          idTokenUrl: string | null;
+        };
+      };
+    };
+    expect(statusBody.methods.googleOAuth.enabled).toBe(true);
+    expect(statusBody.methods.googleOAuth.mode).toBe('gis');
+    expect(statusBody.methods.googleOAuth.clientId).toBe(clientId);
+    expect(statusBody.methods.googleOAuth.loginUrl).toBeNull();
+    expect(statusBody.methods.googleOAuth.nonceUrl).toBe('/api/v1/auth/google/nonce');
+    expect(statusBody.methods.googleOAuth.idTokenUrl).toBe('/api/v1/auth/google/id-token');
+
+    // Redirect login endpoint cleanly indicates clientSecret is required for redirect flow
+    const redirectDisabled = await fetch(`${inst1.url}/api/v1/auth/google/login`, { redirect: 'manual' });
+    expect(redirectDisabled.status).toBe(400);
+
+    // 3. Mint nonce cookie & verify ID token for default admin onimurasame@gmail.com
+    const nonceRes = await fetch(`${inst1.url}/api/v1/auth/google/nonce`);
+    expect(nonceRes.status).toBe(200);
+    const { nonce } = (await nonceRes.json()) as { nonce: string };
+    const txCookie = cookiePairFromSetCookies(extractSetCookies(nonceRes), OAUTH_TX_COOKIE_NAME);
+    expect(txCookie).toBeTruthy();
+
+    // Wrong nonce rejected fail-closed
+    const badNonceJwt = provider.signIdToken(
+      { email: 'onimurasame@gmail.com', email_verified: true, name: 'Oni Murasame' },
+      clientId,
+      'wrong-nonce'
+    );
+    const badNonceRes = await fetch(`${inst1.url}/api/v1/auth/google/id-token`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Origin: new URL(inst1.url).origin,
+        Cookie: txCookie!
+      },
+      body: JSON.stringify({ credential: badNonceJwt })
+    });
+    expect(badNonceRes.status).toBe(401);
+
+    // Cross-origin CSRF rejected fail-closed
+    const validJwt = provider.signIdToken(
+      { email: 'onimurasame@gmail.com', email_verified: true, name: 'Oni Murasame' },
+      clientId,
+      nonce
+    );
+    const csrfRes = await fetch(`${inst1.url}/api/v1/auth/google/id-token`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Origin: 'https://evil.example',
+        Cookie: txCookie!
+      },
+      body: JSON.stringify({ credential: validJwt })
+    });
+    expect(csrfRes.status).toBe(403);
+
+    // Valid GIS ID token login succeeds -> grants System Admin
+    const okRes = await fetch(`${inst1.url}/api/v1/auth/google/id-token`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Origin: new URL(inst1.url).origin,
+        Cookie: txCookie!
+      },
+      body: JSON.stringify({ credential: validJwt })
+    });
+    expect(okRes.status).toBe(200);
+    const sessionCookie = cookiePairFromSetCookies(extractSetCookies(okRes), OAUTH_SESSION_COOKIE_NAME);
+    expect(sessionCookie).toBeTruthy();
+    const okBody = (await okRes.json()) as {
+      authenticated: boolean;
+      actor: { principalId: string; isSystemAdmin: boolean; authMethod: string };
+    };
+    expect(okBody.authenticated).toBe(true);
+    expect(okBody.actor.principalId).toBe('user:onimurasame@gmail.com');
+    expect(okBody.actor.isSystemAdmin).toBe(true);
+    expect(okBody.actor.authMethod).toBe('google_oauth');
+
+    // 4. Restart server against the same dataDir -> existing session cookie stays valid!
+    await inst1.server.close();
+    activeServers.pop();
+    const inst2 = await startGisServer();
+    const meAfterRestart = await fetch(`${inst2.url}/api/v1/me`, {
+      headers: { Cookie: sessionCookie! }
+    });
+    expect(meAfterRestart.status).toBe(200);
+    const meBody = (await meAfterRestart.json()) as { actor: { principalId: string; isSystemAdmin: boolean } };
+    expect(meBody.actor.principalId).toBe('user:onimurasame@gmail.com');
+    expect(meBody.actor.isSystemAdmin).toBe(true);
+  });
+
+  it('supports Settings Maintenance CRUD for Users, promotes/demotes OAuth admins, revokes tokens on delete, and enforces Persistent Archived Category', async () => {
+    const provider = new MockGoogleOidcProvider();
+    const providerUrl = await provider.listen();
+    const dataDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'n1-bridge-maint-'));
+    tempDirs.push(dataDir);
+
+    const clientId = 'maint-client.apps.googleusercontent.com';
+    const engine = new BridgeEngine({ dataDir, sse: { heartbeatMs: 60_000 } });
+    const server = new BridgeHttpServer({
+      engine,
+      host: '127.0.0.1',
+      port: 0,
+      auth: {
+        allowDevHeaderAuth: false,
+        googleOAuth: {
+          clientId,
+          jwksEndpoint: `${providerUrl}/jwks`
+        }
+      }
+    });
+    activeServers.push(server);
+    const { url } = await server.listen();
+    const origin = new URL(url).origin;
+
+    const loginViaGis = async (email: string, name: string) => {
+      const nRes = await fetch(`${url}/api/v1/auth/google/nonce`);
+      const { nonce } = (await nRes.json()) as { nonce: string };
+      const tx = cookiePairFromSetCookies(extractSetCookies(nRes), OAUTH_TX_COOKIE_NAME)!;
+      const jwt = provider.signIdToken({ email, email_verified: true, name }, clientId, nonce);
+      const res = await fetch(`${url}/api/v1/auth/google/id-token`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Origin: origin, Cookie: tx },
+        body: JSON.stringify({ credential: jwt })
+      });
+      return { res, cookie: cookiePairFromSetCookies(extractSetCookies(res), OAUTH_SESSION_COOKIE_NAME) };
+    };
+
+    // 1. Admin logs in via Google GIS
+    const adminLogin = await loginViaGis('onimurasame@gmail.com', 'Oni Admin');
+    expect(adminLogin.res.status).toBe(200);
+    const adminCookie = adminLogin.cookie!;
+
+    // Unknown user is blocked fail-closed BEFORE being added in Settings -> Maintenance
+    const beforeAdd = await loginViaGis('teammate@example.com', 'Teammate');
+    expect(beforeAdd.res.status).toBe(403);
+
+    // 2. Admin adds Teammate via Settings Maintenance (/api/v1/users)
+    const addUserRes = await fetch(`${url}/api/v1/users`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Origin: origin, Cookie: adminCookie },
+      body: JSON.stringify({
+        displayName: 'Teammate One',
+        email: 'teammate@example.com',
+        kind: 'human',
+        isAdmin: false
+      })
+    });
+    expect(addUserRes.status).toBe(201);
+    const addedUser = (await addUserRes.json()) as { principal: { principalId: string; isAdmin?: boolean } };
+    expect(addedUser.principal.principalId).toBe('user:teammate@example.com');
+    expect(addedUser.principal.isAdmin).toBe(false);
+
+    // Teammate can now sign in via Google GIS as a non-admin
+    const teammateLogin = await loginViaGis('teammate@example.com', 'Teammate One');
+    expect(teammateLogin.res.status).toBe(200);
+    const teammateCookie = teammateLogin.cookie!;
+    const tmMe1 = (await fetch(`${url}/api/v1/me`, { headers: { Cookie: teammateCookie } }).then((r) =>
+      r.json()
+    )) as { actor: { isSystemAdmin: boolean } };
+    expect(tmMe1.actor.isSystemAdmin).toBe(false);
+
+    // Issue an API token for teammate so we verify atomic revocation on delete
+    const tokRes = await fetch(`${url}/api/v1/tokens`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Origin: origin, Cookie: adminCookie },
+      body: JSON.stringify({ principalId: 'user:teammate@example.com', label: 'cli-test' })
+    });
+    expect(tokRes.status).toBe(201);
+    const { rawToken } = (await tokRes.json()) as { rawToken: string };
+    expect(
+      (await fetch(`${url}/api/v1/me`, { headers: { Authorization: `Bearer ${rawToken}` } })).status
+    ).toBe(200);
+
+    // 3. Admin promotes Teammate to Admin via PATCH /api/v1/users/:id -> active OAuth session immediately gains isSystemAdmin!
+    const patchUserRes = await fetch(
+      `${url}/api/v1/users/${encodeURIComponent('user:teammate@example.com')}`,
+      {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json', Origin: origin, Cookie: adminCookie },
+        body: JSON.stringify({ displayName: 'Teammate Promoted', isAdmin: true })
+      }
+    );
+    expect(patchUserRes.status).toBe(200);
+    const tmMe2 = (await fetch(`${url}/api/v1/me`, { headers: { Cookie: teammateCookie } }).then((r) =>
+      r.json()
+    )) as { actor: { isSystemAdmin: boolean } };
+    expect(tmMe2.actor.isSystemAdmin).toBe(true);
+
+    // Self-delete and system:admin delete are rejected (409)
+    expect(
+      (
+        await fetch(`${url}/api/v1/users/${encodeURIComponent('user:onimurasame@gmail.com')}`, {
+          method: 'DELETE',
+          headers: { Origin: origin, Cookie: adminCookie }
+        })
+      ).status
+    ).toBe(409);
+    expect(
+      (
+        await fetch(`${url}/api/v1/users/${encodeURIComponent('system:admin')}`, {
+          method: 'DELETE',
+          headers: { Origin: origin, Cookie: adminCookie }
+        })
+      ).status
+    ).toBe(409);
+
+    // 4. Admin deletes Teammate -> OAuth cookie immediately rejected, API token revoked, removed from active list!
+    const delUserRes = await fetch(
+      `${url}/api/v1/users/${encodeURIComponent('user:teammate@example.com')}`,
+      {
+        method: 'DELETE',
+        headers: { Origin: origin, Cookie: adminCookie }
+      }
+    );
+    expect(delUserRes.status).toBe(200);
+    expect((await fetch(`${url}/api/v1/me`, { headers: { Cookie: teammateCookie } })).status).toBe(401);
+    expect(
+      (await fetch(`${url}/api/v1/me`, { headers: { Authorization: `Bearer ${rawToken}` } })).status
+    ).toBe(401);
+    const reloginDeleted = await loginViaGis('teammate@example.com', 'Teammate One');
+    expect(reloginDeleted.res.status).toBe(403);
+
+    // 5. Persistent 'Archived' Category lifecycle
+    const createTenantRes = await fetch(`${url}/api/v1/tenants`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Origin: origin, Cookie: adminCookie },
+      body: JSON.stringify({ slug: 'acme-ops', name: 'Acme Ops' })
+    });
+    expect(createTenantRes.status).toBe(201);
+    const createdTenant = (await createTenantRes.json()) as {
+      tenant: { tenantId: string };
+      archivedGroup: { groupId: string; name: string; slug: string; systemCategory?: string };
+    };
+    expect(createdTenant.archivedGroup.name).toBe('Archived');
+    expect(createdTenant.archivedGroup.slug).toBe('archived');
+    expect(createdTenant.archivedGroup.systemCategory).toBe('archived');
+    const archivedGroupId = createdTenant.archivedGroup.groupId;
+
+    // Cannot delete or rename persistent Archived category (409 SYSTEM_CATEGORY_PROTECTED)
+    const delArchRes = await fetch(`${url}/api/v1/groups/${encodeURIComponent(archivedGroupId)}`, {
+      method: 'DELETE',
+      headers: { Origin: origin, Cookie: adminCookie }
+    });
+    expect(delArchRes.status).toBe(409);
+    const renameArchRes = await fetch(`${url}/api/v1/groups/${encodeURIComponent(archivedGroupId)}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json', Origin: origin, Cookie: adminCookie },
+      body: JSON.stringify({ name: 'Renamed' })
+    });
+    expect(renameArchRes.status).toBe(409);
+
+    // Create an active category + two streams; move one stream into persistent Archived
+    const activeCat = (await fetch(
+      `${url}/api/v1/tenants/${encodeURIComponent(createdTenant.tenant.tenantId)}/groups`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Origin: origin, Cookie: adminCookie },
+        body: JSON.stringify({ slug: 'active-work', name: 'Active Work' })
+      }
+    ).then((r) => r.json())) as { group: { groupId: string } };
+
+    const repoKeep = (await fetch(
+      `${url}/api/v1/groups/${encodeURIComponent(activeCat.group.groupId)}/repos`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Origin: origin, Cookie: adminCookie },
+        body: JSON.stringify({ slug: 'keep-stream', name: 'Keep Stream' })
+      }
+    ).then((r) => r.json())) as { repo: { repoId: string } };
+
+    const repoHide = (await fetch(
+      `${url}/api/v1/groups/${encodeURIComponent(activeCat.group.groupId)}/repos`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Origin: origin, Cookie: adminCookie },
+        body: JSON.stringify({ slug: 'old-stream', name: 'Old Unused Stream' })
+      }
+    ).then((r) => r.json())) as { repo: { repoId: string } };
+
+    // Move Old Unused Stream into persistent Archived category
+    const moveRes = await fetch(`${url}/api/v1/repos/${encodeURIComponent(repoHide.repo.repoId)}/move`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Origin: origin, Cookie: adminCookie },
+      body: JSON.stringify({ targetGroupId: archivedGroupId })
+    });
+    expect(moveRes.status).toBe(200);
+
+    // Default GET /api/v1/aggregations hides the archived stream & Archived category
+    const aggDefault = (await fetch(`${url}/api/v1/aggregations?groupBy=tenant`, {
+      headers: { Cookie: adminCookie }
+    }).then((r) => r.json())) as { totals: { streamCount: number }; buckets: Array<{ streams: Array<{ repoId: string }> }> };
+    expect(aggDefault.totals.streamCount).toBe(1);
+    expect(aggDefault.buckets[0]?.streams.map((s) => s.repoId)).toEqual([repoKeep.repo.repoId]);
+
+    // ?includeArchived=true reveals the hidden archived stream
+    const aggAll = (await fetch(`${url}/api/v1/aggregations?groupBy=tenant&includeArchived=true`, {
+      headers: { Cookie: adminCookie }
+    }).then((r) => r.json())) as { totals: { streamCount: number } };
+    expect(aggAll.totals.streamCount).toBe(2);
+  });
+
+  it('enforces Step 1 required admin email in n1-bridge setup CLI and writes valid Client-ID-only config', async () => {
+    const repoRoot = path.resolve(path.dirname(new URL(import.meta.url).pathname), '..');
+    const cliDist = path.join(repoRoot, 'dist/cli.js');
+    const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'n1-bridge-setup-'));
+    tempDirs.push(tmpDir);
+    const outCfg = path.join(tmpDir, 'bridge.config.json');
+
+    // Without --admin-email in non-interactive mode -> fails at Step 1
+    let failedMissing = false;
+    try {
+      await execFileAsync(process.execPath, [cliDist, 'setup', '--non-interactive', '--output', outCfg], {
+        env: { PATH: process.env.PATH ?? '' }
+      });
+    } catch (err) {
+      failedMissing = true;
+      expect((err as { stderr?: string }).stderr ?? '').toMatch(/Step 1 Error: Admin email is required/);
+    }
+    expect(failedMissing).toBe(true);
+
+    // With Step 1 --admin-email + Step 2 --google-client-id -> writes valid config loaded cleanly in GIS mode
+    const { stdout } = await execFileAsync(
+      process.execPath,
+      [
+        cliDist,
+        'setup',
+        '--non-interactive',
+        '--admin-email',
+        'onimurasame@gmail.com',
+        '--google-client-id',
+        'wizard-cid.apps.googleusercontent.com',
+        '--output',
+        outCfg
+      ],
+      { env: { PATH: process.env.PATH ?? '' } }
+    );
+    expect(stdout).toContain('onimurasame@gmail.com');
+    expect(stdout).toContain('Client ID only');
+
+    const resolved = await resolveBridgeServiceConfig({
+      flags: { config: outCfg },
+      env: {}
+    });
+    expect(resolved.googleOAuth?.clientId).toBe('wizard-cid.apps.googleusercontent.com');
+    expect(resolved.googleOAuth?.clientSecret).toBeUndefined();
+    expect(resolved.googleOAuth?.adminEmails).toEqual(['onimurasame@gmail.com']);
   });
 });

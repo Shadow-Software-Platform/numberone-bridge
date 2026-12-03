@@ -130,6 +130,7 @@ export class BridgeRenderer {
     this.lastCatSig = '';
     this.lastHarnessSig = '';
     this.lastNoticeId = 0;
+    this.lastSettingsSig = '';
   }
 
   resetCaches() {
@@ -142,6 +143,7 @@ export class BridgeRenderer {
     this.lastPoiSig = '';
     this.lastCatSig = '';
     this.lastHarnessSig = '';
+    this.lastSettingsSig = '';
     const bc = $('buckets-container');
     if (bc) bc.innerHTML = '';
     const wl = $('sse-wire-list');
@@ -173,6 +175,10 @@ export class BridgeRenderer {
       this.syncHudChrome(store);
     }
 
+    if (view) {
+      this.renderArchivedToggle(view, store);
+    }
+
     if (dirty.timeRange || dirty.clock || dirty.telemetry) {
       this.renderTimeRangeChrome(store, view?.timeWindow || store.getTimeWindowBounds(nowMs));
     }
@@ -191,6 +197,13 @@ export class BridgeRenderer {
 
     if (dirty.selectors) {
       this.syncSelectors(store);
+    }
+
+    if (dirty.settings || dirty.selectors || dirty.structure || dirty.runtime) {
+      const dlg = $('settings-dialog');
+      if (dlg?.open) {
+        this.renderSettingsMaintenance(store);
+      }
     }
 
     if (view && (dirty.telemetry || dirty.clock || dirty.timeRange)) {
@@ -232,6 +245,23 @@ export class BridgeRenderer {
 
     if (dirty.inspector || dirty.inspectorRebuild || ((dirty.clock || dirty.timeRange) && store.selectedRepoId)) {
       this.syncInspector(store, dirty.inspectorRebuild, nowMs);
+    }
+  }
+
+  renderArchivedToggle(view, store) {
+    const btn = $('toggle-archived-btn');
+    const badge = $('archived-count-badge');
+    const count = view?.archivedStreamCount ?? 0;
+    if (badge && badge.textContent !== String(count)) {
+      badge.textContent = String(count);
+    }
+    if (btn) {
+      btn.setAttribute('aria-pressed', String(Boolean(store.showArchived)));
+      btn.classList.toggle('is-active', Boolean(store.showArchived));
+      btn.classList.toggle('has-items', count > 0);
+      btn.title = store.showArchived
+        ? `Hide persistent Archived category (${count} hidden stream${count === 1 ? '' : 's'})`
+        : `Show persistent Archived category (${count} hidden stream${count === 1 ? '' : 's'})`;
     }
   }
 
@@ -399,6 +429,9 @@ export class BridgeRenderer {
           (oauthEnabled
             ? 'Sign in with Google or provide a Bearer token to open the live SSE stream.'
             : 'Provide a valid Bearer token to open the live SSE stream.');
+        if (oauthEnabled) {
+          this.actions.onAuthBannerVisible?.();
+        }
       }
     } else if (tm.state === 'reconnecting') {
       dot.className = 'status-dot error';
@@ -459,6 +492,7 @@ export class BridgeRenderer {
     const userLabel = $('auth-user-label');
     const adminPill = $('auth-admin-pill');
     const topbarGoogleBtn = $('topbar-google-signin-btn');
+    const settingsBtn = $('settings-btn');
 
     if (switcherWrap) switcherWrap.hidden = !store.server.devHeaderAuth;
     if (simControls) simControls.hidden = !store.server.simulatorAvailable;
@@ -473,6 +507,10 @@ export class BridgeRenderer {
 
     const oauthEnabled = Boolean(store.server.googleOAuthEnabled || tm?.serverGoogleOAuthEnabled);
     const isGoogleSignedIn = Boolean(store.actor && store.actor.authMethod === 'google_oauth');
+
+    if (settingsBtn) {
+      settingsBtn.hidden = !store.actor;
+    }
 
     if (userChip) {
       userChip.hidden = !isGoogleSignedIn;
@@ -810,12 +848,15 @@ export class BridgeRenderer {
     }
 
     // Category maintenance glyphs on Tenant header (+) or Category/Group header (✎ / 🗑)
+    bRec.el.classList.toggle('is-system-archived', Boolean(bucket.isSystemArchived));
     if (store) {
       let desiredActionSig = 'none';
       if (bucket.groupBy === 'tenant' && store.canCreateCategory(bucket.tenantId)) {
         const isOpen =
           store.categoryAction?.mode === 'create' && store.categoryAction.tenantId === bucket.tenantId;
         desiredActionSig = `tenant-add:${bucket.tenantId}:${isOpen}`;
+      } else if (bucket.groupBy === 'group' && bucket.isSystemArchived) {
+        desiredActionSig = `group-sys-archived:${bucket.groupId}`;
       } else if (bucket.groupBy === 'group' && store.canManageCategory(bucket.groupId)) {
         const isEdit =
           store.categoryAction?.mode === 'edit' && store.categoryAction.groupId === bucket.groupId;
@@ -844,6 +885,12 @@ export class BridgeRenderer {
             store.setCategoryAction({ mode: 'create', tenantId: bucket.tenantId });
           });
           bRec.refs.catActions.appendChild(addBtn);
+        } else if (desiredActionSig.startsWith('group-sys-archived:')) {
+          const badge = document.createElement('span');
+          badge.className = 'sys-archived-pill mono-stat';
+          badge.title = 'Persistent system category for hidden or unused streams (cannot be deleted)';
+          badge.textContent = 'PERSISTENT · HIDDEN';
+          bRec.refs.catActions.appendChild(badge);
         } else if (desiredActionSig.startsWith('group-ops:')) {
           this._appendCategoryGlyphButtons(bRec.refs.catActions, bucket.groupId, bucket.label, bucket.key, store);
         }
@@ -893,7 +940,7 @@ export class BridgeRenderer {
     const siblingIds = group
       ? store
           .getSiblingCategories(group.tenantId, groupId)
-          .filter((g) => store.canRegisterInCategory(g.groupId))
+          .filter((g) => store.canRegisterInCategory(g.groupId) || store.isArchivedGroup(g.groupId))
           .map((g) => g.groupId)
           .join(',')
       : '';
@@ -1003,7 +1050,9 @@ export class BridgeRenderer {
     const group = store.groupsById.get(groupId);
     const activeStreams = Array.from(store.streamsById.values()).filter((s) => s.groupId === groupId);
     const eligibleTargets = group
-      ? store.getSiblingCategories(group.tenantId, groupId).filter((g) => store.canRegisterInCategory(g.groupId))
+      ? store
+          .getSiblingCategories(group.tenantId, groupId)
+          .filter((g) => store.canRegisterInCategory(g.groupId) || store.isArchivedGroup(g.groupId))
       : [];
 
     const bar = document.createElement('form');
@@ -1019,8 +1068,13 @@ export class BridgeRenderer {
         </div>
       `;
     } else if (eligibleTargets.length > 0) {
+      const hasArchived = eligibleTargets.some((g) => store.isArchivedGroup(g.groupId));
       const opts = eligibleTargets
-        .map((g) => `<option value="${escapeHtml(g.groupId)}">${escapeHtml(g.name)}</option>`)
+        .map((g) => {
+          const isArch = store.isArchivedGroup(g.groupId);
+          const lbl = isArch ? `${g.name} (Hidden)` : g.name;
+          return `<option value="${escapeHtml(g.groupId)}"${hasArchived && isArch ? ' selected' : ''}>${escapeHtml(lbl)}</option>`;
+        })
         .join('');
       bar.innerHTML = `
         <span class="cat-inline-badge cat-badge-danger mono-stat">${svgGlyph('trash', 'glyph glyph-xs')}ARCHIVE</span>
@@ -1100,6 +1154,7 @@ export class BridgeRenderer {
         this.subgroupCache.set(sg.groupId, sgRec);
       }
 
+      sgRec.el.classList.toggle('is-system-archived', Boolean(sg.isSystemArchived));
       sgRec.refs.name.textContent = sg.name;
       sgRec.refs.name.title = sg.description || `${sg.name} (${sg.slug})`;
       sgRec.refs.rollup.textContent = `${sg.rollup.totalEvents} · ${sg.rollup.eventsPerMinute}/m · ${formatBytes(sg.rollup.totalBytes)}`;
@@ -1109,15 +1164,25 @@ export class BridgeRenderer {
         sgRec.refs.roles.innerHTML = renderCompactRoleGlyphsHtml(sg.members);
       }
 
-      // Category edit/archive glyphs on each Category band header
-      const canManage = store.canManageCategory(sg.groupId);
-      const isEdit = store.categoryAction?.mode === 'edit' && store.categoryAction.groupId === sg.groupId;
-      const isArch = store.categoryAction?.mode === 'archive' && store.categoryAction.groupId === sg.groupId;
-      const aSig = canManage ? `${sg.groupId}:${isEdit}:${isArch}` : 'none';
+      // Category edit/archive glyphs on each Category band header (protected for persistent 'Archived')
+      const canManage = !sg.isSystemArchived && store.canManageCategory(sg.groupId);
+      const isEdit = !sg.isSystemArchived && store.categoryAction?.mode === 'edit' && store.categoryAction.groupId === sg.groupId;
+      const isArch = !sg.isSystemArchived && store.categoryAction?.mode === 'archive' && store.categoryAction.groupId === sg.groupId;
+      const aSig = sg.isSystemArchived
+        ? `sys-archived:${sg.groupId}`
+        : canManage
+          ? `${sg.groupId}:${isEdit}:${isArch}`
+          : 'none';
       if (aSig !== sgRec.actionSig) {
         sgRec.actionSig = aSig;
         sgRec.refs.catActions.innerHTML = '';
-        if (canManage) {
+        if (sg.isSystemArchived) {
+          const badge = document.createElement('span');
+          badge.className = 'sys-archived-pill mono-stat';
+          badge.title = 'Persistent system category for hidden or unused streams (cannot be deleted)';
+          badge.textContent = 'PERSISTENT · HIDDEN';
+          sgRec.refs.catActions.appendChild(badge);
+        } else if (canManage) {
           this._appendCategoryGlyphButtons(sgRec.refs.catActions, sg.groupId, sg.name, null, store);
         }
       }
@@ -1205,6 +1270,7 @@ export class BridgeRenderer {
 
         <div class="mcol-act">
           <span class="chain-glyph" data-ref="chainGlyph"></span>
+          <button type="button" class="icon-btn" data-ref="archiveBtn" hidden title="Archive stream (hide into Archived category)" aria-label="Archive stream">${svgGlyph('archive', 'glyph glyph-xs')}</button>
           <button type="button" class="icon-btn" data-ref="moveBtn" hidden title="Move stream to another category">${svgGlyph('move', 'glyph glyph-xs')}</button>
           <button type="button" class="icon-btn" data-ref="pauseBtn" title="Freeze stream locally (non-blocking)"></button>
           <button type="button" class="icon-btn" data-ref="focusBtn" title="Lock target on Karen stream canvas">${svgGlyph('target', 'glyph glyph-xs')}</button>
@@ -1229,6 +1295,7 @@ export class BridgeRenderer {
       harnesses: q('harnesses'),
       intel: q('intel'),
       chainGlyph: q('chainGlyph'),
+      archiveBtn: q('archiveBtn'),
       moveBtn: q('moveBtn'),
       pauseBtn: q('pauseBtn'),
       focusBtn: q('focusBtn'),
@@ -1241,6 +1308,10 @@ export class BridgeRenderer {
     refs.inspectBtn.addEventListener('click', () => this.actions.onInspectStream(stream.repoId));
     refs.pauseBtn.addEventListener('click', () => this.actions.onToggleStreamPause(stream.repoId));
     refs.focusBtn.addEventListener('click', () => this.actions.onFocusStream(stream.repoId));
+    refs.archiveBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      this.actions.onArchiveStream?.(stream.repoId);
+    });
     refs.moveBtn.addEventListener('click', (e) => {
       e.stopPropagation();
       this.actions.onOpenMoveStream?.(stream.repoId);
@@ -1280,10 +1351,12 @@ export class BridgeRenderer {
     const m = stream.windowMetrics || stream.displayMetrics;
     const liveStatus = computeActivityStatus(stream.displayMetrics?.lastActivityAt, nowMs);
     const r = rec.refs;
+    const isArchived = store.isArchivedGroup(stream.groupId);
 
     r.rowEl.classList.toggle('is-paused', stream.paused);
     r.rowEl.classList.toggle('is-focused', store.focusedRepoId === stream.repoId);
     r.rowEl.classList.toggle('is-hovered', store.hoveredRepoId === stream.repoId);
+    r.rowEl.classList.toggle('is-archived-stream', isArchived);
 
     r.beacon.className = `beacon-dot status-${stream.paused ? 'paused' : liveStatus}`;
     r.beacon.title = stream.paused ? `Paused (+${stream.pausedBuffer.length} buffered)` : liveStatus;
@@ -1352,12 +1425,22 @@ export class BridgeRenderer {
     r.chainGlyph.title = chainStatusLabel(m.chainIntegrity);
     r.chainGlyph.innerHTML = svgGlyph(chainOk ? 'shieldCheck' : 'alert', 'glyph glyph-xs');
 
-    // Move-category glyph (⇄) gated by RBAC
+    // Quick Archive / Hide button (moves stream straight into Tenant's persistent 'Archived' category)
+    const canArchiveHere =
+      Boolean(stream.effectiveAuthority?.canManageRepo) &&
+      !isArchived &&
+      Boolean(store.getArchivedGroupForTenant(stream.tenantId));
+    r.archiveBtn.hidden = !canArchiveHere;
+
+    // Move-category glyph (⇄) gated by RBAC (also acts as Restore when stream is in 'Archived')
     const moveTargets = store.getMoveTargetCategories(stream);
     const isMoving =
       store.categoryAction?.mode === 'move-stream' && store.categoryAction.repoId === stream.repoId;
     r.moveBtn.hidden = moveTargets.length === 0;
     r.moveBtn.classList.toggle('is-active', isMoving);
+    r.moveBtn.title = isArchived
+      ? 'Restore stream to an active category'
+      : 'Move stream to another category';
 
     // Non-clobbering inline stream category move strip
     const nextMoveKey = isMoving ? `move:${stream.repoId}:${moveTargets.map((g) => g.groupId).join(',')}` : '';
@@ -1368,11 +1451,14 @@ export class BridgeRenderer {
         const form = document.createElement('form');
         form.className = 'cat-inline-form move-cat-bar';
         const opts = moveTargets
-          .map((g) => `<option value="${escapeHtml(g.groupId)}">${escapeHtml(g.name)}</option>`)
+          .map((g) => {
+            const lbl = store.isArchivedGroup(g.groupId) ? `${g.name} (Hidden)` : g.name;
+            return `<option value="${escapeHtml(g.groupId)}">${escapeHtml(lbl)}</option>`;
+          })
           .join('');
         form.innerHTML = `
-          <span class="cat-inline-badge mono-stat">${svgGlyph('move', 'glyph glyph-xs')}MOVE</span>
-          <span class="cat-confirm-text">Move <code>${escapeHtml(stream.name)}</code> to</span>
+          <span class="cat-inline-badge mono-stat">${svgGlyph('move', 'glyph glyph-xs')}${isArchived ? 'RESTORE' : 'MOVE'}</span>
+          <span class="cat-confirm-text">${isArchived ? 'Restore' : 'Move'} <code>${escapeHtml(stream.name)}</code> to</span>
           <select name="targetGroupId" class="select-input select-xs">${opts}</select>
           <div class="cat-inline-btns">
             <button type="submit" class="icon-btn cat-confirm-btn" title="Move stream" aria-label="Confirm move stream">${svgGlyph('check', 'glyph glyph-xs')}</button>
@@ -2104,5 +2190,465 @@ export class BridgeRenderer {
       .map((s) => `<option value="${escapeHtml(s.repoId)}">${escapeHtml(s.tenantName)} / ${escapeHtml(s.name)}</option>`)
       .join('');
     this._updateSelectIfChanged('cmd-role-repo', `<option value="">Select Repo…</option>${repoOpts}`);
+  }
+
+  // ---- Settings -> Maintenance Modal (100% SSE-Hydrated Users / Tenants / Categories CRUD) ----
+
+  renderSettingsMaintenance(store, force = false) {
+    const body = $('settings-panel-body');
+    if (!body) return;
+
+    const users = Array.from(store.principalsById.values())
+      .filter((p) => p && p.status !== 'deleted')
+      .sort((a, b) => a.principalId.localeCompare(b.principalId));
+    const tenants = Array.from(store.tenantsById.values())
+      .filter((t) => t && t.status === 'active')
+      .sort((a, b) => a.name.localeCompare(b.name));
+    const groups = Array.from(store.groupsById.values())
+      .filter((g) => g && g.status === 'active')
+      .sort((a, b) => {
+        const ta = store.tenantsById.get(a.tenantId)?.name || a.tenantId;
+        const tb = store.tenantsById.get(b.tenantId)?.name || b.tenantId;
+        return (
+          ta.localeCompare(tb) ||
+          Number(store.isArchivedGroup(a.groupId)) - Number(store.isArchivedGroup(b.groupId)) ||
+          a.name.localeCompare(b.name)
+        );
+      });
+
+    const cUsers = $('settings-count-users');
+    const cTenants = $('settings-count-tenants');
+    const cCats = $('settings-count-categories');
+    if (cUsers) cUsers.textContent = String(users.length);
+    if (cTenants) cTenants.textContent = String(tenants.length);
+    if (cCats) cCats.textContent = String(groups.length);
+
+    document.querySelectorAll('[data-settings-tab]').forEach((btn) => {
+      const active = btn.dataset.settingsTab === store.settingsTab;
+      btn.classList.toggle('active', active);
+      btn.setAttribute('aria-selected', String(active));
+    });
+
+    const streamCountsByTenant = new Map();
+    const streamCountsByGroup = new Map();
+    for (const s of store.streamsById.values()) {
+      streamCountsByTenant.set(s.tenantId, (streamCountsByTenant.get(s.tenantId) || 0) + 1);
+      streamCountsByGroup.set(s.groupId, (streamCountsByGroup.get(s.groupId) || 0) + 1);
+    }
+
+    const sig = JSON.stringify({
+      tab: store.settingsTab,
+      edit: store.settingsEdit,
+      actor: store.actor?.principalId,
+      isAdmin: Boolean(store.actor?.isSystemAdmin),
+      users: users.map((u) => [u.principalId, u.displayName, u.email || '', u.kind, Boolean(u.isAdmin)]),
+      tenants: tenants.map((t) => [t.tenantId, t.name, t.description, streamCountsByTenant.get(t.tenantId) || 0]),
+      groups: groups.map((g) => [
+        g.groupId,
+        g.tenantId,
+        g.name,
+        g.description,
+        Boolean(g.systemCategory),
+        streamCountsByGroup.get(g.groupId) || 0
+      ])
+    });
+    if (!force && sig === this.lastSettingsSig) return;
+    this.lastSettingsSig = sig;
+
+    body.innerHTML = '';
+    if (store.settingsTab === 'users') {
+      this._renderSettingsUsersTab(body, users, store);
+    } else if (store.settingsTab === 'tenants') {
+      this._renderSettingsTenantsTab(body, tenants, groups, streamCountsByTenant, store);
+    } else {
+      this._renderSettingsCategoriesTab(body, groups, tenants, streamCountsByGroup, store);
+    }
+  }
+
+  _renderSettingsUsersTab(container, users, store) {
+    const isAdmin = Boolean(store.actor?.isSystemAdmin);
+
+    if (isAdmin) {
+      const addForm = document.createElement('form');
+      addForm.id = 'settings-add-user-form';
+      addForm.className = 'settings-add-form';
+      addForm.innerHTML = `
+        <div class="settings-section-title">Add User (Google OAuth &amp; RBAC)</div>
+        <div class="settings-form-grid">
+          <input name="displayName" class="text-input text-xs" placeholder="Full name (e.g. Jane Doe)" required maxlength="120" autocomplete="off" />
+          <input name="email" type="email" class="text-input text-xs" placeholder="Google email (e.g. jane@example.com)" required maxlength="180" autocomplete="off" />
+          <select name="kind" class="select-input select-xs" aria-label="User kind">
+            <option value="human" selected>Human</option>
+            <option value="service">Service</option>
+          </select>
+          <label class="settings-check">
+            <input type="checkbox" name="isAdmin" />
+            <span>Admin</span>
+          </label>
+          <button type="submit" class="btn btn-xs btn-accent">Add User</button>
+        </div>
+      `;
+      addForm.addEventListener('submit', async (e) => {
+        e.preventDefault();
+        const fd = new FormData(addForm);
+        const btn = addForm.querySelector('button[type="submit"]');
+        if (btn) btn.disabled = true;
+        const res = await this.actions.onSettingsAddUser?.({
+          displayName: String(fd.get('displayName') || '').trim(),
+          email: String(fd.get('email') || '').trim(),
+          kind: String(fd.get('kind') || 'human'),
+          isAdmin: fd.get('isAdmin') === 'on'
+        });
+        if (btn) btn.disabled = false;
+        if (res?.ok) addForm.reset();
+      });
+      container.appendChild(addForm);
+    } else {
+      const note = document.createElement('div');
+      note.className = 'settings-info-note';
+      note.textContent = 'Only a System Admin can add, promote, or delete users.';
+      container.appendChild(note);
+    }
+
+    const list = document.createElement('div');
+    list.className = 'settings-list';
+    list.id = 'settings-users-list';
+
+    if (users.length === 0) {
+      list.innerHTML = `<div class="dash-empty-inline">No users registered yet.</div>`;
+      container.appendChild(list);
+      return;
+    }
+
+    for (const u of users) {
+      const isEditing =
+        store.settingsEdit?.entity === 'user' && store.settingsEdit.id === u.principalId;
+      const isBuiltInAdmin = u.principalId === 'system:admin';
+      const isSelf = u.principalId === store.actor?.principalId;
+      const canDelete = isAdmin && !isBuiltInAdmin && !isSelf;
+
+      const row = document.createElement('div');
+      row.className = 'settings-row';
+      row.dataset.principalId = u.principalId;
+
+      if (isEditing && isAdmin) {
+        row.innerHTML = `
+          <form class="settings-edit-form" data-edit-user="${escapeHtml(u.principalId)}">
+            <input name="displayName" class="text-input text-xs" value="${escapeHtml(u.displayName)}" placeholder="Display name" required maxlength="120" />
+            <input name="email" type="email" class="text-input text-xs" value="${escapeHtml(u.email || '')}" placeholder="Google email" maxlength="180" />
+            <select name="kind" class="select-input select-xs">
+              <option value="human"${u.kind === 'human' ? ' selected' : ''}>Human</option>
+              <option value="service"${u.kind === 'service' ? ' selected' : ''}>Service</option>
+              ${u.kind === 'system' ? '<option value="system" selected>System</option>' : ''}
+            </select>
+            <label class="settings-check">
+              <input type="checkbox" name="isAdmin"${u.isAdmin || isBuiltInAdmin ? ' checked' : ''}${isBuiltInAdmin ? ' disabled' : ''} />
+              <span>Admin</span>
+            </label>
+            <div class="settings-row-actions">
+              <button type="submit" class="btn btn-xs btn-accent">Save</button>
+              <button type="button" class="btn btn-xs btn-ghost" data-settings-cancel="1">Cancel</button>
+            </div>
+          </form>
+        `;
+        const form = row.querySelector('form');
+        form.querySelector('[data-settings-cancel]')?.addEventListener('click', () => store.setSettingsEdit(null));
+        form.addEventListener('submit', async (e) => {
+          e.preventDefault();
+          const fd = new FormData(form);
+          const payload = {
+            displayName: String(fd.get('displayName') || '').trim(),
+            email: String(fd.get('email') || '').trim() || null,
+            kind: String(fd.get('kind') || u.kind)
+          };
+          if (!isBuiltInAdmin) {
+            payload.isAdmin = fd.get('isAdmin') === 'on';
+          }
+          const res = await this.actions.onSettingsUpdateUser?.(u.principalId, payload);
+          if (res?.ok) store.setSettingsEdit(null);
+        });
+      } else {
+        const badgeHtml =
+          u.isAdmin || isBuiltInAdmin
+            ? `<span class="auth-admin-pill mono-stat">ADMIN</span>`
+            : `<span class="settings-role-pill mono-stat">${escapeHtml(u.kind.toUpperCase())}</span>`;
+        row.innerHTML = `
+          <div class="settings-row-main">
+            <div class="settings-row-title">
+              <strong>${escapeHtml(u.displayName)}</strong>
+              ${badgeHtml}
+              ${isSelf ? '<span class="settings-self-pill mono-stat">YOU</span>' : ''}
+            </div>
+            <div class="settings-row-meta mono-stat">
+              ${u.email ? `<span>${escapeHtml(u.email)}</span><span>·</span>` : ''}
+              <span>${escapeHtml(u.principalId)}</span>
+            </div>
+          </div>
+          <div class="settings-row-actions">
+            ${isAdmin ? `<button type="button" class="btn btn-xs btn-ghost" data-edit-btn="1">Edit</button>` : ''}
+            ${canDelete ? `<button type="button" class="btn btn-xs btn-danger-subtle" data-delete-btn="1">Delete</button>` : ''}
+          </div>
+        `;
+        row.querySelector('[data-edit-btn]')?.addEventListener('click', () => {
+          store.setSettingsEdit({ entity: 'user', id: u.principalId });
+        });
+        row.querySelector('[data-delete-btn]')?.addEventListener('click', async (e) => {
+          const btn = e.currentTarget;
+          btn.disabled = true;
+          await this.actions.onSettingsDeleteUser?.(u.principalId, u.displayName);
+          btn.disabled = false;
+        });
+      }
+
+      list.appendChild(row);
+    }
+
+    container.appendChild(list);
+  }
+
+  _renderSettingsTenantsTab(container, tenants, groups, streamCountsByTenant, store) {
+    const addForm = document.createElement('form');
+    addForm.id = 'settings-add-tenant-form';
+    addForm.className = 'settings-add-form';
+    addForm.innerHTML = `
+      <div class="settings-section-title">Add Tenant <span class="settings-hint">(auto-creates persistent Archived category)</span></div>
+      <div class="settings-form-grid">
+        <input name="name" class="text-input text-xs" placeholder="Tenant name (e.g. Shadow Ops)" required maxlength="120" autocomplete="off" />
+        <input name="slug" class="text-input text-xs mono-stat" placeholder="auto-slug" maxlength="64" autocomplete="off" />
+        <input name="description" class="text-input text-xs" placeholder="Description (optional)" maxlength="240" autocomplete="off" />
+        <button type="submit" class="btn btn-xs btn-accent">Add Tenant</button>
+      </div>
+    `;
+    const nameIn = addForm.querySelector('[name="name"]');
+    const slugIn = addForm.querySelector('[name="slug"]');
+    let slugTouched = false;
+    slugIn.addEventListener('input', () => {
+      slugTouched = slugIn.value.trim().length > 0;
+    });
+    nameIn.addEventListener('input', () => {
+      if (!slugTouched) slugIn.value = slugifyCategoryName(nameIn.value);
+    });
+    addForm.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const name = nameIn.value.trim();
+      const slug = slugifyCategoryName(slugIn.value.trim() || name);
+      const description = addForm.querySelector('[name="description"]').value.trim();
+      const btn = addForm.querySelector('button[type="submit"]');
+      if (btn) btn.disabled = true;
+      const res = await this.actions.onSettingsAddTenant?.({ name, slug, description });
+      if (btn) btn.disabled = false;
+      if (res?.ok) {
+        addForm.reset();
+        slugTouched = false;
+      }
+    });
+    container.appendChild(addForm);
+
+    const list = document.createElement('div');
+    list.className = 'settings-list';
+    list.id = 'settings-tenants-list';
+
+    if (tenants.length === 0) {
+      list.innerHTML = `<div class="dash-empty-inline">No active tenants yet.</div>`;
+      container.appendChild(list);
+      return;
+    }
+
+    for (const t of tenants) {
+      const canManage = store.canCreateCategory(t.tenantId);
+      const isEditing = store.settingsEdit?.entity === 'tenant' && store.settingsEdit.id === t.tenantId;
+      const catCount = groups.filter((g) => g.tenantId === t.tenantId).length;
+      const streamCount = streamCountsByTenant.get(t.tenantId) || 0;
+
+      const row = document.createElement('div');
+      row.className = 'settings-row';
+      row.dataset.tenantId = t.tenantId;
+
+      if (isEditing && canManage) {
+        row.innerHTML = `
+          <form class="settings-edit-form" data-edit-tenant="${escapeHtml(t.tenantId)}">
+            <input name="name" class="text-input text-xs" value="${escapeHtml(t.name)}" placeholder="Tenant name" required maxlength="120" />
+            <input name="description" class="text-input text-xs" value="${escapeHtml(t.description || '')}" placeholder="Description" maxlength="240" />
+            <div class="settings-row-actions">
+              <button type="submit" class="btn btn-xs btn-accent">Save</button>
+              <button type="button" class="btn btn-xs btn-ghost" data-settings-cancel="1">Cancel</button>
+            </div>
+          </form>
+        `;
+        const form = row.querySelector('form');
+        form.querySelector('[data-settings-cancel]')?.addEventListener('click', () => store.setSettingsEdit(null));
+        form.addEventListener('submit', async (e) => {
+          e.preventDefault();
+          const fd = new FormData(form);
+          const res = await this.actions.onSettingsUpdateTenant?.(t.tenantId, {
+            name: String(fd.get('name') || '').trim(),
+            description: String(fd.get('description') || '').trim()
+          });
+          if (res?.ok) store.setSettingsEdit(null);
+        });
+      } else {
+        row.innerHTML = `
+          <div class="settings-row-main">
+            <div class="settings-row-title">
+              <strong>${escapeHtml(t.name)}</strong>
+              <span class="settings-role-pill mono-stat">${escapeHtml(t.slug)}</span>
+            </div>
+            <div class="settings-row-meta mono-stat">
+              <span>${catCount} categor${catCount === 1 ? 'y' : 'ies'}</span>
+              <span>·</span>
+              <span>${streamCount} stream${streamCount === 1 ? '' : 's'}</span>
+              ${t.description ? `<span>·</span><span>${escapeHtml(t.description)}</span>` : ''}
+            </div>
+          </div>
+          <div class="settings-row-actions">
+            ${canManage ? `<button type="button" class="btn btn-xs btn-ghost" data-edit-btn="1">Edit</button>` : ''}
+            ${canManage ? `<button type="button" class="btn btn-xs btn-danger-subtle" data-delete-btn="1">Delete</button>` : ''}
+          </div>
+        `;
+        row.querySelector('[data-edit-btn]')?.addEventListener('click', () => {
+          store.setSettingsEdit({ entity: 'tenant', id: t.tenantId });
+        });
+        row.querySelector('[data-delete-btn]')?.addEventListener('click', async (e) => {
+          const btn = e.currentTarget;
+          btn.disabled = true;
+          await this.actions.onSettingsDeleteTenant?.(t.tenantId, t.name);
+          btn.disabled = false;
+        });
+      }
+      list.appendChild(row);
+    }
+
+    container.appendChild(list);
+  }
+
+  _renderSettingsCategoriesTab(container, groups, tenants, streamCountsByGroup, store) {
+    const ownedTenants = tenants.filter((t) => store.canCreateCategory(t.tenantId));
+
+    if (ownedTenants.length > 0) {
+      const addForm = document.createElement('form');
+      addForm.id = 'settings-add-category-form';
+      addForm.className = 'settings-add-form';
+      const tenantOpts = ownedTenants
+        .map((t) => `<option value="${escapeHtml(t.tenantId)}">${escapeHtml(t.name)}</option>`)
+        .join('');
+      addForm.innerHTML = `
+        <div class="settings-section-title">Add Category</div>
+        <div class="settings-form-grid">
+          <select name="tenantId" class="select-input select-xs" aria-label="Tenant" required>${tenantOpts}</select>
+          <input name="name" class="text-input text-xs" placeholder="Category name (e.g. Core APIs)" required maxlength="120" autocomplete="off" />
+          <input name="slug" class="text-input text-xs mono-stat" placeholder="auto-slug" maxlength="64" autocomplete="off" />
+          <input name="description" class="text-input text-xs" placeholder="Description (optional)" maxlength="240" autocomplete="off" />
+          <button type="submit" class="btn btn-xs btn-accent">Add Category</button>
+        </div>
+      `;
+      const nameIn = addForm.querySelector('[name="name"]');
+      const slugIn = addForm.querySelector('[name="slug"]');
+      let slugTouched = false;
+      slugIn.addEventListener('input', () => {
+        slugTouched = slugIn.value.trim().length > 0;
+      });
+      nameIn.addEventListener('input', () => {
+        if (!slugTouched) slugIn.value = slugifyCategoryName(nameIn.value);
+      });
+      addForm.addEventListener('submit', async (e) => {
+        e.preventDefault();
+        const tenantId = addForm.querySelector('[name="tenantId"]').value;
+        const name = nameIn.value.trim();
+        const slug = slugifyCategoryName(slugIn.value.trim() || name);
+        const description = addForm.querySelector('[name="description"]').value.trim();
+        const btn = addForm.querySelector('button[type="submit"]');
+        if (btn) btn.disabled = true;
+        const res = await this.actions.onSettingsAddCategory?.(tenantId, { name, slug, description });
+        if (btn) btn.disabled = false;
+        if (res?.ok) {
+          addForm.reset();
+          slugTouched = false;
+        }
+      });
+      container.appendChild(addForm);
+    }
+
+    const list = document.createElement('div');
+    list.className = 'settings-list';
+    list.id = 'settings-categories-list';
+
+    if (groups.length === 0) {
+      list.innerHTML = `<div class="dash-empty-inline">No categories yet. Create a Tenant first.</div>`;
+      container.appendChild(list);
+      return;
+    }
+
+    for (const g of groups) {
+      const isSysArchived = store.isArchivedGroup(g.groupId);
+      const canManage = !isSysArchived && store.canManageCategory(g.groupId);
+      const isEditing =
+        !isSysArchived &&
+        store.settingsEdit?.entity === 'category' &&
+        store.settingsEdit.id === g.groupId;
+      const tenantName = store.tenantsById.get(g.tenantId)?.name || g.tenantId;
+      const streamCount = streamCountsByGroup.get(g.groupId) || 0;
+
+      const row = document.createElement('div');
+      row.className = `settings-row${isSysArchived ? ' is-system-archived' : ''}`;
+      row.dataset.groupId = g.groupId;
+
+      if (isEditing && canManage) {
+        row.innerHTML = `
+          <form class="settings-edit-form" data-edit-category="${escapeHtml(g.groupId)}">
+            <input name="name" class="text-input text-xs" value="${escapeHtml(g.name)}" placeholder="Category name" required maxlength="120" />
+            <input name="description" class="text-input text-xs" value="${escapeHtml(g.description || '')}" placeholder="Description" maxlength="240" />
+            <div class="settings-row-actions">
+              <button type="submit" class="btn btn-xs btn-accent">Save</button>
+              <button type="button" class="btn btn-xs btn-ghost" data-settings-cancel="1">Cancel</button>
+            </div>
+          </form>
+        `;
+        const form = row.querySelector('form');
+        form.querySelector('[data-settings-cancel]')?.addEventListener('click', () => store.setSettingsEdit(null));
+        form.addEventListener('submit', async (e) => {
+          e.preventDefault();
+          const fd = new FormData(form);
+          const res = await this.actions.onSettingsUpdateCategory?.(g.groupId, {
+            name: String(fd.get('name') || '').trim(),
+            description: String(fd.get('description') || '').trim()
+          });
+          if (res?.ok) store.setSettingsEdit(null);
+        });
+      } else {
+        row.innerHTML = `
+          <div class="settings-row-main">
+            <div class="settings-row-title">
+              <strong>${escapeHtml(g.name)}</strong>
+              <span class="settings-tenant-tag mono-stat">${escapeHtml(tenantName)}</span>
+              ${isSysArchived ? '<span class="sys-archived-pill mono-stat">PERSISTENT · HIDDEN</span>' : ''}
+            </div>
+            <div class="settings-row-meta mono-stat">
+              <span>${escapeHtml(g.slug)}</span>
+              <span>·</span>
+              <span>${streamCount} stream${streamCount === 1 ? '' : 's'}</span>
+              ${g.description ? `<span>·</span><span>${escapeHtml(g.description)}</span>` : ''}
+            </div>
+          </div>
+          <div class="settings-row-actions">
+            ${canManage ? `<button type="button" class="btn btn-xs btn-ghost" data-edit-btn="1">Edit</button>` : ''}
+            ${canManage ? `<button type="button" class="btn btn-xs btn-danger-subtle" data-delete-btn="1">Delete</button>` : ''}
+          </div>
+        `;
+        row.querySelector('[data-edit-btn]')?.addEventListener('click', () => {
+          store.setSettingsEdit({ entity: 'category', id: g.groupId });
+        });
+        row.querySelector('[data-delete-btn]')?.addEventListener('click', async (e) => {
+          const btn = e.currentTarget;
+          btn.disabled = true;
+          const archivedFallback = store.getArchivedGroupForTenant(g.tenantId);
+          const reassignToId = streamCount > 0 ? archivedFallback?.groupId || '' : '';
+          await this.actions.onSettingsDeleteCategory?.(g.groupId, g.name, reassignToId);
+          btn.disabled = false;
+        });
+      }
+      list.appendChild(row);
+    }
+
+    container.appendChild(list);
   }
 }
