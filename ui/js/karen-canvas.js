@@ -499,6 +499,16 @@ export class KarenStreamCanvas {
       rStart = rEnd + 1;
     }
 
+    // Disambiguate streams that share an identical display name within the same Tenant
+    const nameCountsByTenant = new Map();
+    const nameGroupCountsByTenant = new Map();
+    for (const s of ordered) {
+      const tKey = `${s.tenantId}::${s.name}`;
+      nameCountsByTenant.set(tKey, (nameCountsByTenant.get(tKey) || 0) + 1);
+      const tgKey = `${s.tenantId}::${s.groupId}::${s.name}`;
+      nameGroupCountsByTenant.set(tgKey, (nameGroupCountsByTenant.get(tgKey) || 0) + 1);
+    }
+
     const activeHover = this.store.hoveredPoint;
     const activeLock = this.store.lockedPoint;
     const placedLabels = [];
@@ -657,8 +667,16 @@ export class KarenStreamCanvas {
 
       // Stream name + sub-line (velocity, events, and subtask count if present)
       const nameMaxLen = compact ? 13 : 22;
+      const dupCount = nameCountsByTenant.get(`${stream.tenantId}::${stream.name}`) || 1;
+      const sameGroupDup = (nameGroupCountsByTenant.get(`${stream.tenantId}::${stream.groupId}::${stream.name}`) || 1) > 1;
+      const rawLabel =
+        dupCount > 1
+          ? sameGroupDup
+            ? `${stream.name} (${stream.slug || stream.repoId.slice(0, 8)})`
+            : `${stream.name} [${stream.groupName || stream.groupSlug || stream.groupId.slice(0, 6)}]`
+          : stream.name;
       const dispName =
-        stream.name.length > nameMaxLen ? `${stream.name.slice(0, nameMaxLen - 1)}…` : stream.name;
+        rawLabel.length > nameMaxLen ? `${rawLabel.slice(0, nameMaxLen - 1)}…` : rawLabel;
       ctx.fillStyle = focusedRepoId === stream.repoId || isLaneHovered ? pal.cyan : pal.textPrimary;
       ctx.font = `${focusedRepoId === stream.repoId ? '600' : '500'} ${compact ? 11 : 12}px "JetBrains Mono", ui-monospace, monospace`;
       ctx.textAlign = 'left';

@@ -746,4 +746,251 @@ describeBrowser('Real Headless Chromium Browser E2E — Category Maintenance, Mo
     );
     expect(failedHttp).toEqual([]);
   }, 30_000);
+
+  it('merges duplicate streams and deletes streams end-to-end from matrix rows, Stream Inspector, and BridgeViewerWebProxy with RBAC gating and zero REST read-polling', async () => {
+    const { url, tenant, catA, catB } = await seedLiveBridge();
+    const hdr = { 'Content-Type': 'application/json', Authorization: 'Bearer e2e-admin-tok' };
+
+    // Register duplicate Project Survive streams across catA & catB plus two scratch streams
+    const regRepo = async (groupId: string, body: Record<string, unknown>) => {
+      const r = await fetch(`${url}/api/v1/groups/${groupId}/repos`, {
+        method: 'POST',
+        headers: hdr,
+        body: JSON.stringify(body)
+      });
+      expect(r.status).toBe(201);
+      return ((await r.json()) as { repo: { repoId: string; name: string } }).repo;
+    };
+
+    const surviveA = await regRepo(catA.groupId, {
+      slug: 'project-survive',
+      name: 'Project Survive',
+      ownerId: 'user:raul',
+      workspaceId: 'ws-e2e-survive'
+    });
+    const surviveB = await regRepo(catB.groupId, {
+      slug: 'project-survive',
+      name: 'Project Survive',
+      ownerId: 'user:raul'
+    });
+    const scratchRow = await regRepo(catA.groupId, {
+      slug: 'scratch-row',
+      name: 'Scratch Row',
+      ownerId: 'user:raul'
+    });
+    const scratchInspector = await regRepo(catB.groupId, {
+      slug: 'scratch-inspector',
+      name: 'Scratch Inspector',
+      ownerId: 'user:raul'
+    });
+
+    // Grant user:viewer read-only access on catB to verify RBAC hides merge/delete glyphs
+    await fetch(`${url}/api/v1/groups/${catB.groupId}/members/user:viewer`, {
+      method: 'PUT',
+      headers: hdr,
+      body: JSON.stringify({ role: 'reader' })
+    });
+
+    const now = Date.now();
+    const evShared = makeHashChainedEvent('0'.repeat(64), 1, {
+      id: 'e2e-survive-shared',
+      timestamp: new Date(now - 30_000).toISOString(),
+      type: 'lesson.captured',
+      summary: 'Shared survive lesson'
+    });
+    const evAOnly = makeHashChainedEvent(evShared.hash, 2, {
+      id: 'e2e-survive-a-only',
+      timestamp: new Date(now - 20_000).toISOString(),
+      type: 'git.commit',
+      summary: 'Commit unique to surviveA'
+    });
+    const evBOnly = makeHashChainedEvent(evShared.hash, 2, {
+      id: 'e2e-survive-b-only',
+      timestamp: new Date(now - 10_000).toISOString(),
+      type: 'directive.issued',
+      summary: 'Directive unique to surviveB'
+    });
+    const evScratch = makeHashChainedEvent('0'.repeat(64), 1, {
+      id: 'e2e-scratch-insp',
+      timestamp: new Date(now - 5_000).toISOString(),
+      type: 'fs.modified',
+      summary: 'Scratch event merged via Inspector'
+    });
+
+    await fetch(`${url}/api/v1/repos/${surviveA.repoId}/streams/events`, {
+      method: 'POST',
+      headers: hdr,
+      body: JSON.stringify({ events: [evShared, evAOnly] })
+    });
+    await fetch(`${url}/api/v1/repos/${surviveB.repoId}/streams/events`, {
+      method: 'POST',
+      headers: hdr,
+      body: JSON.stringify({ events: [evShared, evBOnly] })
+    });
+    await fetch(`${url}/api/v1/repos/${scratchInspector.repoId}/streams/events`, {
+      method: 'POST',
+      headers: hdr,
+      body: JSON.stringify({ events: [evScratch] })
+    });
+
+    // Launch through BridgeViewerWebProxy to prove proxy forwards POST /merge and DELETE /repos/:id cleanly
+    const proxy = new BridgeViewerWebProxy({
+      targetBridgeUrl: url,
+      listenHost: '127.0.0.1',
+      listenPort: 0,
+      token: 'e2e-admin-tok'
+    });
+    activeProxies.push(proxy);
+    const proxyAddr = await proxy.listen();
+
+    const browser = await MinimalCdpClient.launch(proxyAddr.url);
+    await browser.waitForCondition(
+      `document.querySelector('.stream-entry[data-repo-id="${surviveA.repoId}"]') !== null && document.querySelector('.stream-entry[data-repo-id="${surviveB.repoId}"]') !== null && document.querySelector('.stream-entry[data-repo-id="${scratchRow.repoId}"]') !== null && document.querySelector('.stream-entry[data-repo-id="${scratchInspector.repoId}"]') !== null`,
+      10_000,
+      'duplicate and scratch streams hydrated over SSE'
+    );
+
+    // 1. Row Merge: merge surviveA -> surviveB (same-name duplicate must be prioritized as first option!)
+    await browser.eval(
+      `document.querySelector('.stream-entry[data-repo-id="${surviveA.repoId}"] [data-ref="mergeBtn"]').click()`
+    );
+    await browser.waitForCondition(
+      `document.querySelector('.stream-entry[data-repo-id="${surviveA.repoId}"] .merge-stream-bar select[name="targetRepoId"]') !== null`,
+      5000,
+      'inline row merge bar opened'
+    );
+    const firstMergeOpt = await browser.eval<string>(
+      `document.querySelector('.stream-entry[data-repo-id="${surviveA.repoId}"] .merge-stream-bar select[name="targetRepoId"]')?.value || ''`
+    );
+    expect(firstMergeOpt).toBe(surviveB.repoId);
+
+    await browser.eval(`(() => {
+      const bar = document.querySelector('.stream-entry[data-repo-id="${surviveA.repoId}"] .merge-stream-bar');
+      bar.querySelector('button[type="submit"]').click();
+    })()`);
+    await browser.waitForCondition(
+      `document.querySelector('.stream-entry[data-repo-id="${surviveA.repoId}"]') === null && document.querySelector('.stream-entry[data-repo-id="${surviveB.repoId}"]') !== null`,
+      8000,
+      'surviveA merged into surviveB and removed over SSE'
+    );
+    const mergeToast = await browser.eval<{ text: string; isErr: boolean }>(`(() => {
+      const t = document.getElementById('category-toast');
+      return { text: t?.textContent || '', isErr: Boolean(t?.classList.contains('err')) };
+    })()`);
+    expect(mergeToast.isErr).toBe(false);
+    expect(mergeToast.text).toContain('Merged Project Survive → Project Survive');
+    expect(mergeToast.text).toContain('+1 ev');
+    expect(mergeToast.text).toContain('1 dup skipped');
+
+    // 2. Row Delete: delete scratchRow via inline row confirmation
+    await browser.eval(
+      `document.querySelector('.stream-entry[data-repo-id="${scratchRow.repoId}"] [data-ref="deleteBtn"]').click()`
+    );
+    await browser.waitForCondition(
+      `document.querySelector('.stream-entry[data-repo-id="${scratchRow.repoId}"] .delete-stream-bar') !== null`,
+      5000,
+      'inline row delete confirmation bar opened'
+    );
+    await browser.eval(
+      `document.querySelector('.stream-entry[data-repo-id="${scratchRow.repoId}"] .delete-stream-bar button[type="submit"]').click()`
+    );
+    await browser.waitForCondition(
+      `document.querySelector('.stream-entry[data-repo-id="${scratchRow.repoId}"]') === null`,
+      8000,
+      'scratchRow deleted over SSE'
+    );
+
+    // 3. Inspector Merge: open scratchInspector, merge into surviveB -> Inspector stays open and switches to surviveB!
+    await browser.eval(
+      `document.querySelector('.stream-entry[data-repo-id="${scratchInspector.repoId}"] [data-ref="inspectBtn"]').click()`
+    );
+    await browser.waitForCondition(
+      `document.getElementById('inspector-drawer').classList.contains('is-open') && document.querySelector('#inspector-merge-form [data-iref="mergeSelect"]') !== null`,
+      5000,
+      'inspector opened with Stream Maintenance merge form'
+    );
+    await browser.eval(`(() => {
+      const sel = document.querySelector('#inspector-merge-form [data-iref="mergeSelect"]');
+      sel.value = '${surviveB.repoId}';
+      document.querySelector('#inspector-merge-form [data-iref="mergeSubmitBtn"]').click();
+    })()`);
+    await browser.waitForCondition(
+      `document.querySelector('.stream-entry[data-repo-id="${scratchInspector.repoId}"]') === null && document.getElementById('inspector-drawer').classList.contains('is-open') && document.getElementById('inspector-title')?.textContent === 'Project Survive' && document.querySelector('[data-iref="totalEvents"]')?.textContent === '4'`,
+      8000,
+      'inspector redirected seamlessly to surviveB with 4 merged events'
+    );
+
+    // 4. Inspector Delete: two-step delete surviveB from Inspector -> drawer closes cleanly and row disappears
+    await browser.eval(`document.querySelector('[data-iref="deleteTriggerBtn"]').click()`);
+    await browser.waitForCondition(
+      `!document.querySelector('[data-iref="deleteConfirmWrap"]').hidden`,
+      5000,
+      'inspector two-step delete confirmation revealed'
+    );
+    await browser.eval(`document.querySelector('[data-iref="deleteConfirmBtn"]').click()`);
+    await browser.waitForCondition(
+      `!document.getElementById('inspector-drawer').classList.contains('is-open') && document.querySelector('.stream-entry[data-repo-id="${surviveB.repoId}"]') === null`,
+      8000,
+      'inspector closed and surviveB deleted over SSE'
+    );
+
+    // 5. RBAC check on direct server with read-only principal (user:viewer) -> merge/delete controls hidden
+    const readerRepo = await regRepo(catB.groupId, {
+      slug: 'readonly-check',
+      name: 'Readonly Check',
+      ownerId: 'user:raul'
+    });
+    const readerBrowser = await MinimalCdpClient.launch(url);
+    await readerBrowser.waitForCondition(
+      `document.querySelector('#principal-select option[value="user:viewer"]') !== null`,
+      10_000,
+      'viewer principal hydrated in switcher'
+    );
+    await readerBrowser.eval(`(() => {
+      const sel = document.getElementById('principal-select');
+      sel.value = 'user:viewer';
+      sel.dispatchEvent(new Event('change', { bubbles: true }));
+    })()`);
+    await readerBrowser.waitForCondition(
+      `document.querySelector('.stream-entry[data-repo-id="${readerRepo.repoId}"]') !== null && document.querySelector('.stream-entry[data-repo-id="${readerRepo.repoId}"] [data-ref="deleteBtn"]').hidden === true`,
+      10_000,
+      'read-only principal sees stream with merge/delete glyphs hidden'
+    );
+    const readerRowState = await readerBrowser.eval<{ mergeHidden: boolean; deleteHidden: boolean }>(`(() => ({
+      mergeHidden: Boolean(document.querySelector('.stream-entry[data-repo-id="${readerRepo.repoId}"] [data-ref="mergeBtn"]')?.hidden),
+      deleteHidden: Boolean(document.querySelector('.stream-entry[data-repo-id="${readerRepo.repoId}"] [data-ref="deleteBtn"]')?.hidden)
+    }))()`);
+    expect(readerRowState).toEqual({ mergeHidden: true, deleteHidden: true });
+
+    await readerBrowser.eval(
+      `document.querySelector('.stream-entry[data-repo-id="${readerRepo.repoId}"] [data-ref="inspectBtn"]').click()`
+    );
+    await readerBrowser.waitForCondition(
+      `document.getElementById('inspector-drawer').classList.contains('is-open')`,
+      5000,
+      'reader inspector opened'
+    );
+    const hasManageBlock = await readerBrowser.eval<boolean>(
+      `document.querySelector('[data-iref="manageBlock"]') !== null`
+    );
+    expect(hasManageBlock).toBe(false);
+
+    // Verify zero console errors, zero uncaught page errors, zero HTTP >= 400, zero REST read-polling!
+    for (const client of [browser, readerBrowser]) {
+      expect(client.consoleErrors).toEqual([]);
+      expect(client.pageErrors).toEqual([]);
+      const failedHttp = client.networkRequests.filter(
+        (r) => typeof r.status === 'number' && r.status >= 400 && !r.url.endsWith('/favicon.ico')
+      );
+      expect(failedHttp).toEqual([]);
+      const forbiddenReads = client.networkRequests.filter(
+        (r) =>
+          r.method === 'GET' &&
+          /\/api\/v1\/(aggregations|repos|events|tenants|groups|principals)/.test(r.url)
+      );
+      expect(forbiddenReads).toEqual([]);
+    }
+    expect(tenant.tenantId).toBeTruthy();
+  }, 45_000);
 });
+

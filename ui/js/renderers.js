@@ -122,6 +122,7 @@ export class BridgeRenderer {
       lastRoleSig: '',
       lastAuthoritySig: '',
       lastMoveSig: '',
+      lastMergeSig: '',
       lastTasksSig: ''
     };
 
@@ -158,6 +159,7 @@ export class BridgeRenderer {
       lastRoleSig: '',
       lastAuthoritySig: '',
       lastMoveSig: '',
+      lastMergeSig: '',
       lastTasksSig: ''
     };
   }
@@ -1151,7 +1153,9 @@ export class BridgeRenderer {
 
         <div class="mcol-act">
           <span class="chain-glyph" data-ref="chainGlyph"></span>
-          <button type="button" class="icon-btn" data-ref="moveBtn" hidden title="Move stream to another category">${svgGlyph('move', 'glyph glyph-xs')}</button>
+          <button type="button" class="icon-btn" data-ref="moveBtn" hidden title="Move stream to another category" aria-label="Move stream category">${svgGlyph('move', 'glyph glyph-xs')}</button>
+          <button type="button" class="icon-btn" data-ref="mergeBtn" hidden title="Merge stream into another stream" aria-label="Merge stream">${svgGlyph('merge', 'glyph glyph-xs')}</button>
+          <button type="button" class="icon-btn cat-glyph-danger" data-ref="deleteBtn" hidden title="Delete stream" aria-label="Delete stream">${svgGlyph('trash', 'glyph glyph-xs')}</button>
           <button type="button" class="icon-btn" data-ref="pauseBtn" title="Freeze stream locally (non-blocking)"></button>
           <button type="button" class="icon-btn" data-ref="focusBtn" title="Lock target on Karen stream canvas">${svgGlyph('target', 'glyph glyph-xs')}</button>
           <button type="button" class="icon-btn" data-ref="inspectBtn" title="Inspect stream details">${svgGlyph('inspect', 'glyph glyph-xs')}</button>
@@ -1176,6 +1180,8 @@ export class BridgeRenderer {
       intel: q('intel'),
       chainGlyph: q('chainGlyph'),
       moveBtn: q('moveBtn'),
+      mergeBtn: q('mergeBtn'),
+      deleteBtn: q('deleteBtn'),
       pauseBtn: q('pauseBtn'),
       focusBtn: q('focusBtn'),
       inspectBtn: q('inspectBtn'),
@@ -1190,6 +1196,14 @@ export class BridgeRenderer {
     refs.moveBtn.addEventListener('click', (e) => {
       e.stopPropagation();
       this.actions.onOpenMoveStream?.(stream.repoId);
+    });
+    refs.mergeBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      this.actions.onOpenMergeStream?.(stream.repoId);
+    });
+    refs.deleteBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      this.actions.onOpenDeleteStream?.(stream.repoId);
     });
     refs.rowEl.addEventListener('mouseenter', () => this.actions.onHoverStream?.(stream.repoId));
     refs.rowEl.addEventListener('mouseleave', () => this.actions.onHoverStream?.(null));
@@ -1234,7 +1248,7 @@ export class BridgeRenderer {
     r.beacon.className = `beacon-dot status-${stream.paused ? 'paused' : liveStatus}`;
     r.beacon.title = stream.paused ? `Paused (+${stream.pausedBuffer.length} buffered)` : liveStatus;
     r.nameBtn.textContent = stream.name;
-    r.nameBtn.title = `${stream.tenantName} / ${stream.groupName} · ${stream.effectiveAuthority?.highestRoleLabel || 'Reader'}`;
+    r.nameBtn.title = `${stream.tenantName} / ${stream.groupName} (${stream.slug}) · ${stream.effectiveAuthority?.highestRoleLabel || 'Reader'}`;
 
     const ownerShort = stream.ownerDisplayName.split(' ')[0] || stream.ownerId;
     r.ownerMeta.innerHTML = `${svgGlyph('user', 'glyph glyph-2xs')}${escapeHtml(ownerShort)}`;
@@ -1298,15 +1312,33 @@ export class BridgeRenderer {
     r.chainGlyph.title = chainStatusLabel(m.chainIntegrity);
     r.chainGlyph.innerHTML = svgGlyph(chainOk ? 'shieldCheck' : 'alert', 'glyph glyph-xs');
 
-    // Move-category glyph (⇄) gated by RBAC
+    // Stream maintenance glyphs (Move ⇄, Merge, Delete) gated by RBAC
+    const canManageRepo = Boolean(stream.effectiveAuthority?.canManageRepo);
     const moveTargets = store.getMoveTargetCategories(stream);
+    const mergeTargets = store.getMergeTargetStreams(stream);
     const isMoving =
       store.categoryAction?.mode === 'move-stream' && store.categoryAction.repoId === stream.repoId;
+    const isMerging =
+      store.categoryAction?.mode === 'merge-stream' && store.categoryAction.repoId === stream.repoId;
+    const isDeleting =
+      store.categoryAction?.mode === 'delete-stream' && store.categoryAction.repoId === stream.repoId;
+
     r.moveBtn.hidden = moveTargets.length === 0;
     r.moveBtn.classList.toggle('is-active', isMoving);
+    r.mergeBtn.hidden = !canManageRepo || mergeTargets.length === 0;
+    r.mergeBtn.classList.toggle('is-active', isMerging);
+    r.deleteBtn.hidden = !canManageRepo;
+    r.deleteBtn.classList.toggle('is-active', isDeleting);
 
-    // Non-clobbering inline stream category move strip
-    const nextMoveKey = isMoving ? `move:${stream.repoId}:${moveTargets.map((g) => g.groupId).join(',')}` : '';
+    // Non-clobbering inline stream maintenance strip (move / merge / delete)
+    const cumulativeEvents = stream.displayMetrics?.totalEvents || 0;
+    const nextMoveKey = isMoving
+      ? `move:${stream.repoId}:${moveTargets.map((g) => g.groupId).join(',')}`
+      : isMerging
+        ? `merge:${stream.repoId}:${mergeTargets.map((t) => `${t.repoId}:${t.groupId}:${t.name}:${t.slug}`).join(',')}`
+        : isDeleting
+          ? `delete:${stream.repoId}`
+          : '';
     if (nextMoveKey !== rec.moveKey) {
       rec.moveKey = nextMoveKey;
       r.moveSlot.innerHTML = '';
@@ -1332,6 +1364,57 @@ export class BridgeRenderer {
           const btn = form.querySelector('.cat-confirm-btn');
           btn.disabled = true;
           const res = await this.actions.onMoveStreamCategory(stream.repoId, targetGroupId);
+          btn.disabled = false;
+          if (res?.ok) store.setCategoryAction(null);
+        });
+        r.moveSlot.appendChild(form);
+      } else if (isMerging && mergeTargets.length > 0) {
+        const form = document.createElement('form');
+        form.className = 'cat-inline-form move-cat-bar merge-stream-bar';
+        const opts = mergeTargets
+          .map((t) => {
+            const evCount = t.displayMetrics?.totalEvents || 0;
+            return `<option value="${escapeHtml(t.repoId)}">${escapeHtml(`${t.name} [${t.groupName}] · ${t.slug} (${evCount} ev)`)}</option>`;
+          })
+          .join('');
+        form.innerHTML = `
+          <span class="cat-inline-badge mono-stat">${svgGlyph('merge', 'glyph glyph-xs')}MERGE</span>
+          <span class="cat-confirm-text">Merge <code>${escapeHtml(stream.name)}</code> (${cumulativeEvents} ev) into</span>
+          <select name="targetRepoId" class="select-input select-xs" aria-label="Target stream to merge into">${opts}</select>
+          <span class="cat-confirm-text">&amp; remove source</span>
+          <div class="cat-inline-btns">
+            <button type="submit" class="icon-btn cat-confirm-btn" title="Merge into selected stream and remove source" aria-label="Confirm merge stream">${svgGlyph('check', 'glyph glyph-xs')}</button>
+            <button type="button" class="icon-btn cat-cancel-btn" title="Cancel" aria-label="Cancel">${svgGlyph('close', 'glyph glyph-xs')}</button>
+          </div>
+        `;
+        form.querySelector('.cat-cancel-btn').addEventListener('click', () => store.setCategoryAction(null));
+        form.addEventListener('submit', async (e) => {
+          e.preventDefault();
+          const targetRepoId = form.querySelector('[name="targetRepoId"]').value;
+          const btn = form.querySelector('.cat-confirm-btn');
+          btn.disabled = true;
+          const res = await this.actions.onMergeStream?.(stream.repoId, targetRepoId);
+          btn.disabled = false;
+          if (res?.ok) store.setCategoryAction(null);
+        });
+        r.moveSlot.appendChild(form);
+      } else if (isDeleting && canManageRepo) {
+        const form = document.createElement('form');
+        form.className = 'cat-inline-form move-cat-bar cat-archive-confirm delete-stream-bar';
+        form.innerHTML = `
+          <span class="cat-inline-badge cat-badge-danger mono-stat">${svgGlyph('trash', 'glyph glyph-xs')}DELETE</span>
+          <span class="cat-confirm-text">Delete stream <code>${escapeHtml(stream.name)}</code> (${cumulativeEvents} ev)? Audit journal stays intact.</span>
+          <div class="cat-inline-btns">
+            <button type="submit" class="icon-btn cat-confirm-danger" title="Confirm delete stream" aria-label="Confirm delete stream">${svgGlyph('check', 'glyph glyph-xs')}</button>
+            <button type="button" class="icon-btn cat-cancel-btn" title="Cancel" aria-label="Cancel">${svgGlyph('close', 'glyph glyph-xs')}</button>
+          </div>
+        `;
+        form.querySelector('.cat-cancel-btn').addEventListener('click', () => store.setCategoryAction(null));
+        form.addEventListener('submit', async (e) => {
+          e.preventDefault();
+          const btn = form.querySelector('.cat-confirm-danger');
+          btn.disabled = true;
+          const res = await this.actions.onDeleteStream?.(stream.repoId);
           btn.disabled = false;
           if (res?.ok) store.setCategoryAction(null);
         });
@@ -1578,7 +1661,7 @@ export class BridgeRenderer {
       return;
     }
 
-    const authSig = `${stream.effectiveAuthority?.canIngest}:${stream.effectiveAuthority?.canManageMembers}:${stream.effectiveAuthority?.canTransferOwnership}`;
+    const authSig = `${stream.effectiveAuthority?.canIngest}:${stream.effectiveAuthority?.canManageRepo}:${stream.effectiveAuthority?.canManageMembers}:${stream.effectiveAuthority?.canTransferOwnership}`;
     const needsShellBuild =
       forceRebuild ||
       this.inspectorCache.repoId !== repoId ||
@@ -1596,6 +1679,7 @@ export class BridgeRenderer {
   _buildInspectorShell(stream, store) {
     const body = $('inspector-body');
     const canIngest = Boolean(stream.effectiveAuthority?.canIngest);
+    const canManageRepo = Boolean(stream.effectiveAuthority?.canManageRepo);
     const canManage = Boolean(stream.effectiveAuthority?.canManageMembers);
     const canTransfer = Boolean(stream.effectiveAuthority?.canTransferOwnership);
 
@@ -1673,6 +1757,33 @@ export class BridgeRenderer {
         }
       </div>
 
+      ${
+        canManageRepo
+          ? `<div class="inspector-block" data-iref="manageBlock">
+              <h4>Stream Maintenance</h4>
+              <div data-iref="mergeWrap">
+                <form id="inspector-merge-form" class="inspector-merge-form">
+                  <select name="targetRepoId" class="select-input select-xs" data-iref="mergeSelect" aria-label="Target stream to merge into"></select>
+                  <button type="submit" class="btn btn-xs btn-accent" data-iref="mergeSubmitBtn">Merge &amp; Keep Target</button>
+                </form>
+              </div>
+              <div class="muted-note" data-iref="mergeEmptyNote" hidden>No other manageable streams in this tenant to merge into.</div>
+              <div class="inspector-danger-row" data-iref="deleteRow">
+                <span class="muted-note">Remove this stream from active views (audit journal preserved).</span>
+                <button type="button" class="btn btn-xs btn-danger" data-iref="deleteTriggerBtn">Delete Stream</button>
+              </div>
+              <div class="inspector-delete-confirm" data-iref="deleteConfirmWrap" hidden>
+                <span class="cat-confirm-text">Confirm delete <code data-iref="deleteConfirmName"></code>?</span>
+                <div class="cat-inline-btns">
+                  <button type="button" class="btn btn-xs btn-danger" data-iref="deleteConfirmBtn">Confirm Delete</button>
+                  <button type="button" class="btn btn-xs btn-ghost" data-iref="deleteCancelBtn">Cancel</button>
+                </div>
+              </div>
+              <div class="inspector-feedback" data-iref="manageFeedback" hidden></div>
+            </div>`
+          : ''
+      }
+
       <div class="inspector-block">
         <h4>Roles</h4>
         <div class="sector-roles" data-iref="roleRoster"></div>
@@ -1723,6 +1834,17 @@ export class BridgeRenderer {
       tailWindow: q('tailWindow'),
       catFilter: q('catFilter'),
       tailList: q('tailList'),
+      mergeWrap: q('mergeWrap'),
+      mergeSelect: q('mergeSelect'),
+      mergeSubmitBtn: q('mergeSubmitBtn'),
+      mergeEmptyNote: q('mergeEmptyNote'),
+      deleteRow: q('deleteRow'),
+      deleteTriggerBtn: q('deleteTriggerBtn'),
+      deleteConfirmWrap: q('deleteConfirmWrap'),
+      deleteConfirmName: q('deleteConfirmName'),
+      deleteConfirmBtn: q('deleteConfirmBtn'),
+      deleteCancelBtn: q('deleteCancelBtn'),
+      manageFeedback: q('manageFeedback'),
       roleRoster: q('roleRoster'),
       emitFeedback: q('emitFeedback'),
       roleFeedback: q('roleFeedback')
@@ -1750,6 +1872,50 @@ export class BridgeRenderer {
         refs.moveSelect.value = store.streamsById.get(stream.repoId)?.groupId || currentGroupId;
       }
     });
+
+    const mergeForm = body.querySelector('#inspector-merge-form');
+    if (mergeForm && refs.mergeSelect && refs.mergeSubmitBtn) {
+      mergeForm.addEventListener('submit', async (e) => {
+        e.preventDefault();
+        const targetRepoId = refs.mergeSelect.value;
+        if (!targetRepoId) return;
+        refs.mergeSubmitBtn.disabled = true;
+        refs.mergeSelect.disabled = true;
+        const res = await this.actions.onMergeStream?.(stream.repoId, targetRepoId);
+        refs.mergeSubmitBtn.disabled = false;
+        refs.mergeSelect.disabled = false;
+        if (!res?.ok && refs.manageFeedback) {
+          refs.manageFeedback.hidden = false;
+          refs.manageFeedback.className = 'inspector-feedback err';
+          refs.manageFeedback.textContent = res?.message || 'Merge failed.';
+        }
+      });
+    }
+
+    if (refs.deleteTriggerBtn && refs.deleteConfirmWrap && refs.deleteConfirmBtn && refs.deleteCancelBtn) {
+      refs.deleteTriggerBtn.addEventListener('click', () => {
+        refs.deleteRow.hidden = true;
+        refs.deleteConfirmWrap.hidden = false;
+      });
+      refs.deleteCancelBtn.addEventListener('click', () => {
+        refs.deleteConfirmWrap.hidden = true;
+        refs.deleteRow.hidden = false;
+      });
+      refs.deleteConfirmBtn.addEventListener('click', async () => {
+        refs.deleteConfirmBtn.disabled = true;
+        refs.deleteCancelBtn.disabled = true;
+        const res = await this.actions.onDeleteStream?.(stream.repoId);
+        refs.deleteConfirmBtn.disabled = false;
+        refs.deleteCancelBtn.disabled = false;
+        if (!res?.ok && refs.manageFeedback) {
+          refs.deleteConfirmWrap.hidden = true;
+          refs.deleteRow.hidden = false;
+          refs.manageFeedback.hidden = false;
+          refs.manageFeedback.className = 'inspector-feedback err';
+          refs.manageFeedback.textContent = res?.message || 'Delete failed.';
+        }
+      });
+    }
 
     const emitForm = body.querySelector('#inspector-emit-form');
     if (emitForm) {
@@ -1815,6 +1981,7 @@ export class BridgeRenderer {
     this.inspectorCache.lastWindowSig = '';
     this.inspectorCache.lastRoleSig = '';
     this.inspectorCache.lastMoveSig = '';
+    this.inspectorCache.lastMergeSig = '';
     this.inspectorCache.lastTasksSig = '';
   }
 
@@ -1827,7 +1994,9 @@ export class BridgeRenderer {
     const tasks = snap.windowTasks;
     const status = computeActivityStatus(stream.displayMetrics?.lastActivityAt, nowMs);
 
-    $('inspector-breadcrumb').textContent = `${stream.tenantName} / ${stream.groupName} · ${stream.ownerDisplayName}`;
+    const breadcrumbEl = $('inspector-breadcrumb');
+    breadcrumbEl.textContent = `${stream.tenantName} / ${stream.groupName} · ${stream.slug} · ${stream.ownerDisplayName}`;
+    breadcrumbEl.title = `repoId: ${stream.repoId}${stream.workspaceId ? ` · workspaceId: ${stream.workspaceId}` : ''}`;
     $('inspector-title').textContent = stream.name;
 
     refs.statusText.textContent = stream.paused
@@ -1848,6 +2017,32 @@ export class BridgeRenderer {
         ...moveTargets.map((g) => `<option value="${escapeHtml(g.groupId)}">→ ${escapeHtml(g.name)}</option>`)
       ].join('');
       refs.moveSelect.value = stream.groupId;
+    }
+
+    // Stream Maintenance: Merge targets & Delete confirmation label
+    if (refs.mergeWrap && refs.mergeSelect) {
+      const mergeTargets = store.getMergeTargetStreams(stream);
+      refs.mergeWrap.hidden = mergeTargets.length === 0;
+      if (refs.mergeEmptyNote) refs.mergeEmptyNote.hidden = mergeTargets.length > 0;
+      const mergeSig = mergeTargets
+        .map((t) => `${t.repoId}:${t.name}:${t.groupName}:${t.slug}`)
+        .join('|');
+      if (mergeSig !== this.inspectorCache.lastMergeSig) {
+        this.inspectorCache.lastMergeSig = mergeSig;
+        const prevVal = refs.mergeSelect.value;
+        refs.mergeSelect.innerHTML = mergeTargets
+          .map((t) => {
+            const evCount = t.displayMetrics?.totalEvents || 0;
+            return `<option value="${escapeHtml(t.repoId)}">${escapeHtml(`${t.name} [${t.groupName}] · ${t.slug} (${evCount} ev)`)}</option>`;
+          })
+          .join('');
+        if (prevVal && mergeTargets.some((t) => t.repoId === prevVal)) {
+          refs.mergeSelect.value = prevVal;
+        }
+      }
+    }
+    if (refs.deleteConfirmName) {
+      refs.deleteConfirmName.textContent = stream.name;
     }
 
     refs.totalEvents.textContent = m.totalEvents.toLocaleString();

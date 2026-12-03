@@ -482,6 +482,8 @@ export class BridgeHttpServer {
         startedAt: new Date(this.startedAtMs).toISOString(),
         capabilities: {
           repoMove: true,
+          repoMerge: true,
+          repoDelete: true,
           categoryManagement: true,
           sseHistoryWindow: true,
           subtasks: true
@@ -509,6 +511,8 @@ export class BridgeHttpServer {
         architecture: 'event-sourced-non-blocking',
         capabilities: {
           repoMove: true,
+          repoMerge: true,
+          repoDelete: true,
           categoryManagement: true,
           sseHistoryWindow: true,
           subtasks: true
@@ -859,7 +863,8 @@ export class BridgeHttpServer {
       const repos = this.engine.projection.listVisibleRepos(actor, {
         tenantId: url.searchParams.get('tenantId') ?? undefined,
         groupId: url.searchParams.get('groupId') ?? undefined,
-        ownerId: url.searchParams.get('ownerId') ?? undefined
+        ownerId: url.searchParams.get('ownerId') ?? undefined,
+        includeArchived: url.searchParams.get('includeArchived') === 'true'
       });
       sendJson(res, 200, { repos });
       return;
@@ -890,6 +895,13 @@ export class BridgeHttpServer {
       if (segments[4] === 'move' && segments.length === 5 && method === 'POST') {
         const body = await readJsonBody(req, this.maxBodyBytes);
         const result = await this.engine.moveRepo(actor, repoId, body);
+        sendJson(res, 200, result);
+        return;
+      }
+
+      if (segments[4] === 'merge' && segments.length === 5 && method === 'POST') {
+        const body = await readJsonBody(req, this.maxBodyBytes);
+        const result = await this.engine.mergeRepo(actor, repoId, body);
         sendJson(res, 200, result);
         return;
       }

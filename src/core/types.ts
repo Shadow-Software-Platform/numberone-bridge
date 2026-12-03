@@ -230,6 +230,7 @@ export const BRIDGE_EVENT_TYPES = [
   'repo.registered',
   'repo.updated',
   'repo.moved',
+  'repo.merged',
   'repo.ownership.transferred',
   'repo.archived',
   'repo.role.granted',
@@ -598,6 +599,7 @@ export interface RepoStreamRecord {
   defaultBranch: string;
   tags: string[];
   status: EntityStatus;
+  mergedIntoRepoId?: string;
   members: Record<string, RepoRole>;
   createdAt: string;
   updatedAt: string;
@@ -651,6 +653,7 @@ export interface RepoStreamSummaryView {
   defaultBranch: string;
   tags: string[];
   status: EntityStatus;
+  mergedIntoRepoId?: string;
   members: Record<string, RepoRole>;
   effectiveAuthority: EffectiveRepoAuthority;
   metrics: StreamMetrics;

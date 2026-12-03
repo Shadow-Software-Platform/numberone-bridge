@@ -389,6 +389,7 @@ export class BridgeProjection implements RbacReadState {
           tracking.bucketMap.set(bMs, b);
         }
       }
+      tracking.samples.sort((a, b) => a.tsMs - b.tsMs);
     }
   }
 
@@ -639,6 +640,33 @@ export class BridgeProjection implements RbacReadState {
         break;
       }
 
+      case 'repo.merged': {
+        const sourceRepoId = String(p.sourceRepoId ?? '');
+        const targetRepoId = String(p.targetRepoId ?? event.repoId ?? '');
+        const source = this.repos[sourceRepoId];
+        const target = this.repos[targetRepoId];
+        if (source) {
+          source.status = 'archived';
+          if (targetRepoId) {
+            source.mergedIntoRepoId = targetRepoId;
+          }
+          source.updatedAt = event.timestamp;
+        }
+        if (target) {
+          if (Array.isArray(p.mergedTags)) {
+            target.tags = p.mergedTags.map(String).slice(0, 24);
+          }
+          if (!target.workspaceId && typeof p.inheritedWorkspaceId === 'string' && p.inheritedWorkspaceId) {
+            target.workspaceId = p.inheritedWorkspaceId;
+          }
+          if (!target.remoteUrl && typeof p.inheritedRemoteUrl === 'string' && p.inheritedRemoteUrl) {
+            target.remoteUrl = p.inheritedRemoteUrl;
+          }
+          target.updatedAt = event.timestamp;
+        }
+        break;
+      }
+
       case 'repo.ownership.transferred': {
         const repoId = String(event.repoId ?? p.repoId ?? '');
         const newOwnerId = String(p.newOwnerId ?? '');
@@ -808,27 +836,37 @@ export class BridgeProjection implements RbacReadState {
       }
     }
 
-    if (!m.firstActivityAt) m.firstActivityAt = event.timestamp;
-    m.lastActivityAt = event.timestamp;
+    if (!m.firstActivityAt || event.timestamp < m.firstActivityAt) {
+      m.firstActivityAt = event.timestamp;
+    }
+    if (!m.lastActivityAt || event.timestamp > m.lastActivityAt) {
+      m.lastActivityAt = event.timestamp;
+    }
 
     const tsMs = Date.parse(event.timestamp);
     if (Number.isFinite(tsMs)) {
+      const prevSample = tracking.samples[tracking.samples.length - 1];
       tracking.samples.push({ tsMs, bytes: totalBytes });
+      if (prevSample && tsMs < prevSample.tsMs) {
+        tracking.samples.sort((a, b) => a.tsMs - b.tsMs);
+      }
       const bMs = Math.floor(tsMs / BUCKET_WINDOW_MS) * BUCKET_WINDOW_MS;
       const b = tracking.bucketMap.get(bMs) ?? { events: 0, bytes: 0 };
       b.events += 1;
       b.bytes += totalBytes;
       tracking.bucketMap.set(bMs, b);
 
-      // Trim expired buckets (> 10 minutes old) to bound memory
-      const cutoffBucket = bMs - BUCKET_COUNT * BUCKET_WINDOW_MS * 2;
+      // Trim expired buckets (> 10 minutes old relative to latest activity) to bound memory
+      const latestTsMs = tracking.samples[tracking.samples.length - 1]?.tsMs ?? tsMs;
+      const latestBucketMs = Math.floor(latestTsMs / BUCKET_WINDOW_MS) * BUCKET_WINDOW_MS;
+      const cutoffBucket = latestBucketMs - BUCKET_COUNT * BUCKET_WINDOW_MS * 2;
       if (tracking.bucketMap.size > BUCKET_COUNT * 3) {
         for (const key of tracking.bucketMap.keys()) {
           if (key < cutoffBucket) tracking.bucketMap.delete(key);
         }
       }
-      // Trim sliding samples (> 5m old)
-      const sampleCutoff = tsMs - SLIDING_SAMPLE_MAX_AGE_MS;
+      // Trim sliding samples (> 5m old relative to latest sample)
+      const sampleCutoff = latestTsMs - SLIDING_SAMPLE_MAX_AGE_MS;
       while (tracking.samples.length > 0 && tracking.samples[0]!.tsMs < sampleCutoff) {
         tracking.samples.shift();
       }
@@ -836,11 +874,19 @@ export class BridgeProjection implements RbacReadState {
 
     this.applyAgentAndTaskStreamProjection(repo, view);
 
+    const prevRecentTail = repo.recentEvents[repo.recentEvents.length - 1];
     repo.recentEvents.push(view);
+    if (prevRecentTail && view.ingestedAt < prevRecentTail.ingestedAt) {
+      repo.recentEvents.sort(
+        (a, b) => a.ingestedAt.localeCompare(b.ingestedAt) || a.bridgeSeq - b.bridgeSeq
+      );
+    }
     if (repo.recentEvents.length > MAX_RECENT_EVENTS_PER_REPO) {
       repo.recentEvents.splice(0, repo.recentEvents.length - MAX_RECENT_EVENTS_PER_REPO);
     }
-    repo.updatedAt = event.timestamp;
+    if (!repo.updatedAt || event.timestamp > repo.updatedAt) {
+      repo.updatedAt = event.timestamp;
+    }
   }
 
   /**
@@ -1015,8 +1061,10 @@ export class BridgeProjection implements RbacReadState {
         ...(view.enrichment?.digest || existing?.enrichmentDigest
           ? { enrichmentDigest: view.enrichment?.digest ?? existing?.enrichmentDigest }
           : {}),
-        startedAt: existing?.startedAt ?? view.ingestedAt,
-        updatedAt: view.ingestedAt,
+        startedAt:
+          existing?.startedAt && existing.startedAt < view.ingestedAt ? existing.startedAt : view.ingestedAt,
+        updatedAt:
+          existing?.updatedAt && existing.updatedAt > view.ingestedAt ? existing.updatedAt : view.ingestedAt,
         ...(terminal ? { endedAt: view.ingestedAt } : existing?.endedAt ? { endedAt: existing.endedAt } : {}),
         ...(exitCode !== undefined ? { exitCode } : {}),
         ...(signal !== undefined ? { signal } : {}),
@@ -1092,8 +1140,10 @@ export class BridgeProjection implements RbacReadState {
         ...(view.enrichment || existing?.enrichment
           ? { enrichment: view.enrichment ?? existing?.enrichment }
           : {}),
-        startedAt: existing?.startedAt ?? view.ingestedAt,
-        updatedAt: view.ingestedAt,
+        startedAt:
+          existing?.startedAt && existing.startedAt < view.ingestedAt ? existing.startedAt : view.ingestedAt,
+        updatedAt:
+          existing?.updatedAt && existing.updatedAt > view.ingestedAt ? existing.updatedAt : view.ingestedAt,
         ...(terminal ? { endedAt: view.ingestedAt } : existing?.endedAt ? { endedAt: existing.endedAt } : {}),
         ...(durationMs !== undefined ? { durationMs } : {}),
         ...(exitCode !== undefined ? { exitCode } : {}),
@@ -1219,6 +1269,7 @@ export class BridgeProjection implements RbacReadState {
       defaultBranch: repo.defaultBranch,
       tags: [...repo.tags],
       status: repo.status,
+      ...(repo.mergedIntoRepoId ? { mergedIntoRepoId: repo.mergedIntoRepoId } : {}),
       members: { ...repo.members },
       effectiveAuthority: authority,
       metrics: this.computeLiveMetrics(repoId, nowMs),
@@ -1431,11 +1482,12 @@ export class BridgeProjection implements RbacReadState {
 
   public listVisibleRepos(
     actor: AuthenticatedPrincipal,
-    filters: { tenantId?: string; groupId?: string; ownerId?: string } = {}
+    filters: { tenantId?: string; groupId?: string; ownerId?: string; includeArchived?: boolean } = {}
   ): RepoStreamSummaryView[] {
     const nowMs = Date.now();
     const out: RepoStreamSummaryView[] = [];
     for (const r of Object.values(this.repos)) {
+      if (!filters.includeArchived && r.status === 'archived') continue;
       if (filters.tenantId && r.tenantId !== filters.tenantId) continue;
       if (filters.groupId && r.groupId !== filters.groupId) continue;
       if (filters.ownerId && r.ownerId !== filters.ownerId) continue;
