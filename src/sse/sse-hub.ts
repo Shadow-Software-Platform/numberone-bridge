@@ -14,6 +14,9 @@ import { AsyncEventStore } from '../store/async-event-store.js';
 
 export interface SseRuntimeMeta {
   devHeaderAuth: boolean;
+  localAuthEnabled?: boolean;
+  localNeedsSetup?: boolean;
+  localAdminEmail?: string | null;
   googleOAuthEnabled?: boolean;
   googleOAuthMode?: 'gis' | 'oauth_code' | null;
   googleClientId?: string | null;
@@ -479,12 +482,14 @@ export class SseHub {
       repoId: client.filter.repoId
     });
 
-    const allPrincipals = this.projection.listActivePrincipals();
+    const allPrincipals = this.projection.listActiveSanitizedPrincipals();
     const visiblePrincipals = (
       client.actor.isSystemAdmin || meta.devHeaderAuth
         ? allPrincipals
         : allPrincipals.filter((p) => p.principalId === client.actor.principalId)
     ).sort((a, b) => a.principalId.localeCompare(b.principalId));
+
+    const visibleDeviceKeys = this.projection.listVisibleDeviceKeys(client.actor);
 
     const archivedStreams = this.projection.listVisibleArchivedRepos(client.actor, {
       tenantId: client.filter.tenantId,
@@ -524,9 +529,13 @@ export class SseHub {
       tenants: this.projection.listVisibleTenants(client.actor),
       groups: this.projection.listVisibleGroups(client.actor, client.filter.tenantId),
       principals: visiblePrincipals,
+      deviceKeys: visibleDeviceKeys,
       recentAuditEvents,
       server: {
         devHeaderAuth: meta.devHeaderAuth,
+        localAuthEnabled: meta.localAuthEnabled !== false,
+        localNeedsSetup: Boolean(meta.localNeedsSetup),
+        localAdminEmail: meta.localAdminEmail ?? null,
         googleOAuthEnabled: Boolean(meta.googleOAuthEnabled),
         googleOAuthMode: meta.googleOAuthMode ?? null,
         googleClientId: meta.googleClientId ?? null,

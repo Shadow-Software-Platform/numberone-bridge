@@ -1,6 +1,7 @@
-import { randomBytes } from 'node:crypto';
+import { createPublicKey, randomBytes } from 'node:crypto';
 import { z } from 'zod';
 import { hashObject, sha256Hex } from '../core/hash.js';
+import { isPasswordHash } from '../core/password.js';
 import { redactSecrets } from '../core/redactor.js';
 import {
   ARCHIVED_CATEGORY_NAME,
@@ -78,6 +79,13 @@ export const IssueTokenInputSchema = z.object({
   principalId: PrincipalIdSchema,
   label: z.string().min(1).max(80).default('default'),
   scopes: z.array(z.string().min(1)).default(['*'])
+});
+
+export const RegisterDeviceKeyInputSchema = z.object({
+  principalId: PrincipalIdSchema.optional(),
+  deviceName: z.string().min(1).max(120).default('This Device'),
+  keyType: z.enum(['ecdsa_p256', 'secret_key']).default('ecdsa_p256'),
+  publicKeySpki: z.string().min(40).max(2048).optional()
 });
 
 export const CreateTenantInputSchema = z.object({
@@ -406,12 +414,160 @@ export function planDeletePrincipal(
       });
     }
   }
+  // Atomically revoke all active Device Security Keys belonging to the deleted user
+  for (const dk of Object.values(projection.deviceKeys)) {
+    if (dk.principalId === principalId && dk.active) {
+      events.push({
+        type: 'device.key.revoked',
+        actorId: actor.principalId,
+        payload: {
+          keyId: dk.keyId,
+          principalId
+        }
+      });
+    }
+  }
   events.push({
     type: 'principal.deleted',
     actorId: actor.principalId,
     payload: { principalId }
   });
   return events;
+}
+
+export function planSetPrincipalPassword(
+  projection: BridgeProjection,
+  actor: AuthenticatedPrincipal,
+  principalId: string,
+  passwordHash: string
+): AppendBridgeEventInput[] {
+  const existing = projection.principals[principalId];
+  if (!existing || existing.status === 'deleted') {
+    throw new BridgeError(404, 'PRINCIPAL_NOT_FOUND', `User "${principalId}" not found.`);
+  }
+  if (!actor.isSystemAdmin && principalId !== actor.principalId) {
+    throw new BridgeError(403, 'FORBIDDEN', 'Only a System Admin may change another user password.');
+  }
+  if (!isPasswordHash(passwordHash)) {
+    throw new BridgeError(400, 'INVALID_PASSWORD_HASH', 'Invalid password hash format.');
+  }
+  return [
+    {
+      type: 'principal.password.set',
+      actorId: actor.principalId,
+      payload: {
+        principalId,
+        passwordHash
+      }
+    }
+  ];
+}
+
+export function planRegisterDeviceKey(
+  projection: BridgeProjection,
+  actor: AuthenticatedPrincipal,
+  rawInput: unknown
+): { events: AppendBridgeEventInput[]; keyId: string; rawDeviceKey?: string } {
+  const input = RegisterDeviceKeyInputSchema.parse(rawInput);
+  const principalId = input.principalId ?? actor.principalId;
+
+  if (!actor.isSystemAdmin && principalId !== actor.principalId) {
+    throw new BridgeError(403, 'FORBIDDEN', 'Cannot register a device security key for another user.');
+  }
+  const target = projection.principals[principalId];
+  if (target?.status === 'deleted') {
+    throw new BridgeError(404, 'PRINCIPAL_NOT_FOUND', `User "${principalId}" not found.`);
+  }
+
+  const keyId = `dkey_${generateUlid()}`;
+  const deviceName = input.deviceName.trim();
+  const events: AppendBridgeEventInput[] = [];
+
+  if (!target) {
+    events.push({
+      type: 'principal.registered',
+      actorId: actor.principalId,
+      payload: {
+        principalId,
+        displayName: actor.displayName || principalId,
+        kind: principalId.startsWith('svc:') ? 'service' : 'human',
+        ...(actor.email ? { email: actor.email } : {}),
+        ...(actor.isSystemAdmin ? { isAdmin: true } : {})
+      }
+    });
+  }
+
+  if (input.keyType === 'ecdsa_p256') {
+    const spkiRaw = (input.publicKeySpki ?? '').trim();
+    if (!spkiRaw) {
+      throw new BridgeError(400, 'MISSING_PUBLIC_KEY', 'ECDSA P-256 device key requires publicKeySpki.');
+    }
+    try {
+      const der = Buffer.from(spkiRaw, 'base64');
+      const pub = createPublicKey({ key: der, format: 'der', type: 'spki' });
+      if (pub.asymmetricKeyType !== 'ec' || pub.asymmetricKeyDetails?.namedCurve !== 'prime256v1') {
+        throw new Error('Curve mismatch');
+      }
+    } catch {
+      throw new BridgeError(400, 'INVALID_PUBLIC_KEY', 'Device public key must be a valid ECDSA P-256 SPKI key.');
+    }
+
+    events.push({
+      type: 'device.key.registered',
+      actorId: actor.principalId,
+      payload: {
+        keyId,
+        principalId,
+        deviceName,
+        keyType: 'ecdsa_p256',
+        publicKeySpki: spkiRaw,
+        prefix: `ecdsa:${keyId.slice(5, 13)}`
+      }
+    });
+    return { events, keyId };
+  }
+
+  // Portable / fallback 256-bit secret key (stored strictly as SHA-256 hash)
+  const rawSecret = `n1b_dkey_${randomBytes(32).toString('base64url')}`;
+  const keyHash = sha256Hex(rawSecret);
+  const prefix = rawSecret.slice(0, 15);
+  events.push({
+    type: 'device.key.registered',
+    actorId: actor.principalId,
+    payload: {
+      keyId,
+      principalId,
+      deviceName,
+      keyType: 'secret_key',
+      keyHash,
+      prefix
+    }
+  });
+  return { events, keyId, rawDeviceKey: rawSecret };
+}
+
+export function planRevokeDeviceKey(
+  projection: BridgeProjection,
+  actor: AuthenticatedPrincipal,
+  keyId: string
+): AppendBridgeEventInput[] {
+  const existing = projection.deviceKeys[keyId];
+  if (!existing || !existing.active) {
+    throw new BridgeError(404, 'DEVICE_KEY_NOT_FOUND', `Device key "${keyId}" not found.`);
+  }
+  if (!actor.isSystemAdmin && existing.principalId !== actor.principalId) {
+    throw new BridgeError(403, 'FORBIDDEN', 'Only the key owner or a System Admin may revoke this device key.');
+  }
+  return [
+    {
+      type: 'device.key.revoked',
+      actorId: actor.principalId,
+      payload: {
+        keyId,
+        principalId: existing.principalId
+      }
+    }
+  ];
 }
 
 export function planIssueApiToken(

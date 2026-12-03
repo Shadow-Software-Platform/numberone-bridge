@@ -1,3 +1,13 @@
+import {
+  clearStoredDeviceKey,
+  createPortableKeyFilePayload,
+  downloadPortableKeyFile,
+  enrollCurrentDeviceKey,
+  getStoredDeviceKeyMeta,
+  parsePortableKeyFileText,
+  signInWithStoredDeviceKey,
+  suggestDeviceName
+} from './js/device-keys.js';
 import { svgGlyph } from './js/formatters.js';
 import { KarenStreamCanvas } from './js/karen-canvas.js';
 import { BridgeRenderer } from './js/renderers.js';
@@ -103,6 +113,30 @@ async function sendCommand(apiPath, method, bodyObj = {}) {
     throw new Error(msg);
   }
   return data;
+}
+
+function getLocalAuthMeta() {
+  const tm = typeof transport !== 'undefined' ? transport.getMetrics() : null;
+  const enabled =
+    store?.server?.localAuthEnabled !== undefined
+      ? Boolean(store.server.localAuthEnabled)
+      : tm?.serverLocalAuthEnabled !== undefined
+        ? Boolean(tm.serverLocalAuthEnabled)
+        : viewerConfig.localAuthEnabled !== undefined
+          ? Boolean(viewerConfig.localAuthEnabled)
+          : true;
+  const needsSetup =
+    store?.server?.localNeedsSetup !== undefined
+      ? Boolean(store.server.localNeedsSetup)
+      : tm?.serverLocalNeedsSetup !== undefined
+        ? Boolean(tm.serverLocalNeedsSetup)
+        : Boolean(viewerConfig.localNeedsSetup);
+  const adminEmail =
+    store?.server?.localAdminEmail ??
+    tm?.serverLocalAdminEmail ??
+    viewerConfig.localAdminEmail ??
+    'onimurasame@gmail.com';
+  return { enabled, needsSetup, adminEmail };
 }
 
 function getGoogleOAuthMeta() {
@@ -279,6 +313,74 @@ function startGoogleLogin() {
   window.location.assign(loginUrl);
 }
 
+function showModalAuthFeedback(message, isError = false) {
+  const el = $('modal-oauth-feedback');
+  if (!el) return;
+  if (!message) {
+    el.hidden = true;
+    return;
+  }
+  el.hidden = false;
+  el.className = `cmd-feedback ${isError ? 'err' : 'ok'}`;
+  el.textContent = message;
+}
+
+function completeSessionSignIn() {
+  const dlg = $('token-dialog');
+  if (dlg?.open) dlg.close();
+  gisInitializedClientId = null;
+  store.setAuthError(null);
+  store.setLocalAuthConfig({ needsSetup: false });
+  renderer.resetCaches();
+  store.resetForPrincipalSwitch();
+  connectActiveSse({ resumeCursor: false });
+}
+
+async function handleOneClickDeviceLogin() {
+  showModalAuthFeedback('');
+  const bannerBtn = $('auth-banner-device-btn');
+  const modalBtn = $('modal-device-login-btn');
+  if (bannerBtn) bannerBtn.disabled = true;
+  if (modalBtn) modalBtn.disabled = true;
+  try {
+    await signInWithStoredDeviceKey({
+      baseUrl: getSafeApiBase(),
+      sendCommand
+    });
+    completeSessionSignIn();
+  } catch (err) {
+    const msg = err?.message || 'Device security key sign-in failed.';
+    if (/revoked|unknown|not found|no longer active/i.test(msg)) {
+      await clearStoredDeviceKey(getSafeApiBase());
+      store.markTransportDirty();
+    }
+    const bannerMsg = $('auth-banner-msg');
+    if (bannerMsg) bannerMsg.textContent = msg;
+    showModalAuthFeedback(msg, true);
+  } finally {
+    if (bannerBtn) bannerBtn.disabled = false;
+    if (modalBtn) modalBtn.disabled = false;
+  }
+}
+
+async function handleKeyFileLogin(file) {
+  if (!file) return;
+  showModalAuthFeedback('');
+  try {
+    const text = await file.text();
+    const parsed = parsePortableKeyFileText(text);
+    await sendCommand('/api/v1/auth/device-key/verify', 'POST', {
+      deviceKey: parsed.deviceKey
+    });
+    completeSessionSignIn();
+  } catch (err) {
+    const msg = err?.message || 'Portable device key sign-in failed.';
+    const bannerMsg = $('auth-banner-msg');
+    if (bannerMsg) bannerMsg.textContent = msg;
+    showModalAuthFeedback(msg, true);
+  }
+}
+
 async function signOutOAuth() {
   try {
     await sendCommand('/api/v1/auth/logout', 'POST', {});
@@ -317,6 +419,8 @@ function showSettingsFeedback(message, isError = false) {
 }
 
 const renderer = new BridgeRenderer({
+  getStoredDeviceKey: () => getStoredDeviceKeyMeta(getSafeApiBase()),
+  getSuggestedDeviceName: () => suggestDeviceName(),
   onAuthBannerVisible: () => {
     const { mode } = getGoogleOAuthMeta();
     if (mode === 'gis') {
@@ -422,13 +526,14 @@ const renderer = new BridgeRenderer({
     }
   },
   // ---- Settings -> Maintenance CRUD Actions ----
-  onSettingsAddUser: async ({ displayName, email, kind, isAdmin }) => {
+  onSettingsAddUser: async ({ displayName, email, kind, isAdmin, password }) => {
     try {
       const res = await sendCommand('/api/v1/users', 'POST', {
         displayName,
         email,
         kind,
-        isAdmin: Boolean(isAdmin)
+        isAdmin: Boolean(isAdmin),
+        ...(password ? { password } : {})
       });
       showSettingsFeedback(`User added · ${res.principal?.displayName || displayName}`);
       return { ok: true };
@@ -454,6 +559,62 @@ const renderer = new BridgeRenderer({
       return { ok: true };
     } catch (err) {
       showSettingsFeedback(err.message, true);
+      return { ok: false, message: err.message };
+    }
+  },
+  onSettingsEnrollThisDevice: async (deviceName) => {
+    try {
+      const res = await enrollCurrentDeviceKey({
+        baseUrl: getSafeApiBase(),
+        deviceName,
+        sendCommand,
+        actor: store.actor
+      });
+      showSettingsFeedback(
+        `Device Security Key saved on this device · ${res.deviceKey.deviceName} (${res.mode === 'ecdsa_p256' ? 'ECDSA P-256' : 'Secret Key'})`
+      );
+      store.markTransportDirty();
+      renderer.renderSettingsMaintenance(store, true);
+      return { ok: true };
+    } catch (err) {
+      showSettingsFeedback(err.message || 'Could not save device security key.', true);
+      return { ok: false, message: err.message };
+    }
+  },
+  onSettingsGeneratePortableKey: async (deviceName) => {
+    try {
+      const res = await sendCommand('/api/v1/auth/device-keys', 'POST', {
+        deviceName: deviceName || 'Portable Device Key',
+        keyType: 'secret_key'
+      });
+      const payload = createPortableKeyFilePayload({
+        deviceKey: res.deviceKey,
+        rawDeviceKey: res.rawDeviceKey,
+        actor: store.actor,
+        endpoint: getSafeApiBase()
+      });
+      const filename = downloadPortableKeyFile(payload);
+      showSettingsFeedback(
+        `Portable Security Key generated & downloaded (${filename}) — keep this file safe on your device or USB.`
+      );
+      return { ok: true, filename };
+    } catch (err) {
+      showSettingsFeedback(err.message || 'Could not generate portable key file.', true);
+      return { ok: false, message: err.message };
+    }
+  },
+  onSettingsRevokeDeviceKey: async (keyId, deviceName, isThisDevice) => {
+    try {
+      await sendCommand(`/api/v1/auth/device-keys/${encodeURIComponent(keyId)}`, 'DELETE', {});
+      if (isThisDevice) {
+        await clearStoredDeviceKey(getSafeApiBase());
+      }
+      showSettingsFeedback(`Device Security Key revoked · ${deviceName || keyId}`);
+      store.markTransportDirty();
+      renderer.renderSettingsMaintenance(store, true);
+      return { ok: true };
+    } catch (err) {
+      showSettingsFeedback(err.message || 'Could not revoke device key.', true);
       return { ok: false, message: err.message };
     }
   },
@@ -601,6 +762,11 @@ const transport = new SseTransport({
   onIntegrityVerified: (report) => store.applyIntegrityReport(report),
   onAuthRequired: (_msg, info) => {
     if (info) {
+      store.setLocalAuthConfig({
+        enabled: info.localAuthEnabled,
+        needsSetup: info.localNeedsSetup,
+        adminEmail: info.localAdminEmail
+      });
       store.setGoogleOAuthConfig({
         enabled: info.googleOAuthEnabled,
         mode: info.googleOAuthMode,
@@ -932,16 +1098,27 @@ function wireEvents() {
   });
   $('diag-resync-btn').addEventListener('click', () => transport.reconnectFresh());
 
-  // Auth banner & topbar Google OAuth controls
+  // Auth banner, topbar & modal controls (Local Auth, Device Security Keys, Optional Google OAuth, Bearer Token)
   const openAuthDialog = () => {
     const dialogEl = $('token-dialog');
     const ep = $('endpoint-input');
     if (ep) ep.value = authState.baseUrl === defaultBasePath ? '' : authState.baseUrl;
     $('token-input').value = authState.token;
 
-    const oauthEnabled = Boolean(
-      store.server.googleOAuthEnabled || transport.getMetrics().serverGoogleOAuthEnabled
+    const localMeta = getLocalAuthMeta();
+    const oauthMeta = getGoogleOAuthMeta();
+    const storedKey = getStoredDeviceKeyMeta(getSafeApiBase());
+    const isCookieSignedIn = Boolean(
+      store.actor &&
+        (store.actor.authMethod === 'google_oauth' ||
+          store.actor.authMethod === 'local_password' ||
+          store.actor.authMethod === 'device_key')
     );
+
+    const localSetupEl = $('modal-local-setup');
+    const localLoginEl = $('modal-local-login');
+    const deviceKeyCard = $('modal-device-key-card');
+    const deviceKeyDesc = $('modal-device-key-desc');
     const oauthSec = $('modal-oauth-section');
     const oauthDiv = $('modal-oauth-divider');
     const signedOutEl = $('modal-oauth-signedout');
@@ -949,45 +1126,101 @@ function wireEvents() {
     const issuedBox = $('modal-issued-token-box');
     const oauthFb = $('modal-oauth-feedback');
 
-    if (oauthSec) oauthSec.hidden = !oauthEnabled;
-    if (oauthDiv) oauthDiv.hidden = !oauthEnabled;
     if (issuedBox) issuedBox.hidden = true;
     if (oauthFb) oauthFb.hidden = true;
 
-    const isGoogle = Boolean(store.actor && store.actor.authMethod === 'google_oauth');
-    if (signedOutEl) signedOutEl.hidden = isGoogle;
+    const showLocalSetup = localMeta.enabled && localMeta.needsSetup && !isCookieSignedIn;
+    const showLocalLogin = localMeta.enabled && !localMeta.needsSetup && !isCookieSignedIn;
+
+    if (localSetupEl) {
+      localSetupEl.hidden = !showLocalSetup;
+      if (showLocalSetup) {
+        const emailIn = $('local-setup-email');
+        if (emailIn && !emailIn.value) emailIn.value = localMeta.adminEmail || 'onimurasame@gmail.com';
+        const pwIn = $('local-setup-password');
+        const cfIn = $('local-setup-confirm');
+        if (pwIn) pwIn.value = '';
+        if (cfIn) cfIn.value = '';
+      }
+    }
+
+    if (localLoginEl) {
+      localLoginEl.hidden = !showLocalLogin;
+      if (showLocalLogin) {
+        const hasDeviceKey = Boolean(storedKey?.keyId);
+        if (deviceKeyCard) deviceKeyCard.hidden = !hasDeviceKey;
+        if (hasDeviceKey && deviceKeyDesc) {
+          deviceKeyDesc.textContent = `${storedKey.deviceName || 'This Device'}${storedKey.email ? ` · ${storedKey.email}` : ''}`;
+        }
+        const emailIn = $('local-login-email');
+        if (emailIn && !emailIn.value && storedKey?.email) {
+          emailIn.value = storedKey.email;
+        }
+        const pwIn = $('local-login-password');
+        if (pwIn) pwIn.value = '';
+      }
+    }
+
     if (signedInEl) {
-      signedInEl.hidden = !isGoogle;
-      if (isGoogle) {
+      signedInEl.hidden = !isCookieSignedIn;
+      if (isCookieSignedIn) {
         const nameEl = $('modal-oauth-name');
         const emailEl = $('modal-oauth-email');
         const roleEl = $('modal-oauth-role');
+        const methodEl = $('modal-auth-method-pill');
+        const switchBtn = $('modal-oauth-switch-btn');
+        const saveDevBtn = $('modal-save-device-key-btn');
         if (nameEl) nameEl.textContent = store.actor.displayName || store.actor.principalId;
         if (emailEl) emailEl.textContent = store.actor.email || store.actor.principalId;
         if (roleEl) {
           roleEl.textContent = store.actor.isSystemAdmin ? 'SYSTEM ADMIN' : 'MEMBER';
           roleEl.classList.toggle('is-member', !store.actor.isSystemAdmin);
         }
+        if (methodEl) {
+          methodEl.textContent =
+            store.actor.authMethod === 'device_key'
+              ? 'DEVICE KEY'
+              : store.actor.authMethod === 'google_oauth'
+                ? 'GOOGLE'
+                : 'LOCAL';
+        }
+        if (switchBtn) {
+          switchBtn.hidden = store.actor.authMethod !== 'google_oauth';
+        }
+        if (saveDevBtn) {
+          const enrolled = Boolean(storedKey?.keyId && store.deviceKeysById.has(storedKey.keyId));
+          saveDevBtn.textContent = enrolled ? 'Manage Device Keys' : 'Save Device Key';
+        }
       }
     }
-    dialogEl?.showModal();
-    if (oauthEnabled && !isGoogle && getGoogleOAuthMeta().mode === 'gis') {
+
+    if (oauthSec) oauthSec.hidden = !oauthMeta.enabled || isCookieSignedIn;
+    if (signedOutEl) signedOutEl.hidden = isCookieSignedIn;
+    if (oauthDiv) oauthDiv.hidden = !(localMeta.enabled || oauthMeta.enabled || isCookieSignedIn);
+
+    if (dialogEl && !dialogEl.open) {
+      dialogEl.showModal();
+    }
+    if (oauthMeta.enabled && !isCookieSignedIn && oauthMeta.mode === 'gis') {
       void renderGisButtons();
     }
   };
 
   // Settings -> Maintenance Modal controls
   const settingsDialog = $('settings-dialog');
-  const openSettingsDialog = () => {
+  const openSettingsDialog = (initialTab = null) => {
     if (!store.actor) return;
     showSettingsFeedback('');
     store.setSettingsEdit(null);
+    if (initialTab) {
+      store.setSettingsTab(initialTab);
+    }
     renderer.renderSettingsMaintenance(store, true);
     if (settingsDialog && !settingsDialog.open) {
       settingsDialog.showModal();
     }
   };
-  $('settings-btn')?.addEventListener('click', openSettingsDialog);
+  $('settings-btn')?.addEventListener('click', () => openSettingsDialog());
   $('settings-close-btn')?.addEventListener('click', () => settingsDialog?.close());
   document.querySelectorAll('[data-settings-tab]').forEach((tabBtn) => {
     tabBtn.addEventListener('click', () => {
@@ -1005,7 +1238,12 @@ function wireEvents() {
     store.toggleShowArchived();
   });
 
+  $('token-dialog-close-btn')?.addEventListener('click', () => $('token-dialog')?.close());
   $('auth-banner-open-btn').addEventListener('click', openAuthDialog);
+  $('auth-banner-local-btn')?.addEventListener('click', openAuthDialog);
+  $('topbar-signin-btn')?.addEventListener('click', openAuthDialog);
+  $('auth-banner-device-btn')?.addEventListener('click', () => void handleOneClickDeviceLogin());
+  $('modal-device-login-btn')?.addEventListener('click', () => void handleOneClickDeviceLogin());
   $('auth-banner-google-btn')?.addEventListener('click', startGoogleLogin);
   $('topbar-google-signin-btn')?.addEventListener('click', startGoogleLogin);
   $('auth-user-chip-btn')?.addEventListener('click', openAuthDialog);
@@ -1013,6 +1251,119 @@ function wireEvents() {
   $('modal-google-login-btn')?.addEventListener('click', startGoogleLogin);
   $('modal-oauth-switch-btn')?.addEventListener('click', startGoogleLogin);
   $('modal-oauth-logout-btn')?.addEventListener('click', () => void signOutOAuth());
+
+  $('local-setup-form')?.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    showModalAuthFeedback('');
+    const email = ($('local-setup-email')?.value || '').trim();
+    const password = $('local-setup-password')?.value || '';
+    const confirm = $('local-setup-confirm')?.value || '';
+    const saveDevice = Boolean($('local-setup-save-device')?.checked);
+    if (password.length < 6) {
+      showModalAuthFeedback('Password must be at least 6 characters.', true);
+      return;
+    }
+    if (password !== confirm) {
+      showModalAuthFeedback('Passwords do not match.', true);
+      return;
+    }
+    const btn = $('local-setup-submit-btn');
+    if (btn) btn.disabled = true;
+    try {
+      const setupRes = await sendCommand('/api/v1/auth/local/setup', 'POST', { email, password });
+      if (saveDevice) {
+        try {
+          await enrollCurrentDeviceKey({
+            baseUrl: getSafeApiBase(),
+            deviceName: suggestDeviceName(),
+            sendCommand,
+            actor: setupRes.actor
+          });
+        } catch {
+          // Local setup succeeded even if browser storage restricted device key persistence
+        }
+      }
+      completeSessionSignIn();
+    } catch (err) {
+      showModalAuthFeedback(err?.message || 'Could not complete first-time admin setup.', true);
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+  });
+
+  $('local-login-form')?.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    showModalAuthFeedback('');
+    const email = ($('local-login-email')?.value || '').trim();
+    const password = $('local-login-password')?.value || '';
+    const saveDevice = Boolean($('local-login-save-device')?.checked);
+    const btn = $('local-login-submit-btn');
+    if (btn) btn.disabled = true;
+    try {
+      const loginRes = await sendCommand('/api/v1/auth/local/login', 'POST', { email, password });
+      if (saveDevice) {
+        try {
+          await enrollCurrentDeviceKey({
+            baseUrl: getSafeApiBase(),
+            deviceName: suggestDeviceName(),
+            sendCommand,
+            actor: loginRes.actor
+          });
+        } catch {
+          // Sign-in succeeded even if device key enrollment was skipped
+        }
+      }
+      completeSessionSignIn();
+    } catch (err) {
+      showModalAuthFeedback(err?.message || 'Invalid email or password.', true);
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+  });
+
+  $('modal-keyfile-login-btn')?.addEventListener('click', () => {
+    const fileInput = $('device-key-file-input');
+    if (fileInput) {
+      fileInput.value = '';
+      fileInput.click();
+    }
+  });
+  $('device-key-file-input')?.addEventListener('change', (e) => {
+    const file = e.target?.files?.[0];
+    if (file) {
+      void handleKeyFileLogin(file);
+    }
+  });
+
+  $('modal-save-device-key-btn')?.addEventListener('click', async () => {
+    const storedKey = getStoredDeviceKeyMeta(getSafeApiBase());
+    const alreadyEnrolled = Boolean(storedKey?.keyId && store.deviceKeysById.has(storedKey.keyId));
+    if (alreadyEnrolled) {
+      $('token-dialog')?.close();
+      openSettingsDialog('devices');
+      return;
+    }
+    const btn = $('modal-save-device-key-btn');
+    if (btn) btn.disabled = true;
+    try {
+      const res = await enrollCurrentDeviceKey({
+        baseUrl: getSafeApiBase(),
+        deviceName: suggestDeviceName(),
+        sendCommand,
+        actor: store.actor
+      });
+      showModalAuthFeedback(
+        `Saved Device Security Key (${res.deviceKey.deviceName}) — next time sign in with 1 click!`
+      );
+      if (btn) btn.textContent = 'Manage Device Keys';
+      store.markTransportDirty();
+    } catch (err) {
+      showModalAuthFeedback(err?.message || 'Could not save Device Security Key.', true);
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+  });
+
   $('modal-issue-token-btn')?.addEventListener('click', async () => {
     const fb = $('modal-oauth-feedback');
     const box = $('modal-issued-token-box');

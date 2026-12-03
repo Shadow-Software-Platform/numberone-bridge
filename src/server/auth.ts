@@ -4,17 +4,21 @@ import { AuthenticatedPrincipal, PrincipalIdSchema } from '../core/types.js';
 import { BridgeError } from '../domain/commands.js';
 import { BridgeProjection } from '../projections/bridge-projection.js';
 import { GoogleOAuthConfig, GoogleOAuthManager } from './google-oauth.js';
+import { LocalAuthConfig, LocalAuthManager } from './local-auth.js';
 
 export interface AuthConfig {
   adminToken?: string;
   allowDevHeaderAuth?: boolean;
   googleOAuth?: GoogleOAuthConfig | GoogleOAuthManager;
+  /** Local Email + Password & Device Security Key auth (enabled by default unless explicitly set to `false`). */
+  localAuth?: LocalAuthConfig | LocalAuthManager | false;
 }
 
 export interface ResolvedAuthConfig {
   adminToken?: string;
   allowDevHeaderAuth: boolean;
   googleOAuth?: GoogleOAuthManager;
+  localAuth?: LocalAuthManager;
 }
 
 export function resolveAuthConfig(config?: AuthConfig): ResolvedAuthConfig {
@@ -25,10 +29,21 @@ export function resolveAuthConfig(config?: AuthConfig): ResolvedAuthConfig {
         ? new GoogleOAuthManager(config.googleOAuth)
         : undefined;
 
+  const localAuth =
+    config?.localAuth === false
+      ? undefined
+      : config?.localAuth instanceof LocalAuthManager
+        ? config.localAuth
+        : new LocalAuthManager(
+            config?.localAuth ??
+              (googleOAuth ? { adminEmails: Array.from(googleOAuth.adminEmails) } : {})
+          );
+
   return {
     adminToken: config?.adminToken,
     allowDevHeaderAuth: Boolean(config?.allowDevHeaderAuth),
-    googleOAuth
+    googleOAuth,
+    localAuth
   };
 }
 
@@ -53,8 +68,8 @@ function extractBearerToken(req: IncomingMessage, url: URL): string | null {
  *     - Checked in constant time against configured `adminToken` (if set)
  *     - Looked up via SHA-256 hash in event-sourced `ApiTokenRecord` projection
  *  2. Signed HttpOnly Google OAuth 2.0 / OIDC session cookie (`n1b_session`) when Google OAuth is enabled
- *     - Verified via HMAC-SHA256, expiry, server revocation list, and active `adminEmails` / allowlist policy
- *  3. Explicit opt-in dev header (`X-Bridge-Principal` or `?principal=`) when `allowDevHeaderAuth` is true.
+ *  3. Signed HttpOnly Local Auth / Device Security Key session cookie (`n1b_local_session`) when Local Auth is enabled
+ *  4. Explicit opt-in dev header (`X-Bridge-Principal` or `?principal=`) when `allowDevHeaderAuth` is true.
  */
 export function authenticateRequest(
   req: IncomingMessage,
@@ -86,7 +101,8 @@ export function authenticateRequest(
         principalId: tokenRecord.principalId,
         displayName: principal?.displayName ?? tokenRecord.principalId,
         ...(principal?.email ? { email: principal.email } : {}),
-        isSystemAdmin: tokenRecord.principalId === 'system:admin',
+        isSystemAdmin:
+          tokenRecord.principalId === 'system:admin' || principal?.isAdmin === true,
         authMethod: 'api_token'
       };
     }
@@ -96,19 +112,37 @@ export function authenticateRequest(
 
   const oauthManager =
     config.googleOAuth instanceof GoogleOAuthManager ? config.googleOAuth : undefined;
+  const localAuthManager =
+    config.localAuth instanceof LocalAuthManager ? config.localAuth : undefined;
 
   if (oauthManager) {
     const oauthPrincipal = oauthManager.verifySessionFromRequest(req, projection);
     if (oauthPrincipal) {
       return oauthPrincipal;
     }
-    if (oauthManager.hasSessionCookie(req) && !config.allowDevHeaderAuth) {
-      throw new BridgeError(
-        401,
-        'SESSION_EXPIRED',
-        'Google OAuth session expired or revoked. Sign in with Google again.'
-      );
+  }
+
+  if (localAuthManager) {
+    const localPrincipal = localAuthManager.verifySessionFromRequest(req, projection);
+    if (localPrincipal) {
+      return localPrincipal;
     }
+  }
+
+  if (oauthManager && oauthManager.hasSessionCookie(req) && !config.allowDevHeaderAuth) {
+    throw new BridgeError(
+      401,
+      'SESSION_EXPIRED',
+      'Google OAuth session expired or revoked. Sign in again.'
+    );
+  }
+
+  if (localAuthManager && localAuthManager.hasSessionCookie(req) && !config.allowDevHeaderAuth) {
+    throw new BridgeError(
+      401,
+      'SESSION_EXPIRED',
+      'Local session expired or revoked. Sign in again.'
+    );
   }
 
   if (config.allowDevHeaderAuth) {
@@ -129,7 +163,7 @@ export function authenticateRequest(
       principalId,
       displayName: known?.displayName ?? (principalId === 'system:admin' ? 'Bridge System Admin' : principalId),
       ...(known?.email ? { email: known.email } : {}),
-      isSystemAdmin: principalId === 'system:admin',
+      isSystemAdmin: principalId === 'system:admin' || known?.isAdmin === true,
       authMethod: 'dev_header'
     };
   }
@@ -138,8 +172,10 @@ export function authenticateRequest(
     401,
     'UNAUTHORIZED',
     oauthManager
-      ? 'Authentication required. Sign in with Google or provide Authorization: Bearer <token>.'
-      : 'Missing authentication credentials. Provide Authorization: Bearer <token>.'
+      ? 'Authentication required. Sign in with your account, Device Key, Google, or Authorization: Bearer <token>.'
+      : localAuthManager
+        ? 'Authentication required. Sign in with Email & Password, Device Key, or Authorization: Bearer <token>.'
+        : 'Missing authentication credentials. Provide Authorization: Bearer <token>.'
   );
 }
 

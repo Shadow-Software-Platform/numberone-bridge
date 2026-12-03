@@ -1330,4 +1330,209 @@ describeBrowser('Real Headless Chromium Browser E2E — Category Maintenance, Mo
     );
     expect(forbiddenReads).toEqual([]);
   }, 45_000);
+
+  it('completes zero-cloud Local Admin first-time setup, real WebCrypto ECDSA P-256 1-click Device Key login, Portable Key File login, Settings Device Keys & User password management, and revocation', async () => {
+    const dataDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'n1-bridge-e2e-local-auth-'));
+    tempDirs.push(dataDir);
+
+    const engine = new BridgeEngine({ dataDir });
+    const server = new BridgeHttpServer({
+      engine,
+      port: 0,
+      auth: {
+        allowDevHeaderAuth: false
+        // Zero Google OAuth, zero adminToken — 100% local on your machine!
+      }
+    });
+    activeServers.push(server);
+    const { url } = await server.listen();
+
+    // Capture the downloaded .n1b-device-key.json blob text in Chromium so we can feed it right back into the Key File picker!
+    const captureDownloadInitScript = `
+      window.__capturedKeyFileText = null;
+      const origCreateObjectURL = URL.createObjectURL.bind(URL);
+      URL.createObjectURL = (blob) => {
+        if (blob && typeof blob.text === 'function') {
+          blob.text().then((t) => { window.__capturedKeyFileText = t; });
+        }
+        return origCreateObjectURL(blob);
+      };
+    `;
+
+    const browser = await MinimalCdpClient.launch(url, captureDownloadInitScript);
+
+    // 1. Fresh Bridge opens with First-Time Local Setup banner (zero Google buttons!)
+    await browser.waitForCondition(
+      `document.getElementById('auth-required-banner')?.hidden === false && document.getElementById('auth-banner-local-btn')?.hidden === false && document.getElementById('auth-banner-google-btn')?.hidden === true`,
+      10_000,
+      'Local auth first-time setup banner visible'
+    );
+
+    // Click "Create Admin Password" -> opens #token-dialog on First-Time Local Admin Setup
+    await browser.eval(`document.getElementById('auth-banner-local-btn').click()`);
+    await browser.waitForCondition(
+      `document.getElementById('token-dialog')?.open === true && document.getElementById('modal-local-setup')?.hidden === false`,
+      5000,
+      'First-time local admin setup form visible'
+    );
+
+    // Verify pre-filled default admin email onimurasame@gmail.com and checked "Save Device Security Key"
+    const setupDefaults = await browser.eval<{ email: string; saveChecked: boolean }>(`({
+      email: document.getElementById('local-setup-email')?.value || '',
+      saveChecked: Boolean(document.getElementById('local-setup-save-device')?.checked)
+    })`);
+    expect(setupDefaults.email).toBe('onimurasame@gmail.com');
+    expect(setupDefaults.saveChecked).toBe(true);
+
+    // Submit First-Time Admin Setup with real WebCrypto ECDSA P-256 key stored in IndexedDB!
+    await browser.eval(`(() => {
+      document.getElementById('local-setup-password').value = 'LocalAdminSecret!2026';
+      document.getElementById('local-setup-confirm').value = 'LocalAdminSecret!2026';
+      document.getElementById('local-setup-submit-btn').click();
+    })()`);
+
+    await browser.waitForCondition(
+      `document.getElementById('sse-state-label')?.textContent?.trim() === 'LIVE' && document.getElementById('auth-user-chip')?.hidden === false && document.getElementById('auth-user-label')?.textContent?.trim() === 'onimurasame@gmail.com' && document.getElementById('auth-admin-pill')?.hidden === false`,
+      12_000,
+      'Signed in via Local Admin Setup and SSE LIVE'
+    );
+
+    // 2. Open Settings -> Device Keys tab -> verify non-extractable ECDSA-P256 THIS DEVICE key is hydrated via SSE!
+    await browser.eval(`document.getElementById('settings-btn').click()`);
+    await browser.waitForCondition(`document.getElementById('settings-dialog')?.open === true`, 5000, 'Settings dialog opened');
+    await browser.eval(`document.getElementById('settings-tab-devices').click()`);
+    await browser.waitForCondition(
+      `document.querySelector('#settings-devices-list .settings-row')?.textContent?.includes('THIS DEVICE') === true && document.querySelector('#settings-devices-list .settings-row')?.textContent?.includes('ECDSA-P256') === true`,
+      8000,
+      'ECDSA-P256 THIS DEVICE key hydrated live via SSE'
+    );
+
+    // 3. Generate a Portable Key File (.n1b-device-key.json) from Settings -> Device Keys
+    await browser.eval(`(() => {
+      const f = document.getElementById('settings-generate-keyfile-form');
+      f.querySelector('input[name="deviceName"]').value = 'USB Backup Key';
+      f.querySelector('button[type="submit"]').click();
+    })()`);
+    await browser.waitForCondition(
+      `typeof window.__capturedKeyFileText === 'string' && window.__capturedKeyFileText.includes('n1b_dkey_') && document.getElementById('settings-count-devices')?.textContent?.trim() === '2'`,
+      8000,
+      'Portable Key File generated, downloaded, and rendered live over SSE'
+    );
+
+    // 4. Switch to Settings -> Users tab and add a member user with a local password
+    await browser.eval(`document.getElementById('settings-tab-users').click()`);
+    await browser.waitForCondition(`document.getElementById('settings-add-user-form') !== null`, 5000, 'Users tab open');
+    await browser.eval(`(() => {
+      const f = document.getElementById('settings-add-user-form');
+      f.querySelector('input[name="displayName"]').value = 'Bob Local';
+      f.querySelector('input[name="email"]').value = 'bob@example.com';
+      f.querySelector('input[name="password"]').value = 'BobLocalPass#99';
+      f.querySelector('button[type="submit"]').click();
+    })()`);
+    await browser.waitForCondition(
+      `document.querySelector('.settings-row[data-principal-id="user:bob@example.com"] .settings-pwd-pill') !== null`,
+      8000,
+      'Bob Local added with PWD badge over SSE'
+    );
+
+    // Close Settings and Sign Out
+    await browser.eval(`document.getElementById('settings-close-btn').click()`);
+    await browser.waitForCondition(`document.getElementById('settings-dialog')?.open === false`, 3000, 'Settings closed');
+    await browser.eval(`document.getElementById('auth-signout-btn').click()`);
+
+    // 5. After sign-out, banner immediately shows 1-Click Device Key Sign In button!
+    await browser.waitForCondition(
+      `document.getElementById('auth-required-banner')?.hidden === false && document.getElementById('auth-banner-device-btn')?.hidden === false`,
+      10_000,
+      '1-Click Device Key Sign In button visible on banner after sign-out'
+    );
+
+    // Click 1-Click Device Key Sign In -> real WebCrypto ECDSA P-256 challenge-response -> LIVE SSE with 1 click!
+    await browser.eval(`document.getElementById('auth-banner-device-btn').click()`);
+    await browser.waitForCondition(
+      `document.getElementById('sse-state-label')?.textContent?.trim() === 'LIVE' && document.getElementById('auth-user-label')?.textContent?.trim() === 'onimurasame@gmail.com' && document.getElementById('auth-admin-pill')?.hidden === false`,
+      12_000,
+      'Signed back in with 1-click Device Security Key!'
+    );
+
+    // 6. Revoke THIS DEVICE key in Settings -> Device Keys, sign out, verify 1-click button disappears
+    await browser.eval(`document.getElementById('settings-btn').click()`);
+    await browser.waitForCondition(`document.getElementById('settings-dialog')?.open === true`, 5000, 'Settings reopened');
+    await browser.eval(`document.getElementById('settings-tab-devices').click()`);
+    await browser.waitForCondition(
+      `Array.from(document.querySelectorAll('#settings-devices-list .settings-row')).some(r => r.textContent.includes('THIS DEVICE'))`,
+      5000,
+      'THIS DEVICE key visible in Settings'
+    );
+    await browser.eval(`(() => {
+      const row = Array.from(document.querySelectorAll('#settings-devices-list .settings-row')).find(r => r.textContent.includes('THIS DEVICE'));
+      row.querySelector('[data-revoke-device-btn]').click();
+    })()`);
+    await browser.waitForCondition(
+      `document.getElementById('settings-count-devices')?.textContent?.trim() === '1'`,
+      8000,
+      'THIS DEVICE key revoked live over SSE'
+    );
+
+    await browser.eval(`document.getElementById('settings-close-btn').click()`);
+    await browser.eval(`document.getElementById('auth-signout-btn').click()`);
+    await browser.waitForCondition(
+      `document.getElementById('auth-required-banner')?.hidden === false && document.getElementById('auth-banner-device-btn')?.hidden === true`,
+      10_000,
+      '1-click device button hidden after revoking key'
+    );
+
+    // 7. Sign in as Bob Local via Email + Password!
+    await browser.eval(`document.getElementById('auth-banner-local-btn').click()`);
+    await browser.waitForCondition(
+      `document.getElementById('token-dialog')?.open === true && document.getElementById('modal-local-login')?.hidden === false`,
+      5000,
+      'Local Email+Password login form visible'
+    );
+    await browser.eval(`(() => {
+      document.getElementById('local-login-email').value = 'bob@example.com';
+      document.getElementById('local-login-password').value = 'BobLocalPass#99';
+      document.getElementById('local-login-save-device').checked = false;
+      document.getElementById('local-login-submit-btn').click();
+    })()`);
+    await browser.waitForCondition(
+      `document.getElementById('sse-state-label')?.textContent?.trim() === 'LIVE' && document.getElementById('auth-user-label')?.textContent?.trim() === 'bob@example.com' && document.getElementById('auth-admin-pill')?.hidden === true`,
+      12_000,
+      'Bob Local signed in via Email+Password as non-admin member'
+    );
+
+    // 8. Sign out and sign back in as Admin using the downloaded Portable Key File (.n1b-device-key.json)!
+    await browser.eval(`document.getElementById('auth-signout-btn').click()`);
+    await browser.waitForCondition(
+      `document.getElementById('auth-required-banner')?.hidden === false`,
+      10_000,
+      'Signed out Bob'
+    );
+    await browser.eval(`document.getElementById('auth-banner-local-btn').click()`);
+    await browser.waitForCondition(
+      `document.getElementById('token-dialog')?.open === true && document.getElementById('device-key-file-input') !== null`,
+      5000,
+      'Key file input available'
+    );
+    await browser.eval(`(() => {
+      const input = document.getElementById('device-key-file-input');
+      const dt = new DataTransfer();
+      dt.items.add(new File([window.__capturedKeyFileText], 'usb-backup-key.n1b-device-key.json', { type: 'application/json' }));
+      input.files = dt.files;
+      input.dispatchEvent(new Event('change', { bubbles: true }));
+    })()`);
+    await browser.waitForCondition(
+      `document.getElementById('sse-state-label')?.textContent?.trim() === 'LIVE' && document.getElementById('auth-user-label')?.textContent?.trim() === 'onimurasame@gmail.com' && document.getElementById('auth-admin-pill')?.hidden === false`,
+      12_000,
+      'Signed in as Admin via Portable Key File (.n1b-device-key.json)!'
+    );
+
+    expect(browser.pageErrors).toEqual([]);
+    const forbiddenReads = browser.networkRequests.filter(
+      (r) =>
+        r.method === 'GET' &&
+        /\/api\/v1\/(aggregations|repos|events|tenants|groups|principals|users|auth\/device-keys)/.test(r.url)
+    );
+    expect(forbiddenReads).toEqual([]);
+  }, 55_000);
 });

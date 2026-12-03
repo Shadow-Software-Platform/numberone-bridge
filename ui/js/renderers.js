@@ -406,11 +406,46 @@ export class BridgeRenderer {
     const lagStat = $('loop-lag-stat');
     const authBanner = $('auth-required-banner');
     const authBannerMsg = $('auth-banner-msg');
+    const authBannerDeviceBtn = $('auth-banner-device-btn');
+    const authBannerDeviceLabel = $('auth-banner-device-label');
+    const authBannerLocalBtn = $('auth-banner-local-btn');
     const authBannerGoogleBtn = $('auth-banner-google-btn');
+    const authBannerOpenBtn = $('auth-banner-open-btn');
     const oauthEnabled = Boolean(store.server.googleOAuthEnabled || tm.serverGoogleOAuthEnabled);
+    const localAuthEnabled =
+      store.server.localAuthEnabled !== undefined
+        ? Boolean(store.server.localAuthEnabled)
+        : tm.serverLocalAuthEnabled !== undefined
+          ? Boolean(tm.serverLocalAuthEnabled)
+          : true;
+    const localNeedsSetup =
+      store.server.localNeedsSetup !== undefined
+        ? Boolean(store.server.localNeedsSetup)
+        : Boolean(tm.serverLocalNeedsSetup);
+    const storedDeviceKey = this.actions.getStoredDeviceKey?.() || null;
 
+    if (authBannerDeviceBtn) {
+      const showDeviceQuick = localAuthEnabled && !localNeedsSetup && Boolean(storedDeviceKey?.keyId);
+      authBannerDeviceBtn.hidden = !showDeviceQuick;
+      if (showDeviceQuick && authBannerDeviceLabel) {
+        authBannerDeviceLabel.textContent = `1-Click: ${storedDeviceKey.deviceName || 'Device Key'}`;
+      }
+    }
+    if (authBannerLocalBtn) {
+      authBannerLocalBtn.hidden = !localAuthEnabled;
+      authBannerLocalBtn.textContent = localNeedsSetup ? 'Create Admin Password' : 'Sign In';
+      authBannerLocalBtn.className =
+        localAuthEnabled && !localNeedsSetup && storedDeviceKey?.keyId
+          ? 'btn btn-xs btn-subtle'
+          : 'btn btn-xs btn-accent';
+    }
     if (authBannerGoogleBtn) {
       authBannerGoogleBtn.hidden = !oauthEnabled;
+    }
+    if (authBannerOpenBtn) {
+      authBannerOpenBtn.textContent = localAuthEnabled || oauthEnabled ? 'Token' : 'Set Token';
+      authBannerOpenBtn.className =
+        localAuthEnabled || oauthEnabled ? 'btn btn-xs btn-ghost' : 'btn btn-xs btn-accent';
     }
 
     if (tm.state === 'live') {
@@ -426,9 +461,13 @@ export class BridgeRenderer {
         authBannerMsg.textContent =
           knownErr ||
           tm.lastErrorDetail ||
-          (oauthEnabled
-            ? 'Sign in with Google or provide a Bearer token to open the live SSE stream.'
-            : 'Provide a valid Bearer token to open the live SSE stream.');
+          (localAuthEnabled && localNeedsSetup
+            ? 'First-time local setup: create an Admin password to start using Bridge.'
+            : localAuthEnabled
+              ? 'Sign in with Email & Password, your saved Device Security Key, or a Bearer token.'
+              : oauthEnabled
+                ? 'Sign in with Google or provide a Bearer token to open the live SSE stream.'
+                : 'Provide a valid Bearer token to open the live SSE stream.');
         if (oauthEnabled) {
           this.actions.onAuthBannerVisible?.();
         }
@@ -491,6 +530,8 @@ export class BridgeRenderer {
     const userAvatar = $('auth-user-avatar');
     const userLabel = $('auth-user-label');
     const adminPill = $('auth-admin-pill');
+    const topbarSigninBtn = $('topbar-signin-btn');
+    const topbarSigninLabel = $('topbar-signin-label');
     const topbarGoogleBtn = $('topbar-google-signin-btn');
     const settingsBtn = $('settings-btn');
 
@@ -506,15 +547,30 @@ export class BridgeRenderer {
     }
 
     const oauthEnabled = Boolean(store.server.googleOAuthEnabled || tm?.serverGoogleOAuthEnabled);
-    const isGoogleSignedIn = Boolean(store.actor && store.actor.authMethod === 'google_oauth');
+    const localAuthEnabled =
+      store.server.localAuthEnabled !== undefined
+        ? Boolean(store.server.localAuthEnabled)
+        : tm?.serverLocalAuthEnabled !== undefined
+          ? Boolean(tm.serverLocalAuthEnabled)
+          : true;
+    const localNeedsSetup =
+      store.server.localNeedsSetup !== undefined
+        ? Boolean(store.server.localNeedsSetup)
+        : Boolean(tm?.serverLocalNeedsSetup);
+    const isCookieSignedIn = Boolean(
+      store.actor &&
+        (store.actor.authMethod === 'google_oauth' ||
+          store.actor.authMethod === 'local_password' ||
+          store.actor.authMethod === 'device_key')
+    );
 
     if (settingsBtn) {
       settingsBtn.hidden = !store.actor;
     }
 
     if (userChip) {
-      userChip.hidden = !isGoogleSignedIn;
-      if (isGoogleSignedIn) {
+      userChip.hidden = !isCookieSignedIn;
+      if (isCookieSignedIn) {
         const display = store.actor.email || store.actor.displayName || store.actor.principalId;
         const initial = String(store.actor.displayName || store.actor.email || 'U')
           .trim()
@@ -526,9 +582,18 @@ export class BridgeRenderer {
       }
     }
 
+    if (topbarSigninBtn) {
+      const needsLocalSignIn =
+        localAuthEnabled && !isCookieSignedIn && !store.server.devHeaderAuth && (!store.actor || tm?.state === 'unauthorized');
+      topbarSigninBtn.hidden = !needsLocalSignIn;
+      if (needsLocalSignIn && topbarSigninLabel) {
+        topbarSigninLabel.textContent = localNeedsSetup ? 'Setup Admin' : 'Sign in';
+      }
+    }
+
     if (topbarGoogleBtn) {
       const needsGoogleSignIn =
-        oauthEnabled && !isGoogleSignedIn && !store.server.devHeaderAuth && (!store.actor || tm?.state === 'unauthorized');
+        oauthEnabled && !isCookieSignedIn && !store.server.devHeaderAuth && (!store.actor || tm?.state === 'unauthorized');
       topbarGoogleBtn.hidden = !needsGoogleSignIn;
     }
   }
@@ -1007,7 +1072,13 @@ export class BridgeRenderer {
       btn.disabled = true;
       const res = await this.actions.onCreateCategory(tenantId, { name, slug, description });
       btn.disabled = false;
-      if (res?.ok) store.setCategoryAction(null);
+      if (
+        res?.ok &&
+        store.categoryAction?.mode === 'create' &&
+        store.categoryAction.tenantId === tenantId
+      ) {
+        store.setCategoryAction(null);
+      }
     });
     queueMicrotask(() => nameIn.focus());
     return form;
@@ -1037,7 +1108,13 @@ export class BridgeRenderer {
       btn.disabled = true;
       const res = await this.actions.onUpdateCategory(groupId, { name, description });
       btn.disabled = false;
-      if (res?.ok) store.setCategoryAction(null);
+      if (
+        res?.ok &&
+        store.categoryAction?.mode === 'edit' &&
+        store.categoryAction.groupId === groupId
+      ) {
+        store.setCategoryAction(null);
+      }
     });
     queueMicrotask(() => {
       nameIn.focus();
@@ -1105,7 +1182,13 @@ export class BridgeRenderer {
       if (btn) btn.disabled = true;
       const res = await this.actions.onArchiveCategory(groupId, targetId);
       if (btn) btn.disabled = false;
-      if (res?.ok) store.setCategoryAction(null);
+      if (
+        res?.ok &&
+        store.categoryAction?.mode === 'archive' &&
+        store.categoryAction.groupId === groupId
+      ) {
+        store.setCategoryAction(null);
+      }
     });
     return bar;
   }
@@ -2192,7 +2275,7 @@ export class BridgeRenderer {
     this._updateSelectIfChanged('cmd-role-repo', `<option value="">Select Repo…</option>${repoOpts}`);
   }
 
-  // ---- Settings -> Maintenance Modal (100% SSE-Hydrated Users / Tenants / Categories CRUD) ----
+  // ---- Settings -> Maintenance Modal (100% SSE-Hydrated Users / Tenants / Categories / Device Keys CRUD) ----
 
   renderSettingsMaintenance(store, force = false) {
     const body = $('settings-panel-body');
@@ -2215,13 +2298,19 @@ export class BridgeRenderer {
           a.name.localeCompare(b.name)
         );
       });
+    const deviceKeys = Array.from(store.deviceKeysById.values())
+      .filter((dk) => dk && dk.active)
+      .sort((a, b) => String(b.createdAt || '').localeCompare(String(a.createdAt || '')));
+    const storedKey = this.actions.getStoredDeviceKey?.() || null;
 
     const cUsers = $('settings-count-users');
     const cTenants = $('settings-count-tenants');
     const cCats = $('settings-count-categories');
+    const cDevices = $('settings-count-devices');
     if (cUsers) cUsers.textContent = String(users.length);
     if (cTenants) cTenants.textContent = String(tenants.length);
     if (cCats) cCats.textContent = String(groups.length);
+    if (cDevices) cDevices.textContent = String(deviceKeys.length);
 
     document.querySelectorAll('[data-settings-tab]').forEach((btn) => {
       const active = btn.dataset.settingsTab === store.settingsTab;
@@ -2241,7 +2330,15 @@ export class BridgeRenderer {
       edit: store.settingsEdit,
       actor: store.actor?.principalId,
       isAdmin: Boolean(store.actor?.isSystemAdmin),
-      users: users.map((u) => [u.principalId, u.displayName, u.email || '', u.kind, Boolean(u.isAdmin)]),
+      storedKeyId: storedKey?.keyId || null,
+      users: users.map((u) => [
+        u.principalId,
+        u.displayName,
+        u.email || '',
+        u.kind,
+        Boolean(u.isAdmin),
+        Boolean(u.hasPassword)
+      ]),
       tenants: tenants.map((t) => [t.tenantId, t.name, t.description, streamCountsByTenant.get(t.tenantId) || 0]),
       groups: groups.map((g) => [
         g.groupId,
@@ -2250,7 +2347,8 @@ export class BridgeRenderer {
         g.description,
         Boolean(g.systemCategory),
         streamCountsByGroup.get(g.groupId) || 0
-      ])
+      ]),
+      devices: deviceKeys.map((dk) => [dk.keyId, dk.principalId, dk.deviceName, dk.keyType, dk.prefix])
     });
     if (!force && sig === this.lastSettingsSig) return;
     this.lastSettingsSig = sig;
@@ -2260,6 +2358,8 @@ export class BridgeRenderer {
       this._renderSettingsUsersTab(body, users, store);
     } else if (store.settingsTab === 'tenants') {
       this._renderSettingsTenantsTab(body, tenants, groups, streamCountsByTenant, store);
+    } else if (store.settingsTab === 'devices') {
+      this._renderSettingsDevicesTab(body, deviceKeys, storedKey, store);
     } else {
       this._renderSettingsCategoriesTab(body, groups, tenants, streamCountsByGroup, store);
     }
@@ -2273,10 +2373,11 @@ export class BridgeRenderer {
       addForm.id = 'settings-add-user-form';
       addForm.className = 'settings-add-form';
       addForm.innerHTML = `
-        <div class="settings-section-title">Add User (Google OAuth &amp; RBAC)</div>
+        <div class="settings-section-title">Add User (Local Login &amp; RBAC)</div>
         <div class="settings-form-grid">
           <input name="displayName" class="text-input text-xs" placeholder="Full name (e.g. Jane Doe)" required maxlength="120" autocomplete="off" />
-          <input name="email" type="email" class="text-input text-xs" placeholder="Google email (e.g. jane@example.com)" required maxlength="180" autocomplete="off" />
+          <input name="email" type="email" class="text-input text-xs" placeholder="Email (e.g. jane@example.com)" required maxlength="180" autocomplete="off" />
+          <input name="password" type="password" class="text-input text-xs" placeholder="Password (min 6 chars, optional)" minlength="6" maxlength="256" autocomplete="new-password" />
           <select name="kind" class="select-input select-xs" aria-label="User kind">
             <option value="human" selected>Human</option>
             <option value="service">Service</option>
@@ -2291,13 +2392,15 @@ export class BridgeRenderer {
       addForm.addEventListener('submit', async (e) => {
         e.preventDefault();
         const fd = new FormData(addForm);
+        const password = String(fd.get('password') || '');
         const btn = addForm.querySelector('button[type="submit"]');
         if (btn) btn.disabled = true;
         const res = await this.actions.onSettingsAddUser?.({
           displayName: String(fd.get('displayName') || '').trim(),
           email: String(fd.get('email') || '').trim(),
           kind: String(fd.get('kind') || 'human'),
-          isAdmin: fd.get('isAdmin') === 'on'
+          isAdmin: fd.get('isAdmin') === 'on',
+          ...(password ? { password } : {})
         });
         if (btn) btn.disabled = false;
         if (res?.ok) addForm.reset();
@@ -2335,7 +2438,8 @@ export class BridgeRenderer {
         row.innerHTML = `
           <form class="settings-edit-form" data-edit-user="${escapeHtml(u.principalId)}">
             <input name="displayName" class="text-input text-xs" value="${escapeHtml(u.displayName)}" placeholder="Display name" required maxlength="120" />
-            <input name="email" type="email" class="text-input text-xs" value="${escapeHtml(u.email || '')}" placeholder="Google email" maxlength="180" />
+            <input name="email" type="email" class="text-input text-xs" value="${escapeHtml(u.email || '')}" placeholder="Email" maxlength="180" />
+            <input name="password" type="password" class="text-input text-xs" placeholder="New password (optional)" minlength="6" maxlength="256" autocomplete="new-password" />
             <select name="kind" class="select-input select-xs">
               <option value="human"${u.kind === 'human' ? ' selected' : ''}>Human</option>
               <option value="service"${u.kind === 'service' ? ' selected' : ''}>Service</option>
@@ -2356,10 +2460,12 @@ export class BridgeRenderer {
         form.addEventListener('submit', async (e) => {
           e.preventDefault();
           const fd = new FormData(form);
+          const newPassword = String(fd.get('password') || '');
           const payload = {
             displayName: String(fd.get('displayName') || '').trim(),
             email: String(fd.get('email') || '').trim() || null,
-            kind: String(fd.get('kind') || u.kind)
+            kind: String(fd.get('kind') || u.kind),
+            ...(newPassword ? { password: newPassword } : {})
           };
           if (!isBuiltInAdmin) {
             payload.isAdmin = fd.get('isAdmin') === 'on';
@@ -2372,11 +2478,15 @@ export class BridgeRenderer {
           u.isAdmin || isBuiltInAdmin
             ? `<span class="auth-admin-pill mono-stat">ADMIN</span>`
             : `<span class="settings-role-pill mono-stat">${escapeHtml(u.kind.toUpperCase())}</span>`;
+        const pwdPill = u.hasPassword
+          ? `<span class="settings-pwd-pill mono-stat" title="Local email+password login enabled">PWD</span>`
+          : '';
         row.innerHTML = `
           <div class="settings-row-main">
             <div class="settings-row-title">
               <strong>${escapeHtml(u.displayName)}</strong>
               ${badgeHtml}
+              ${pwdPill}
               ${isSelf ? '<span class="settings-self-pill mono-stat">YOU</span>' : ''}
             </div>
             <div class="settings-row-meta mono-stat">
@@ -2400,6 +2510,118 @@ export class BridgeRenderer {
         });
       }
 
+      list.appendChild(row);
+    }
+
+    container.appendChild(list);
+  }
+
+  _renderSettingsDevicesTab(container, deviceKeys, storedKey, store) {
+    const suggestedName = this.actions.getSuggestedDeviceName?.() || 'This Device';
+    const currentDeviceRegistered = Boolean(
+      storedKey?.keyId && deviceKeys.some((dk) => dk.keyId === storedKey.keyId)
+    );
+
+    const enrollForm = document.createElement('form');
+    enrollForm.id = 'settings-enroll-device-form';
+    enrollForm.className = 'settings-add-form';
+    enrollForm.innerHTML = `
+      <div class="settings-section-title">
+        Save Security Key on This Device
+        <span class="settings-hint">${
+          currentDeviceRegistered
+            ? `Active key stored (${escapeHtml(storedKey.deviceName || storedKey.keyId)}) — enroll again to replace it`
+            : 'Stores a non-extractable ECDSA P-256 key in this browser for 1-click sign-in'
+        }</span>
+      </div>
+      <div class="settings-form-grid">
+        <input name="deviceName" class="text-input text-xs" value="${escapeHtml(suggestedName)}" placeholder="Device label (e.g. My Laptop)" required maxlength="120" autocomplete="off" />
+        <button type="submit" class="btn btn-xs btn-accent">${currentDeviceRegistered ? 'Rotate This Device Key' : 'Save Key on This Device'}</button>
+      </div>
+    `;
+    enrollForm.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const fd = new FormData(enrollForm);
+      const deviceName = String(fd.get('deviceName') || '').trim();
+      const btn = enrollForm.querySelector('button[type="submit"]');
+      if (btn) btn.disabled = true;
+      await this.actions.onSettingsEnrollThisDevice?.(deviceName);
+      if (btn) btn.disabled = false;
+    });
+    container.appendChild(enrollForm);
+
+    const fileForm = document.createElement('form');
+    fileForm.id = 'settings-generate-keyfile-form';
+    fileForm.className = 'settings-add-form';
+    fileForm.innerHTML = `
+      <div class="settings-section-title">
+        Portable Device Security Key File
+        <span class="settings-hint">Download a <code>.n1b-device-key.json</code> file to keep on a device or USB drive (stored strictly as a SHA-256 hash on Bridge)</span>
+      </div>
+      <div class="settings-form-grid">
+        <input name="deviceName" class="text-input text-xs" placeholder="Portable key label (e.g. USB Backup Key)" required maxlength="120" autocomplete="off" />
+        <button type="submit" class="btn btn-xs btn-subtle">Generate &amp; Download Key File</button>
+      </div>
+    `;
+    fileForm.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const fd = new FormData(fileForm);
+      const deviceName = String(fd.get('deviceName') || '').trim();
+      const btn = fileForm.querySelector('button[type="submit"]');
+      if (btn) btn.disabled = true;
+      const res = await this.actions.onSettingsGeneratePortableKey?.(deviceName);
+      if (btn) btn.disabled = false;
+      if (res?.ok) fileForm.reset();
+    });
+    container.appendChild(fileForm);
+
+    const list = document.createElement('div');
+    list.className = 'settings-list';
+    list.id = 'settings-devices-list';
+
+    if (deviceKeys.length === 0) {
+      list.innerHTML = `<div class="dash-empty-inline">No Device Security Keys registered yet. Save a key above for 1-click sign-in on this device.</div>`;
+      container.appendChild(list);
+      return;
+    }
+
+    for (const dk of deviceKeys) {
+      const isThisDevice = Boolean(storedKey?.keyId && storedKey.keyId === dk.keyId);
+      const owner = store.principalsById.get(dk.principalId);
+      const ownerLabel = owner?.email || owner?.displayName || dk.principalId;
+      const typePill =
+        dk.keyType === 'ecdsa_p256'
+          ? '<span class="settings-pwd-pill mono-stat" title="Non-extractable WebCrypto ECDSA P-256 key">ECDSA-P256</span>'
+          : '<span class="settings-role-pill mono-stat" title="Portable SHA-256 hashed secret key">KEY FILE</span>';
+
+      const row = document.createElement('div');
+      row.className = 'settings-row';
+      row.dataset.deviceKeyId = dk.keyId;
+      row.innerHTML = `
+        <div class="settings-row-main">
+          <div class="settings-row-title">
+            <strong>${escapeHtml(dk.deviceName)}</strong>
+            ${typePill}
+            ${isThisDevice ? '<span class="auth-admin-pill mono-stat">THIS DEVICE</span>' : ''}
+          </div>
+          <div class="settings-row-meta mono-stat">
+            <span>${escapeHtml(ownerLabel)}</span>
+            <span>·</span>
+            <span>${escapeHtml(dk.prefix)}</span>
+            <span>·</span>
+            <span>${escapeHtml((dk.createdAt || '').slice(0, 10))}</span>
+          </div>
+        </div>
+        <div class="settings-row-actions">
+          <button type="button" class="btn btn-xs btn-danger-subtle" data-revoke-device-btn="1">Revoke</button>
+        </div>
+      `;
+      row.querySelector('[data-revoke-device-btn]')?.addEventListener('click', async (e) => {
+        const btn = e.currentTarget;
+        btn.disabled = true;
+        await this.actions.onSettingsRevokeDeviceKey?.(dk.keyId, dk.deviceName, isThisDevice);
+        btn.disabled = false;
+      });
       list.appendChild(row);
     }
 

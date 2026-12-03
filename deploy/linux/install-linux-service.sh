@@ -16,6 +16,9 @@ BRIDGE_PORT="${BRIDGE_PORT:-8080}"
 BRIDGE_ADMIN_TOKEN="${BRIDGE_ADMIN_TOKEN:-}"
 BRIDGE_ADMIN_EMAIL="${BRIDGE_ADMIN_EMAIL:-}"
 BRIDGE_ADMIN_EMAILS="${BRIDGE_ADMIN_EMAILS:-}"
+BRIDGE_ADMIN_PASSWORD="${BRIDGE_ADMIN_PASSWORD:-}"
+BRIDGE_ADMIN_PASSWORD_HASH="${BRIDGE_ADMIN_PASSWORD_HASH:-}"
+BRIDGE_LOCAL_AUTH="${BRIDGE_LOCAL_AUTH:-true}"
 BRIDGE_GOOGLE_CLIENT_ID="${BRIDGE_GOOGLE_CLIENT_ID:-}"
 BRIDGE_GOOGLE_CLIENT_SECRET="${BRIDGE_GOOGLE_CLIENT_SECRET:-}"
 BRIDGE_GOOGLE_REDIRECT_URI="${BRIDGE_GOOGLE_REDIRECT_URI:-}"
@@ -33,6 +36,14 @@ while [[ $# -gt 0 ]]; do
       ;;
     --admin-emails)
       BRIDGE_ADMIN_EMAILS="${2:-}"
+      shift 2
+      ;;
+    --admin-password)
+      BRIDGE_ADMIN_PASSWORD="${2:-}"
+      shift 2
+      ;;
+    --admin-password-hash)
+      BRIDGE_ADMIN_PASSWORD_HASH="${2:-}"
       shift 2
       ;;
     --google-client-id)
@@ -53,9 +64,9 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 ENV_FILE="${CONF_DIR}/bridge.env"
 
-# ---- STEP 1 (REQUIRED): Admin Google Email ----
-# Must be configured first so the administrator can immediately sign in with Google OAuth
-# and manage Users, Tenants, and Categories in Settings -> Maintenance.
+# ---- STEP 1 (REQUIRED): Administrator Email ----
+# Must be configured first so the administrator can immediately sign in locally
+# (or optionally via Google OAuth) and manage Users, Tenants, Categories, and Device Keys.
 EFFECTIVE_ADMIN_EMAILS="${BRIDGE_ADMIN_EMAILS:-${BRIDGE_ADMIN_EMAIL}}"
 if [[ -z "${EFFECTIVE_ADMIN_EMAILS}" && -f "${ENV_FILE}" ]]; then
   EXISTING_ADMINS="$(grep -E '^BRIDGE_ADMIN_EMAILS=' "${ENV_FILE}" 2>/dev/null | head -n 1 | cut -d= -f2- || true)"
@@ -64,8 +75,8 @@ fi
 
 if [[ -z "${EFFECTIVE_ADMIN_EMAILS}" ]]; then
   if [[ -t 0 ]]; then
-    echo "=== Step 1 (Required): Administrator Google Email ==="
-    read -r -p "Enter Admin Google email [onimurasame@gmail.com]: " INPUT_ADMIN_EMAIL
+    echo "=== Step 1 (Required): Administrator Email (Zero Cloud Required) ==="
+    read -r -p "Enter Admin email [onimurasame@gmail.com]: " INPUT_ADMIN_EMAIL
     EFFECTIVE_ADMIN_EMAILS="${INPUT_ADMIN_EMAIL:-onimurasame@gmail.com}"
   else
     echo "Error (Step 1): BRIDGE_ADMIN_EMAIL (or --admin-email / BRIDGE_ADMIN_EMAILS) is required as the first step of installation (e.g. BRIDGE_ADMIN_EMAIL=onimurasame@gmail.com)." >&2
@@ -93,11 +104,18 @@ fi
 BRIDGE_ADMIN_EMAILS="$(IFS=,; echo "${VALIDATED_ADMINS[*]}")"
 echo "[n1-bridge] Step 1 complete — Admin email(s): ${BRIDGE_ADMIN_EMAILS}"
 
-# ---- STEP 2 (Simplest Google OAuth — Client ID only, no secret required) ----
-if [[ -z "${BRIDGE_GOOGLE_CLIENT_ID}" && ! -f "${ENV_FILE}" && -t 0 ]]; then
-  echo "=== Step 2: Google OAuth Web Client ID (no Client Secret required) ==="
-  read -r -p "Enter Google OAuth Client ID (or press Enter to configure later in ${ENV_FILE}): " INPUT_CLIENT_ID
-  BRIDGE_GOOGLE_CLIENT_ID="${INPUT_CLIENT_ID:-}"
+# ---- STEP 2: Local Admin Password (Optional at install — or set in browser on first visit) ----
+if [[ -z "${BRIDGE_ADMIN_PASSWORD}" && -z "${BRIDGE_ADMIN_PASSWORD_HASH}" && ! -f "${ENV_FILE}" && -t 0 ]]; then
+  echo "=== Step 2: Local Admin Password (Device Security Keys enabled automatically) ==="
+  read -r -s -p "Enter Local Admin password (min 6 chars, or Enter to set in browser on first visit): " INPUT_ADMIN_PASS
+  echo ""
+  if [[ -n "${INPUT_ADMIN_PASS}" ]]; then
+    if [[ "${#INPUT_ADMIN_PASS}" -lt 6 ]]; then
+      echo "Error (Step 2): Password must be at least 6 characters." >&2
+      exit 1
+    fi
+    BRIDGE_ADMIN_PASSWORD="${INPUT_ADMIN_PASS}"
+  fi
 fi
 
 if [[ "${EUID}" -ne 0 ]]; then
@@ -120,6 +138,22 @@ fi
 if [[ ! -f "${REPO_ROOT}/dist/cli.js" ]]; then
   echo "Error: ${REPO_ROOT}/dist/cli.js not found. Run 'npm ci && npm run build' first." >&2
   exit 1
+fi
+
+# Hash plaintext BRIDGE_ADMIN_PASSWORD with Node scrypt so plaintext is never written to bridge.env
+if [[ -n "${BRIDGE_ADMIN_PASSWORD}" && -z "${BRIDGE_ADMIN_PASSWORD_HASH}" ]]; then
+  if [[ "${#BRIDGE_ADMIN_PASSWORD}" -lt 6 ]]; then
+    echo "Error (Step 2): BRIDGE_ADMIN_PASSWORD must be at least 6 characters." >&2
+    exit 1
+  fi
+  BRIDGE_ADMIN_PASSWORD_HASH="$(BRIDGE_PW_INPUT="${BRIDGE_ADMIN_PASSWORD}" "${NODE_BIN}" -e "
+    const crypto = require('node:crypto');
+    const pw = process.env.BRIDGE_PW_INPUT || '';
+    const salt = crypto.randomBytes(16);
+    const derived = crypto.scryptSync(pw, salt, 64, { N: 16384, r: 8, p: 1, maxmem: 64 * 1024 * 1024 });
+    process.stdout.write('scrypt$16384$8$1$' + salt.toString('hex') + '$' + derived.toString('hex'));
+  ")"
+  unset BRIDGE_ADMIN_PASSWORD
 fi
 
 # Create dedicated unprivileged system user
@@ -172,9 +206,12 @@ BRIDGE_TRUST_PROXY=true
 BRIDGE_LOG_FORMAT=json
 BRIDGE_SHUTDOWN_DRAIN_MS=2000
 BRIDGE_ADMIN_TOKEN=${BRIDGE_ADMIN_TOKEN}
-# Required Step 1 Admin Google email(s)
+# Required Step 1 Admin email(s)
 BRIDGE_ADMIN_EMAILS=${BRIDGE_ADMIN_EMAILS}
-# Simplest Google OAuth: set BRIDGE_GOOGLE_CLIENT_ID only (no Client Secret needed!)
+# Local Email + Password & Device Security Keys (default — zero cloud required)
+BRIDGE_LOCAL_AUTH=${BRIDGE_LOCAL_AUTH}
+BRIDGE_ADMIN_PASSWORD_HASH=${BRIDGE_ADMIN_PASSWORD_HASH}
+# Optional Google OAuth (leave blank for 100% local login)
 BRIDGE_GOOGLE_CLIENT_ID=${BRIDGE_GOOGLE_CLIENT_ID}
 BRIDGE_GOOGLE_CLIENT_SECRET=${BRIDGE_GOOGLE_CLIENT_SECRET}
 BRIDGE_GOOGLE_REDIRECT_URI=${BRIDGE_GOOGLE_REDIRECT_URI}

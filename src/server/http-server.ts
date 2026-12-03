@@ -5,9 +5,12 @@ import type { AddressInfo } from 'node:net';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { ZodError } from 'zod';
+import { verifyPassword } from '../core/password.js';
 import {
   AggregationGroupBy,
+  DeviceKeyRecord,
   GroupRole,
+  PrincipalRecord,
   RepoRole,
   TenantRole
 } from '../core/types.js';
@@ -197,6 +200,11 @@ export class BridgeHttpServer {
 
     this.engine.sseHub.setRuntimeMetaProvider(() => ({
       devHeaderAuth: Boolean(this.auth.allowDevHeaderAuth),
+      localAuthEnabled: Boolean(this.auth.localAuth),
+      localNeedsSetup: this.auth.localAuth
+        ? this.auth.localAuth.needsInitialSetup(this.engine.projection)
+        : false,
+      localAdminEmail: this.auth.localAuth?.primaryAdminEmail ?? null,
       googleOAuthEnabled: Boolean(this.auth.googleOAuth),
       googleOAuthMode: this.auth.googleOAuth?.mode ?? null,
       googleClientId: this.auth.googleOAuth?.clientId ?? null,
@@ -224,6 +232,16 @@ export class BridgeHttpServer {
   public async listen(): Promise<{ host: string; port: number; url: string; protocol: 'http' | 'https' }> {
     this.draining = false;
     await this.engine.start();
+    if (this.auth.localAuth) {
+      await this.auth.localAuth.ensureSessionKey(this.engine.store.dataDir);
+      if (this.auth.localAuth.bootstrapPassword || this.auth.localAuth.bootstrapPasswordHash) {
+        await this.engine.bootstrapLocalAdmin({
+          adminEmail: this.auth.localAuth.primaryAdminEmail,
+          password: this.auth.localAuth.bootstrapPassword,
+          passwordHash: this.auth.localAuth.bootstrapPasswordHash
+        });
+      }
+    }
     if (this.auth.googleOAuth) {
       await this.auth.googleOAuth.ensureSessionKey(this.engine.store.dataDir);
     }
@@ -434,6 +452,7 @@ export class BridgeHttpServer {
       if (this.serveUi && (method === 'GET' || method === 'HEAD')) {
         if (routedPathname === '/viewer-config.js') {
           const oauth = this.auth.googleOAuth;
+          const local = this.auth.localAuth;
           const payload = JSON.stringify({
             viewerName: VIEWER_PRODUCT_NAME,
             version: this.version,
@@ -441,6 +460,12 @@ export class BridgeHttpServer {
             platform: this.platform,
             defaultPort: DEFAULT_BRIDGE_PORT,
             listenPort: this.boundAddress?.port ?? this.port,
+            localAuthEnabled: Boolean(local),
+            localNeedsSetup: local ? local.needsInitialSetup(this.engine.projection) : false,
+            localAdminEmail:
+              local && local.needsInitialSetup(this.engine.projection)
+                ? local.primaryAdminEmail
+                : null,
             googleOAuthEnabled: Boolean(oauth),
             googleOAuthMode: oauth?.mode ?? null,
             googleClientId: oauth?.clientId ?? null,
@@ -564,6 +589,14 @@ export class BridgeHttpServer {
         sse: this.engine.sseHub.getStats(),
         features: {
           devHeaderAuth: Boolean(this.auth.allowDevHeaderAuth),
+          localAuthEnabled: Boolean(this.auth.localAuth),
+          localNeedsSetup: this.auth.localAuth
+            ? this.auth.localAuth.needsInitialSetup(this.engine.projection)
+            : false,
+          localAdminEmail:
+            this.auth.localAuth && this.auth.localAuth.needsInitialSetup(this.engine.projection)
+              ? this.auth.localAuth.primaryAdminEmail
+              : null,
           googleOAuthEnabled: Boolean(this.auth.googleOAuth),
           googleOAuthMode: this.auth.googleOAuth?.mode ?? null,
           googleClientId: this.auth.googleOAuth?.clientId ?? null,
@@ -580,15 +613,22 @@ export class BridgeHttpServer {
     const requestOrigin = `${url.protocol}//${url.host}`;
     const isHttps = url.protocol === 'https:';
 
-    // ---- Authentication Status & Google OAuth 2.0 / OIDC ----
+    // ---- Authentication Status, Local Auth, Device Keys & Google OAuth ----
     if (method === 'GET' && pathname === '/api/v1/auth/status') {
       const currentActor = tryAuthenticateRequest(req, url, this.engine.projection, this.auth);
       const oauth = this.auth.googleOAuth;
       const oauthEnabled = Boolean(oauth);
+      const local = this.auth.localAuth;
       sendJson(res, 200, {
         authenticated: Boolean(currentActor),
         actor: currentActor,
         methods: {
+          localAuth: {
+            enabled: Boolean(local),
+            needsSetup: local ? local.needsInitialSetup(this.engine.projection) : false,
+            adminEmail: local?.primaryAdminEmail ?? null,
+            deviceKeysEnabled: Boolean(local)
+          },
           googleOAuth: {
             enabled: oauthEnabled,
             mode: oauth?.mode ?? null,
@@ -796,14 +836,253 @@ export class BridgeHttpServer {
       return;
     }
 
+    // ---- Local Email+Password & Device Security Key Auth (Zero Cloud Required) ----
+    if (method === 'POST' && pathname === '/api/v1/auth/local/setup') {
+      const local = this.auth.localAuth;
+      if (!local) {
+        throw new BridgeError(
+          404,
+          'LOCAL_AUTH_DISABLED',
+          'Local authentication is disabled on this Bridge instance.'
+        );
+      }
+      assertCookieCsrfSafe(req, requestOrigin, this.corsOrigin);
+      if (!local.needsInitialSetup(this.engine.projection)) {
+        throw new BridgeError(
+          409,
+          'ALREADY_INITIALIZED',
+          'Local admin password is already configured. Please sign in instead.'
+        );
+      }
+      const body = (await readJsonBody(req, this.maxBodyBytes)) as {
+        email?: unknown;
+        displayName?: unknown;
+        password?: unknown;
+      };
+      const rawEmail =
+        typeof body.email === 'string' && body.email.trim().length > 0
+          ? body.email.trim().toLowerCase()
+          : local.primaryAdminEmail;
+      if (!local.isAdminEmail(rawEmail)) {
+        throw new BridgeError(
+          403,
+          'EMAIL_NOT_ADMIN',
+          `First-time setup is restricted to the configured admin email (${local.primaryAdminEmail}).`
+        );
+      }
+      const rawPassword = typeof body.password === 'string' ? body.password : '';
+      await this.engine.bootstrapLocalAdmin({
+        adminEmail: rawEmail,
+        displayName: typeof body.displayName === 'string' ? body.displayName : undefined,
+        password: rawPassword
+      });
+      const principal = this.engine.projection.findActivePrincipalByEmail(rawEmail)!;
+      const { actor: localActor, setCookieHeader } = local.createSessionCookie({
+        principal,
+        authMethod: 'local_password',
+        basePath: this.basePath,
+        isHttps
+      });
+      res.setHeader('Set-Cookie', setCookieHeader);
+      res.setHeader('Cache-Control', 'no-store');
+      sendJson(res, 201, {
+        authenticated: true,
+        actor: localActor
+      });
+      return;
+    }
+
+    if (method === 'POST' && pathname === '/api/v1/auth/local/login') {
+      const local = this.auth.localAuth;
+      if (!local) {
+        throw new BridgeError(
+          404,
+          'LOCAL_AUTH_DISABLED',
+          'Local authentication is disabled on this Bridge instance.'
+        );
+      }
+      assertCookieCsrfSafe(req, requestOrigin, this.corsOrigin);
+      const body = (await readJsonBody(req, this.maxBodyBytes)) as {
+        email?: unknown;
+        password?: unknown;
+      };
+      const email = typeof body.email === 'string' ? body.email.trim().toLowerCase() : '';
+      const password = typeof body.password === 'string' ? body.password : '';
+      const remoteIp = req.socket.remoteAddress ?? 'unknown';
+      const ipRateKey = `login:ip:${remoteIp}`;
+      const emailRateKey = email ? `login:email:${email}` : '';
+      local.checkRateLimit(ipRateKey);
+      if (emailRateKey) local.checkRateLimit(emailRateKey);
+
+      const principal = await local.verifyEmailPassword(email, password, this.engine.projection);
+      if (!principal) {
+        local.recordFailure(ipRateKey);
+        if (emailRateKey) local.recordFailure(emailRateKey);
+        throw new BridgeError(401, 'INVALID_CREDENTIALS', 'Invalid email or password.');
+      }
+      local.clearFailures(ipRateKey);
+      if (emailRateKey) local.clearFailures(emailRateKey);
+
+      const { actor: localActor, setCookieHeader } = local.createSessionCookie({
+        principal,
+        authMethod: 'local_password',
+        basePath: this.basePath,
+        isHttps
+      });
+      res.setHeader('Set-Cookie', setCookieHeader);
+      res.setHeader('Cache-Control', 'no-store');
+      sendJson(res, 200, {
+        authenticated: true,
+        actor: localActor
+      });
+      return;
+    }
+
+    if (method === 'POST' && pathname === '/api/v1/auth/device-key/challenge') {
+      const local = this.auth.localAuth;
+      if (!local) {
+        throw new BridgeError(
+          404,
+          'LOCAL_AUTH_DISABLED',
+          'Device security key login is disabled on this Bridge instance.'
+        );
+      }
+      assertCookieCsrfSafe(req, requestOrigin, this.corsOrigin);
+      const body = (await readJsonBody(req, this.maxBodyBytes)) as { keyId?: unknown };
+      const keyId = typeof body.keyId === 'string' ? body.keyId.trim() : '';
+      const deviceKey = keyId ? this.engine.projection.deviceKeys[keyId] : undefined;
+      const owner = deviceKey ? this.engine.projection.principals[deviceKey.principalId] : undefined;
+      if (
+        !deviceKey ||
+        !deviceKey.active ||
+        deviceKey.keyType !== 'ecdsa_p256' ||
+        !owner ||
+        owner.status === 'deleted'
+      ) {
+        throw new BridgeError(
+          404,
+          'DEVICE_KEY_NOT_FOUND',
+          'Device security key is unknown or has been revoked.'
+        );
+      }
+      const { challenge, setCookieHeader } = local.createDeviceChallenge({
+        keyId,
+        basePath: this.basePath,
+        isHttps
+      });
+      res.setHeader('Set-Cookie', setCookieHeader);
+      res.setHeader('Cache-Control', 'no-store');
+      sendJson(res, 200, { keyId, challenge });
+      return;
+    }
+
+    if (method === 'POST' && pathname === '/api/v1/auth/device-key/verify') {
+      const local = this.auth.localAuth;
+      if (!local) {
+        throw new BridgeError(
+          404,
+          'LOCAL_AUTH_DISABLED',
+          'Device security key login is disabled on this Bridge instance.'
+        );
+      }
+      assertCookieCsrfSafe(req, requestOrigin, this.corsOrigin);
+      const remoteIp = req.socket.remoteAddress ?? 'unknown';
+      const rateKey = `dkey:ip:${remoteIp}`;
+      local.checkRateLimit(rateKey);
+
+      const body = (await readJsonBody(req, this.maxBodyBytes)) as {
+        keyId?: unknown;
+        challenge?: unknown;
+        signature?: unknown;
+        deviceKey?: unknown;
+      };
+      const clearChallengeCookie = local.clearChallengeCookieHeader(this.basePath, isHttps);
+
+      let matched: {
+        principal: PrincipalRecord;
+        deviceKey: DeviceKeyRecord;
+      };
+
+      if (typeof body.deviceKey === 'string' && body.deviceKey.trim().length > 0) {
+        const hit = local.verifyDeviceSecretKey(body.deviceKey, this.engine.projection);
+        if (!hit) {
+          local.recordFailure(rateKey);
+          res.setHeader('Set-Cookie', clearChallengeCookie);
+          throw new BridgeError(
+            401,
+            'DEVICE_KEY_INVALID',
+            'Device security key is invalid or has been revoked.'
+          );
+        }
+        matched = hit;
+      } else {
+        const keyId = typeof body.keyId === 'string' ? body.keyId.trim() : '';
+        const challenge = typeof body.challenge === 'string' ? body.challenge.trim() : '';
+        const signature = typeof body.signature === 'string' ? body.signature.trim() : '';
+        if (!keyId || !challenge || !signature) {
+          local.recordFailure(rateKey);
+          res.setHeader('Set-Cookie', clearChallengeCookie);
+          throw new BridgeError(
+            400,
+            'INVALID_DEVICE_PROOF',
+            'Provide either { keyId, challenge, signature } or { deviceKey }.'
+          );
+        }
+        try {
+          matched = local.verifyDeviceChallengeSignature({
+            req,
+            keyId,
+            challenge,
+            signature,
+            projection: this.engine.projection
+          });
+        } catch (err) {
+          local.recordFailure(rateKey);
+          res.setHeader('Set-Cookie', clearChallengeCookie);
+          throw err;
+        }
+      }
+
+      local.clearFailures(rateKey);
+      const { actor: localActor, setCookieHeader } = local.createSessionCookie({
+        principal: matched.principal,
+        authMethod: 'device_key',
+        deviceKeyId: matched.deviceKey.keyId,
+        basePath: this.basePath,
+        isHttps
+      });
+      res.setHeader('Set-Cookie', [clearChallengeCookie, setCookieHeader]);
+      res.setHeader('Cache-Control', 'no-store');
+      sendJson(res, 200, {
+        authenticated: true,
+        actor: localActor,
+        keyId: matched.deviceKey.keyId,
+        deviceName: matched.deviceKey.deviceName
+      });
+      return;
+    }
+
     if (method === 'POST' && pathname === '/api/v1/auth/logout') {
       const oauth = this.auth.googleOAuth;
+      const local = this.auth.localAuth;
+      const hasAnyCookie = Boolean(
+        (oauth && oauth.hasSessionCookie(req)) || (local && local.hasSessionCookie(req))
+      );
+      if (hasAnyCookie) {
+        assertCookieCsrfSafe(req, requestOrigin, this.corsOrigin);
+      }
+      const clearCookies: string[] = [];
       if (oauth) {
-        if (oauth.hasSessionCookie(req)) {
-          assertCookieCsrfSafe(req, requestOrigin, this.corsOrigin);
-        }
         oauth.revokeSessionFromRequest(req);
-        res.setHeader('Set-Cookie', oauth.clearSessionCookieHeader(this.basePath, isHttps));
+        clearCookies.push(oauth.clearSessionCookieHeader(this.basePath, isHttps));
+      }
+      if (local) {
+        local.revokeSessionFromRequest(req);
+        clearCookies.push(local.clearSessionCookieHeader(this.basePath, isHttps));
+        clearCookies.push(local.clearChallengeCookieHeader(this.basePath, isHttps));
+      }
+      if (clearCookies.length > 0) {
+        res.setHeader('Set-Cookie', clearCookies);
       }
       sendJson(res, 200, { ok: true, signedOut: true });
       return;
@@ -821,7 +1100,11 @@ export class BridgeHttpServer {
     const actor = authenticateRequest(req, url, this.engine.projection, this.auth);
 
     // Enforce CSRF verification on all cookie-authenticated state-changing requests
-    if (actor.authMethod === 'google_oauth') {
+    if (
+      actor.authMethod === 'google_oauth' ||
+      actor.authMethod === 'local_password' ||
+      actor.authMethod === 'device_key'
+    ) {
       assertCookieCsrfSafe(req, requestOrigin, this.corsOrigin);
     }
 
@@ -859,7 +1142,7 @@ export class BridgeHttpServer {
       return;
     }
 
-    // ---- Identity & Principals ----
+    // ---- Identity, Principals, Local Passwords & Device Security Keys ----
     if (method === 'GET' && pathname === '/api/v1/me') {
       sendJson(res, 200, {
         actor,
@@ -870,8 +1153,70 @@ export class BridgeHttpServer {
       return;
     }
 
+    if (method === 'POST' && pathname === '/api/v1/auth/local/password') {
+      const body = (await readJsonBody(req, this.maxBodyBytes)) as {
+        principalId?: unknown;
+        currentPassword?: unknown;
+        newPassword?: unknown;
+      };
+      const targetPrincipalId =
+        typeof body.principalId === 'string' && body.principalId.trim().length > 0
+          ? body.principalId.trim()
+          : actor.principalId;
+      const newPassword = typeof body.newPassword === 'string' ? body.newPassword : '';
+      const targetRecord = this.engine.projection.principals[targetPrincipalId];
+      if (!targetRecord || targetRecord.status === 'deleted') {
+        throw new BridgeError(404, 'PRINCIPAL_NOT_FOUND', `User "${targetPrincipalId}" not found.`);
+      }
+      if (!actor.isSystemAdmin && targetPrincipalId !== actor.principalId) {
+        throw new BridgeError(403, 'FORBIDDEN', 'Only a System Admin may change another user password.');
+      }
+      if (
+        !actor.isSystemAdmin &&
+        targetRecord.passwordHash &&
+        actor.authMethod === 'local_password'
+      ) {
+        const currentPassword =
+          typeof body.currentPassword === 'string' ? body.currentPassword : '';
+        const ok = await verifyPassword(currentPassword, targetRecord.passwordHash);
+        if (!ok) {
+          throw new BridgeError(401, 'INVALID_CREDENTIALS', 'Current password is incorrect.');
+        }
+      }
+      const result = await this.engine.setPrincipalPassword(actor, targetPrincipalId, newPassword);
+      sendJson(res, 200, { ok: true, principal: result.principal });
+      return;
+    }
+
+    if (pathname === '/api/v1/auth/device-keys') {
+      if (method === 'GET') {
+        sendJson(res, 200, {
+          deviceKeys: this.engine.projection.listVisibleDeviceKeys(actor)
+        });
+        return;
+      }
+      if (method === 'POST') {
+        const body = await readJsonBody(req, this.maxBodyBytes);
+        const result = await this.engine.registerDeviceKey(actor, body);
+        sendJson(res, 201, result);
+        return;
+      }
+    }
+
+    if (
+      segments[2] === 'auth' &&
+      segments[3] === 'device-keys' &&
+      segments.length === 5 &&
+      method === 'DELETE'
+    ) {
+      const keyId = decodeSegment(segments[4]!);
+      const result = await this.engine.revokeDeviceKey(actor, keyId);
+      sendJson(res, 200, result);
+      return;
+    }
+
     if (method === 'GET' && pathname === '/api/v1/principals') {
-      const all = this.engine.projection.listActivePrincipals();
+      const all = this.engine.projection.listActiveSanitizedPrincipals();
       const visible =
         actor.isSystemAdmin || this.auth.allowDevHeaderAuth
           ? all

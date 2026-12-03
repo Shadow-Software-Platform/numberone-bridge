@@ -35,6 +35,15 @@ export class SseTransport {
       serverPlatform: 'service',
       serverViewerName: 'bridge-main-viewer',
       serverVersion: '',
+      serverLocalAuthEnabled:
+        typeof window !== 'undefined' && window.__BRIDGE_MAIN_VIEWER_CONFIG__?.localAuthEnabled !== undefined
+          ? Boolean(window.__BRIDGE_MAIN_VIEWER_CONFIG__.localAuthEnabled)
+          : true,
+      serverLocalNeedsSetup: Boolean(
+        typeof window !== 'undefined' && window.__BRIDGE_MAIN_VIEWER_CONFIG__?.localNeedsSetup
+      ),
+      serverLocalAdminEmail:
+        (typeof window !== 'undefined' && window.__BRIDGE_MAIN_VIEWER_CONFIG__?.localAdminEmail) || null,
       serverGoogleOAuthEnabled: Boolean(
         typeof window !== 'undefined' && window.__BRIDGE_MAIN_VIEWER_CONFIG__?.googleOAuthEnabled
       ),
@@ -251,6 +260,15 @@ export class SseTransport {
     if (typeof srv.platform === 'string') this.metrics.serverPlatform = srv.platform;
     if (typeof srv.viewerName === 'string') this.metrics.serverViewerName = srv.viewerName;
     if (typeof srv.version === 'string') this.metrics.serverVersion = srv.version;
+    if (typeof srv.localAuthEnabled === 'boolean') {
+      this.metrics.serverLocalAuthEnabled = srv.localAuthEnabled;
+    }
+    if (typeof srv.localNeedsSetup === 'boolean') {
+      this.metrics.serverLocalNeedsSetup = srv.localNeedsSetup;
+    }
+    if (typeof srv.localAdminEmail === 'string' || srv.localAdminEmail === null) {
+      this.metrics.serverLocalAdminEmail = srv.localAdminEmail;
+    }
     if (typeof srv.googleOAuthEnabled === 'boolean') {
       this.metrics.serverGoogleOAuthEnabled = srv.googleOAuthEnabled;
     }
@@ -306,23 +324,38 @@ export class SseTransport {
       if (res.ok) {
         const health = await res.json();
         const devAuth = Boolean(health?.features?.devHeaderAuth);
+        const localAuthEnabled =
+          health?.features?.localAuthEnabled !== undefined
+            ? Boolean(health.features.localAuthEnabled)
+            : true;
+        const localNeedsSetup = Boolean(health?.features?.localNeedsSetup);
+        const localAdminEmail = health?.features?.localAdminEmail || null;
         const googleOAuth = Boolean(health?.features?.googleOAuthEnabled);
         const googleOAuthMode = health?.features?.googleOAuthMode || null;
         const googleClientId = health?.features?.googleClientId || null;
+        this.metrics.serverLocalAuthEnabled = localAuthEnabled;
+        this.metrics.serverLocalNeedsSetup = localNeedsSetup;
+        this.metrics.serverLocalAdminEmail = localAdminEmail;
         this.metrics.serverGoogleOAuthEnabled = googleOAuth;
         this.metrics.serverGoogleOAuthMode = googleOAuthMode;
         this.metrics.serverGoogleClientId = googleClientId;
         if (!devAuth) {
-          // Server is healthy, so EventSource failed because authentication (Google OAuth or Bearer token) is required
           failedEs.close();
           this.eventSource = null;
           this.metrics.lastErrorDetail = this.credentials.token
-            ? 'Bearer token rejected (HTTP 401). Sign in with Google or provide a valid API/Admin token.'
-            : googleOAuth
-              ? 'Sign in with Google or provide a Bearer token to open the live SSE stream.'
-              : 'Authentication required (HTTP 401). Configure a Bearer token to open SSE.';
+            ? 'Bearer token rejected (HTTP 401). Sign in or provide a valid API/Admin token.'
+            : localAuthEnabled && localNeedsSetup
+              ? `First-time local setup: create an Admin password${localAdminEmail ? ` for ${localAdminEmail}` : ''} (or sign in with Google/token).`
+              : localAuthEnabled
+                ? 'Sign in with Email & Password, your Device Security Key, or a Bearer token to open the live SSE stream.'
+                : googleOAuth
+                  ? 'Sign in with Google or provide a Bearer token to open the live SSE stream.'
+                  : 'Authentication required (HTTP 401). Configure a Bearer token to open SSE.';
           this._setState('unauthorized');
           this.handlers.onAuthRequired?.(this.metrics.lastErrorDetail, {
+            localAuthEnabled,
+            localNeedsSetup,
+            localAdminEmail,
             googleOAuthEnabled: googleOAuth,
             googleOAuthMode,
             googleClientId

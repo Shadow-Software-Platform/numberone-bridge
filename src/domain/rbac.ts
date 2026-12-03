@@ -316,8 +316,11 @@ export function canReadBridgeEvent(
     event.type === 'principal.registered' ||
     event.type === 'principal.updated' ||
     event.type === 'principal.deleted' ||
+    event.type === 'principal.password.set' ||
     event.type === 'principal.token.issued' ||
-    event.type === 'principal.token.revoked'
+    event.type === 'principal.token.revoked' ||
+    event.type === 'device.key.registered' ||
+    event.type === 'device.key.revoked'
   ) {
     const targetId = typeof event.payload.principalId === 'string' ? event.payload.principalId : '';
     return targetId === actor.principalId || event.actorId === actor.principalId;

@@ -1,4 +1,5 @@
-import { GENESIS_HASH } from '../core/hash.js';
+import { GENESIS_HASH, sha256Hex } from '../core/hash.js';
+import { SanitizedPrincipalRecord, sanitizePrincipal } from '../core/password.js';
 import { isSafeRecordKey } from '../core/redactor.js';
 import {
   ActivityStatus,
@@ -9,6 +10,8 @@ import {
   AuthenticatedPrincipal,
   BridgeEvent,
   ChainIntegrityStatus,
+  DeviceKeyRecord,
+  DeviceKeyType,
   GroupRecord,
   GroupRole,
   GrowthBucket,
@@ -292,6 +295,7 @@ export interface SerializedBridgeProjection {
   lastHash: string;
   principals: Record<string, PrincipalRecord>;
   tokens: Record<string, ApiTokenRecord>;
+  deviceKeys?: Record<string, DeviceKeyRecord>;
   tenants: Record<string, TenantRecord>;
   groups: Record<string, GroupRecord>;
   repos: Record<string, RepoStreamRecord>;
@@ -307,11 +311,13 @@ export class BridgeProjection implements RbacReadState {
   public lastHash = GENESIS_HASH;
   public principals: Record<string, PrincipalRecord> = {};
   public tokens: Record<string, ApiTokenRecord> = {};
+  public deviceKeys: Record<string, DeviceKeyRecord> = {};
   public tenants: Record<string, TenantRecord> = {};
   public groups: Record<string, GroupRecord> = {};
   public repos: Record<string, RepoStreamRecord> = {};
 
   private readonly tokensByHash = new Map<string, ApiTokenRecord>();
+  private readonly deviceKeysByHash = new Map<string, DeviceKeyRecord>();
   private readonly repoTracking = new Map<string, InternalRepoTracking>();
 
   public reset(): void {
@@ -319,10 +325,12 @@ export class BridgeProjection implements RbacReadState {
     this.lastHash = GENESIS_HASH;
     this.principals = {};
     this.tokens = {};
+    this.deviceKeys = {};
     this.tenants = {};
     this.groups = {};
     this.repos = {};
     this.tokensByHash.clear();
+    this.deviceKeysByHash.clear();
     this.repoTracking.clear();
   }
 
@@ -344,6 +352,7 @@ export class BridgeProjection implements RbacReadState {
       lastHash: this.lastHash,
       principals: structuredClone(this.principals),
       tokens: structuredClone(this.tokens),
+      deviceKeys: structuredClone(this.deviceKeys),
       tenants: structuredClone(this.tenants),
       groups: structuredClone(this.groups),
       repos: structuredClone(reposCopy)
@@ -356,6 +365,7 @@ export class BridgeProjection implements RbacReadState {
     this.lastHash = snap.lastHash;
     this.principals = structuredClone(snap.principals);
     this.tokens = structuredClone(snap.tokens);
+    this.deviceKeys = structuredClone(snap.deviceKeys ?? {});
     this.tenants = structuredClone(snap.tenants);
     this.groups = structuredClone(snap.groups);
     this.repos = structuredClone(snap.repos);
@@ -363,6 +373,11 @@ export class BridgeProjection implements RbacReadState {
     for (const token of Object.values(this.tokens)) {
       if (token.active) {
         this.tokensByHash.set(token.tokenHash, token);
+      }
+    }
+    for (const dk of Object.values(this.deviceKeys)) {
+      if (dk.active && dk.keyHash) {
+        this.deviceKeysByHash.set(dk.keyHash, dk);
       }
     }
 
@@ -424,6 +439,7 @@ export class BridgeProjection implements RbacReadState {
           kind: (p.kind as PrincipalRecord['kind']) ?? existing?.kind ?? 'human',
           email: typeof p.email === 'string' ? p.email : existing?.email,
           isAdmin: typeof p.isAdmin === 'boolean' ? p.isAdmin : existing?.isAdmin,
+          ...(existing?.passwordHash ? { passwordHash: existing.passwordHash } : {}),
           status: 'active',
           createdAt: existing?.createdAt ?? event.timestamp,
           updatedAt: event.timestamp
@@ -459,6 +475,18 @@ export class BridgeProjection implements RbacReadState {
         if (!existing) return;
         existing.status = 'deleted';
         existing.isAdmin = false;
+        delete existing.passwordHash;
+        existing.updatedAt = event.timestamp;
+        break;
+      }
+
+      case 'principal.password.set': {
+        const principalId = String(p.principalId ?? '');
+        const passwordHash = typeof p.passwordHash === 'string' ? p.passwordHash : '';
+        if (!isSafeRecordKey(principalId) || !passwordHash) return;
+        const existing = this.principals[principalId];
+        if (!existing) return;
+        existing.passwordHash = passwordHash;
         existing.updatedAt = event.timestamp;
         break;
       }
@@ -490,6 +518,41 @@ export class BridgeProjection implements RbacReadState {
         existing.active = false;
         existing.revokedAt = event.timestamp;
         this.tokensByHash.delete(existing.tokenHash);
+        break;
+      }
+
+      case 'device.key.registered': {
+        const keyId = String(p.keyId ?? '');
+        const principalId = String(p.principalId ?? '');
+        const keyType = (p.keyType === 'secret_key' ? 'secret_key' : 'ecdsa_p256') as DeviceKeyType;
+        if (!isSafeRecordKey(keyId) || !isSafeRecordKey(principalId)) return;
+        const record: DeviceKeyRecord = {
+          keyId,
+          principalId,
+          deviceName: String(p.deviceName ?? 'Trusted Device'),
+          keyType,
+          ...(typeof p.publicKeySpki === 'string' ? { publicKeySpki: p.publicKeySpki } : {}),
+          ...(typeof p.keyHash === 'string' ? { keyHash: p.keyHash } : {}),
+          ...(typeof p.prefix === 'string' ? { prefix: p.prefix } : {}),
+          createdAt: event.timestamp,
+          active: true
+        };
+        this.deviceKeys[keyId] = record;
+        if (record.keyHash) {
+          this.deviceKeysByHash.set(record.keyHash, record);
+        }
+        break;
+      }
+
+      case 'device.key.revoked': {
+        const keyId = String(p.keyId ?? '');
+        const existing = this.deviceKeys[keyId];
+        if (!existing) return;
+        existing.active = false;
+        existing.revokedAt = event.timestamp;
+        if (existing.keyHash) {
+          this.deviceKeysByHash.delete(existing.keyHash);
+        }
         break;
       }
 
@@ -1493,6 +1556,55 @@ export class BridgeProjection implements RbacReadState {
       if (view) out.push(view);
     }
     return out.sort((a, b) => a.name.localeCompare(b.name));
+  }
+
+  public listActiveSanitizedPrincipals(): SanitizedPrincipalRecord[] {
+    return Object.values(this.principals)
+      .filter((p) => p.status !== 'deleted')
+      .map((p) => sanitizePrincipal(p))
+      .sort((a, b) => a.principalId.localeCompare(b.principalId));
+  }
+
+  public findActivePrincipalByEmail(email: string): PrincipalRecord | undefined {
+    const norm = email.trim().toLowerCase();
+    if (!norm) return undefined;
+    const direct = this.principals[`user:${norm}`];
+    if (direct && direct.status !== 'deleted' && direct.email?.trim().toLowerCase() === norm) {
+      return direct;
+    }
+    for (const p of Object.values(this.principals)) {
+      if (p.status !== 'deleted' && p.email && p.email.trim().toLowerCase() === norm) {
+        return p;
+      }
+    }
+    return undefined;
+  }
+
+  public hasAnyLocalPassword(): boolean {
+    for (const p of Object.values(this.principals)) {
+      if (p.status !== 'deleted' && typeof p.passwordHash === 'string' && p.passwordHash.startsWith('scrypt$')) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  public findActiveDeviceKeyByHash(rawSecretKey: string): DeviceKeyRecord | undefined {
+    const hash = sha256Hex(rawSecretKey);
+    const hit = this.deviceKeysByHash.get(hash);
+    if (!hit || !hit.active) return undefined;
+    const owner = this.principals[hit.principalId];
+    if (owner?.status === 'deleted') return undefined;
+    return hit;
+  }
+
+  public listVisibleDeviceKeys(
+    actor: AuthenticatedPrincipal
+  ): Array<Omit<DeviceKeyRecord, 'keyHash'>> {
+    return Object.values(this.deviceKeys)
+      .filter((dk) => dk.active && (actor.isSystemAdmin || dk.principalId === actor.principalId))
+      .map(({ keyHash: _redacted, ...rest }) => rest)
+      .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
   }
 
   public listVisibleTenants(actor: AuthenticatedPrincipal): TenantRecord[] {

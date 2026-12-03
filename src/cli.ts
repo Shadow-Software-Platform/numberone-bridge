@@ -10,6 +10,7 @@ import {
   getDefaultAntigravityStateFile
 } from './connector/antigravity-connector.js';
 import { NumberOneWorkspaceConnector } from './connector/workspace-connector.js';
+import { hashPassword, MIN_LOCAL_PASSWORD_LENGTH } from './core/password.js';
 import { BridgeEngine } from './engine/bridge-engine.js';
 import {
   DEFAULT_BRIDGE_PORT,
@@ -114,7 +115,7 @@ function printHelp(): void {
 Event-sourced, non-blocking aggregation bridge & real-time SSE control plane for Number One streams.
 
 Usage:
-  n1-bridge setup [options]       First-time setup wizard (Step 1 required: Admin email, Step 2: Google Client ID)
+  n1-bridge setup [options]       First-time setup wizard (Step 1: Admin email, Step 2: Local admin password — zero cloud needed!)
   n1-bridge serve [options]       Start the non-blocking HTTP/HTTPS + SSE service (serves ${VIEWER_PRODUCT_NAME} on :${DEFAULT_BRIDGE_PORT})
   n1-bridge viewer [options]      Launch ${VIEWER_PRODUCT_NAME} (Linux CLI HUD, Windows desktop/web proxy, or embedded)
   n1-bridge service <action>      Generate service descriptors or probe a running Bridge service
@@ -124,8 +125,9 @@ Usage:
   n1-bridge replay [options]      Rebuild CQRS projection snapshot deterministically from journal
 
 Setup options:
-  --admin-email <email>           Required Step 1: System Admin Google email (e.g. onimurasame@gmail.com)
-  --google-client-id <id>         Step 2: Google OAuth Web Client ID (no client secret required!)
+  --admin-email <email>           Required Step 1: System Admin email (e.g. onimurasame@gmail.com)
+  --admin-password <password>     Step 2: Local Admin password (stored hashed via scrypt; or set in browser on first visit)
+  --google-client-id <id>         Optional: Google OAuth Web Client ID (not needed for local login!)
   --google-client-secret <sec>    Optional: Google OAuth Client Secret (enables server-side redirect flow)
   --output <file.json>            Config file output path (default: ./bridge.config.json)
   --port <num>                    Listen port to write into config (default: ${DEFAULT_BRIDGE_PORT})
@@ -139,10 +141,13 @@ Serve options:
   --config <file.json>            Load service configuration from a JSON file (BRIDGE_CONFIG_FILE)
   --service                       Run in OS/cloud service mode (0.0.0.0, JSON logs, OS service data dir)
   --admin-token <token>           Admin bearer token (default: BRIDGE_ADMIN_TOKEN)
-  --admin-email <email>           Primary System Admin Google email (BRIDGE_ADMIN_EMAIL; default: onimurasame@gmail.com)
+  --admin-email <email>           Primary System Admin email (BRIDGE_ADMIN_EMAIL; default: onimurasame@gmail.com)
   --admin-emails <list>           Comma-separated admin emails (BRIDGE_ADMIN_EMAILS; default: onimurasame@gmail.com)
-  --google-client-id <id>         Google OAuth 2.0 Web Client ID (BRIDGE_GOOGLE_CLIENT_ID; simplest mode — no secret needed)
-  --google-client-secret <sec>    Optional Google OAuth 2.0 Client Secret (BRIDGE_GOOGLE_CLIENT_SECRET; enables redirect PKCE flow)
+  --admin-password <password>     Bootstrap local admin password (BRIDGE_ADMIN_PASSWORD; hashed via scrypt)
+  --admin-password-hash <hash>    Bootstrap pre-hashed scrypt admin password (BRIDGE_ADMIN_PASSWORD_HASH)
+  --no-local-auth                 Disable built-in Local Email+Password & Device Security Key login
+  --google-client-id <id>         Optional Google OAuth 2.0 Web Client ID (BRIDGE_GOOGLE_CLIENT_ID)
+  --google-client-secret <sec>    Optional Google OAuth 2.0 Client Secret (BRIDGE_GOOGLE_CLIENT_SECRET)
   --google-redirect-uri <url>     Optional explicit OAuth callback URL (BRIDGE_GOOGLE_REDIRECT_URI)
   --google-allowed-emails <list>  Optional comma-separated allowlist of non-admin emails
   --google-allowed-domains <list> Optional comma-separated allowlist of email/Workspace domains
@@ -303,7 +308,11 @@ async function handleSetupCommand(flags: Record<string, string | boolean>): Prom
     process.env.BRIDGE_ADMIN_EMAIL ??
     process.env.BRIDGE_ADMIN_EMAILS ??
     '';
-  let googleClientId =
+  let adminPassword =
+    stringFlag(flags, 'admin-password', process.env.BRIDGE_ADMIN_PASSWORD) ?? '';
+  let adminPasswordHash =
+    stringFlag(flags, 'admin-password-hash', process.env.BRIDGE_ADMIN_PASSWORD_HASH) ?? '';
+  const googleClientId =
     stringFlag(flags, 'google-client-id', process.env.BRIDGE_GOOGLE_CLIENT_ID) ?? '';
   const googleClientSecret =
     stringFlag(flags, 'google-client-secret', process.env.BRIDGE_GOOGLE_CLIENT_SECRET) ?? '';
@@ -311,28 +320,35 @@ async function handleSetupCommand(flags: Record<string, string | boolean>): Prom
   if (!nonInteractive) {
     const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
     try {
-      console.log('Number One Bridge — First-Time Installation Setup');
-      console.log('-------------------------------------------------');
+      console.log('Number One Bridge — First-Time Local Setup (No Cloud Account Required)');
+      console.log('----------------------------------------------------------------------');
       if (!adminEmailRaw.trim()) {
         while (!adminEmailRaw.trim()) {
           const answer = (
-            await rl.question('Step 1 (Required) — Admin Google email [onimurasame@gmail.com]: ')
+            await rl.question('Step 1 (Required) — Admin email [onimurasame@gmail.com]: ')
           ).trim();
           const candidate = answer || 'onimurasame@gmail.com';
           if (EMAIL_VALIDATION_RE.test(candidate)) {
             adminEmailRaw = candidate;
           } else {
-            console.error(`Invalid email address "${candidate}". Please enter a valid Google email.`);
+            console.error(`Invalid email address "${candidate}". Please enter a valid email.`);
           }
         }
       }
-      if (!googleClientId.trim()) {
+      if (!adminPassword && !adminPasswordHash) {
         const answer = (
           await rl.question(
-            'Step 2 — Google OAuth Web Client ID (no Client Secret needed; Enter to configure later): '
+            `Step 2 — Local Admin password (min ${MIN_LOCAL_PASSWORD_LENGTH} chars; Enter to set in browser on first visit): `
           )
         ).trim();
-        googleClientId = answer;
+        if (answer) {
+          if (answer.length < MIN_LOCAL_PASSWORD_LENGTH) {
+            console.error(`Step 2 Error: Password must be at least ${MIN_LOCAL_PASSWORD_LENGTH} characters.`);
+            process.exitCode = 1;
+            return;
+          }
+          adminPassword = answer;
+        }
       }
     } finally {
       rl.close();
@@ -359,6 +375,17 @@ async function handleSetupCommand(flags: Record<string, string | boolean>): Prom
     }
   }
 
+  if (adminPassword && !adminPasswordHash) {
+    if (adminPassword.length < MIN_LOCAL_PASSWORD_LENGTH) {
+      console.error(
+        `Step 2 Error: Admin password must be at least ${MIN_LOCAL_PASSWORD_LENGTH} characters.`
+      );
+      process.exitCode = 1;
+      return;
+    }
+    adminPasswordHash = await hashPassword(adminPassword);
+  }
+
   const adminToken =
     stringFlag(flags, 'admin-token', process.env.BRIDGE_ADMIN_TOKEN) ??
     `n1b_admin_${randomBytes(24).toString('hex')}`;
@@ -370,6 +397,12 @@ async function handleSetupCommand(flags: Record<string, string | boolean>): Prom
     serveUi: true,
     allowDevHeaderAuth: false,
     adminEmails,
+    ...(adminPasswordHash ? { adminPasswordHash } : {}),
+    localAuth: {
+      enabled: true,
+      adminEmails,
+      ...(adminPasswordHash ? { adminPasswordHash } : {})
+    },
     adminToken
   };
 
@@ -388,21 +421,18 @@ async function handleSetupCommand(flags: Record<string, string | boolean>): Prom
   });
 
   console.log(`\n[n1-bridge setup] Configuration saved to ${outputPath} (mode 0600).`);
-  console.log(`  Step 1 Admin email(s): ${adminEmails.join(', ')}`);
+  console.log(`  Step 1 Admin email(s):  ${adminEmails.join(', ')}`);
+  console.log(
+    `  Step 2 Local Auth:      enabled (${adminPasswordHash ? 'scrypt password hash saved' : 'will prompt to create admin password in browser on first visit'})`
+  );
+  console.log('  Device Security Keys:   enabled (save a 1-click key on your device after signing in)');
   if (googleClientId.trim()) {
-    const mode = googleClientSecret.trim() ? 'oauth_code (redirect + PKCE)' : 'gis (Client ID only — no secret required)';
-    console.log(`  Step 2 Google OAuth:   enabled (${mode})`);
-    console.log(
-      `  Google Cloud Console:  add Authorized JavaScript Origin http://${host === '0.0.0.0' ? 'localhost' : host}:${port}`
-    );
-  } else {
-    console.log(
-      '  Step 2 Google OAuth:   clientId not yet set — add googleOAuth.clientId or set BRIDGE_GOOGLE_CLIENT_ID to enable Google Sign-In.'
-    );
+    const mode = googleClientSecret.trim() ? 'oauth_code (redirect + PKCE)' : 'gis (Client ID only)';
+    console.log(`  Optional Google OAuth:  enabled (${mode})`);
   }
   console.log(`\nStart Bridge:\n  n1-bridge serve --config "${outputPath}"`);
   console.log(
-    `Then sign in with Google as ${adminEmails[0]} and open Settings (⚙) → Maintenance to manage Users, Tenants, and Categories.`
+    `Then open http://${host === '0.0.0.0' ? 'localhost' : host}:${port} to sign in as ${adminEmails[0]} (and save a Device Security Key for 1-click login).`
   );
 }
 
@@ -667,6 +697,7 @@ async function main(): Promise<void> {
     auth: {
       adminToken: cfg.adminToken,
       allowDevHeaderAuth: cfg.allowDevHeaderAuth,
+      localAuth: cfg.localAuth,
       ...(cfg.googleOAuth ? { googleOAuth: cfg.googleOAuth } : {})
     },
     serveUi: cfg.serveUi,
@@ -688,6 +719,7 @@ async function main(): Promise<void> {
     viewer: cfg.serveUi ? `${VIEWER_PRODUCT_NAME} (${addr.url}/)` : 'disabled (--api-only)',
     sseEndpoint: `${addr.url}/api/v1/sse`,
     healthEndpoint: `${addr.url}/api/v1/health/ready`,
+    localAuth: cfg.localAuth !== false ? 'enabled' : 'disabled',
     googleOAuth: cfg.googleOAuth ? 'enabled' : 'disabled',
     platform: cfg.platformInfo.platform,
     dataDir: path.resolve(cfg.dataDir),

@@ -1,5 +1,6 @@
 export * from './core/async-queue.js';
 export * from './core/hash.js';
+export * from './core/password.js';
 export * from './core/redactor.js';
 export * from './core/types.js';
 export * from './core/ulid.js';
@@ -17,6 +18,7 @@ export * from './runtime/logger.js';
 export * from './runtime/service-templates.js';
 export * from './server/auth.js';
 export * from './server/google-oauth.js';
+export * from './server/local-auth.js';
 export * from './server/http-server.js';
 export * from './viewer/sse-client.js';
 export * from './viewer/terminal-hud.js';

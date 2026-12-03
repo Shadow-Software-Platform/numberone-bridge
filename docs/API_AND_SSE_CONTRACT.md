@@ -6,14 +6,21 @@ Start the server with `--api-only` (or `BRIDGE_SERVE_UI=false`) and `--cors-orig
 ## Authentication
 
 All `/api/v1/*` endpoints except `/api/v1/health*`, `/api/v1/auth/*` (and `/api/v1/metrics` when `BRIDGE_METRICS_PUBLIC=true`) require authentication:
-- **Google OAuth 2.0 / OIDC Session Cookie** (enabled whenever `BRIDGE_GOOGLE_CLIENT_ID` is set; `BRIDGE_GOOGLE_CLIENT_SECRET` is optional):
-  - `GET /api/v1/auth/status` — Public capability (`mode: "gis" | "oauth_code"`, `clientId`, endpoints) & current session inspection.
+- **Local Email + Password & Device Security Key Session Cookie (Default — zero cloud required)**:
+  - `GET /api/v1/auth/status` — Public capability inspection (`methods.localAuth`, optional `methods.googleOAuth`, `bearerToken`, `devHeaderAuth`) & current session identity.
+  - `POST /api/v1/auth/local/setup` — One-time first-run local Admin setup (active ONLY while `needsSetup === true`; restricted to configured `BRIDGE_ADMIN_EMAIL` / `BRIDGE_ADMIN_EMAILS`, default `onimurasame@gmail.com`; returns `409 ALREADY_INITIALIZED` afterwards). Hashes password with async `scrypt` and sets `HttpOnly; SameSite=Lax` signed `n1b_local_session` cookie.
+  - `POST /api/v1/auth/local/login` — Rate-limited `{ email, password }` login verified with `scrypt` + `timingSafeEqual`; issues `n1b_local_session` cookie (persisted across restarts via `<dataDir>/.local-session.key` mode `0600`).
+  - `POST /api/v1/auth/device-key/challenge` — Issues a single-use 256-bit cryptographic challenge bound to an `HttpOnly` signed `n1b_dkey_chal` cookie for a registered `ecdsa_p256` device key (`{ keyId }`).
+  - `POST /api/v1/auth/device-key/verify` — Rate-limited Device Security Key login accepting either `{ keyId, challenge, signature }` (WebCrypto ECDSA P-256 IEEE P1363 or DER signature) or `{ deviceKey }` (portable `n1b_dkey_...` key verified against SHA-256 hash); issues `n1b_local_session` cookie (`authMethod: "device_key"`).
+  - `GET /api/v1/auth/device-keys` / `POST /api/v1/auth/device-keys` / `DELETE /api/v1/auth/device-keys/:keyId` — Authenticated Device Security Key management (`ecdsa_p256` SPKI public key or portable `secret_key`; `keyHash` is never returned; revoking a key immediately invalidates active device-key sessions).
+  - `POST /api/v1/auth/local/password` — Authenticated password change (`{ newPassword, currentPassword?, principalId? }`).
+  - `POST /api/v1/auth/logout` — Revokes local and/or Google OAuth session IDs server-side and clears `n1b_local_session`, `n1b_dkey_chal`, and `n1b_session`.
+- **Optional Google OAuth 2.0 / OIDC Session Cookie** (enabled only when `BRIDGE_GOOGLE_CLIENT_ID` is set; `BRIDGE_GOOGLE_CLIENT_SECRET` is optional):
   - `GET /api/v1/auth/google/nonce` — Issues a single-use cryptographic `nonce` bound to an `HttpOnly` cookie for Client-ID-only Google Identity Services (GIS) sign-in.
   - `POST /api/v1/auth/google/id-token` — Verifies a Google GIS `RS256` `credential` ID token via Google JWKS + optional nonce cookie, enforces `email_verified === true` and allowlist/admin policy (`BRIDGE_ADMIN_EMAIL` / `BRIDGE_ADMIN_EMAILS`, default `onimurasame@gmail.com`, plus active users in Settings Maintenance), auto-registers the event-sourced principal, and sets the `HttpOnly; SameSite=Lax` signed `n1b_session` cookie (CSRF-protected).
   - `GET /api/v1/auth/google/login?returnTo=/` & `GET /api/v1/auth/google/callback` — Optional server-side Authorization Code + PKCE `S256` redirect flow (active when `BRIDGE_GOOGLE_CLIENT_SECRET` is also configured).
-  - `POST /api/v1/auth/logout` — Revokes the session server-side and clears `n1b_session`.
 - **REST**: `Authorization: Bearer <token>`
-- **SSE (`EventSource`)**: `n1b_session` HttpOnly cookie, `?token=<token>` query parameter, or `Authorization: Bearer <token>` from CLI/proxy clients (`bridge-main-viewer`)
+- **SSE (`EventSource`)**: `n1b_local_session` / `n1b_session` HttpOnly cookie, `?token=<token>` query parameter, or `Authorization: Bearer <token>` from CLI/proxy clients (`bridge-main-viewer`)
 - **Dev/Demo mode only** (`--dev-auth` or `--demo`): `X-Bridge-Principal: user:raul` header or `?principal=user:raul` query parameter.
 
 ## Server-Sent Events (`GET /api/v1/sse`)
@@ -34,11 +41,11 @@ All `/api/v1/*` endpoints except `/api/v1/health*`, `/api/v1/auth/*` (and `/api/
 
 | SSE `event:` Name | Payload Shape | Description |
 |---|---|---|
-| `snapshot` | `{ bridgeSeq, bridgeHash, actor, aggregated, archivedStreams, tenants, groups, principals, recentAuditEvents, journalBounds, server }` | Initial hydrated authorized view (including hidden `archivedStreams` from persistent `Archived` categories, active `principals`, in-memory audit trail, `journalBounds`, projected `agents[]`/`taskStreams[]` per stream, and runtime metadata) delivered immediately on connect. |
+| `snapshot` | `{ bridgeSeq, bridgeHash, actor, aggregated, archivedStreams, tenants, groups, principals, deviceKeys, recentAuditEvents, journalBounds, server }` | Initial hydrated authorized view (including hidden `archivedStreams` from persistent `Archived` categories, sanitized active `principals` with `hasPassword`, visible active `deviceKeys` without `keyHash`, in-memory audit trail, `journalBounds`, projected `agents[]`/`taskStreams[]` per stream, and runtime metadata) delivered immediately on connect. |
 | `history.batch` | `{ batchIndex, events, sinceMs, untilMs }` | Chunked (non-blocking, RBAC-isolated) historical `IngestedStreamEventView[]` frames streamed after `snapshot` when `historyMode=window`. |
 | `history.complete` | `{ sinceMs, untilMs, deliveredCount, totalMatched, truncated, journalBounds, auditEvents }` | Signals completion of historical journal replay for the active time range, including window-matched audit entries and updated `journalBounds`. |
 | `stream.growth` | `{ bridgeSeq, bridgeEventId, bridgeHash, actorId, timestamp, repoId, repoName, tenantId, tenantName, groupId, groupName, ownerId, ownerDisplayName, streamEvent, metrics, activeAgent?, activeTaskStream? }` | Emitted in real time whenever a Number One event is ingested into an authorized stream, including structured `agent`, `taskStream`, and `enrichment` lineage when present. |
-| `topology.changed` | `{ bridgeSeq, bridgeEventId, bridgeHash, timestamp, type, actorId, tenantId?, groupId?, repoId?, ownerId?, payload, snapshot }` | Emitted on User/Tenant/Category/Repo (`repo.moved` included)/RBAC mutations with an updated authorized snapshot. |
+| `topology.changed` | `{ bridgeSeq, bridgeEventId, bridgeHash, timestamp, type, actorId, tenantId?, groupId?, repoId?, ownerId?, payload, snapshot }` | Emitted on User/DeviceKey/Tenant/Category/Repo (`repo.moved` included)/RBAC mutations with an updated authorized snapshot. |
 | `resync` | Same as `snapshot` | Emitted when a slow consumer overflows its backpressure queue (on drain), when the connected principal's permissions change, or when a stream moves out of the principal's authorized category. |
 | `runtime.status` | `{ ts, bridgeSeq, bridgeHash, simulatorAvailable, simulatorRunning, activeClients, totalFramesSent, totalDroppedFrames, writeQueueDepth, eventLoopLagMs }` | Emitted immediately when runtime feed controls (such as demo simulator start/stop) change state. |
 | `integrity.verified` | `JournalIntegrityReport` | Emitted to the requesting principal and System Admins when cryptographic SHA-256 chain verification finishes. |
@@ -47,17 +54,17 @@ All `/api/v1/*` endpoints except `/api/v1/health*`, `/api/v1/auth/*` (and `/api/
 ## REST Endpoints (`/api/v1`)
 
 ### Health, Probes, Metrics & Identity
-- `GET /api/v1/health` — Full service health, `viewer: "bridge-main-viewer"`, `platform`, `version`, `listenPort`, journal head, SSE stats, event-loop lag, feature flags (`googleOAuthEnabled`, `googleOAuthMode`, `googleClientId`) (`503` while draining).
+- `GET /api/v1/health` — Full service health, `viewer: "bridge-main-viewer"`, `platform`, `version`, `listenPort`, journal head, SSE stats, event-loop lag, feature flags (`localAuthEnabled`, `localNeedsSetup`, `googleOAuthEnabled`, `googleOAuthMode`, `googleClientId`) (`503` while draining).
 - `GET /api/v1/health/live` — Fast liveness probe (`200` alive, `503` draining).
 - `GET /api/v1/health/ready` — Readiness probe for ALB / ECS / Cloud Foundry / Kubernetes / HAProxy (`200` ready, `503` starting or draining).
 - `GET /api/v1/health/startup` — Startup probe (`200` ready, `503` booting).
 - `GET /api/v1/metrics` — Prometheus / OpenMetrics text exposition (authenticated by default; public when `--metrics-public` / `BRIDGE_METRICS_PUBLIC=true`).
 - `GET /viewer-config.js` — Runtime `window.__BRIDGE_MAIN_VIEWER_CONFIG__` script injected into `bridge-main-viewer` (respects `--base-path`).
 - `GET /api/v1/me` — Active authenticated principal and visible scope counts.
-- `GET /api/v1/principals` — List active principals/users.
-- `POST /api/v1/users` (alias `POST /api/v1/principals`) — Add user (`{ displayName, email?, principalId?, kind?, isAdmin? }`; `isAdmin` requires System Admin).
-- `PATCH /api/v1/users/:principalId` (alias `PATCH /api/v1/principals/:principalId`) — Update user (`{ displayName?, email?, kind?, isAdmin? }`).
-- `DELETE /api/v1/users/:principalId` (alias `DELETE /api/v1/principals/:principalId`) — Soft-delete user (`principal.deleted`), atomically revoking all active API tokens and blocking OAuth sessions (System Admin only; protects `system:admin` and self-delete).
+- `GET /api/v1/principals` — List active sanitized principals/users (`hasPassword`, never `passwordHash`).
+- `POST /api/v1/users` (alias `POST /api/v1/principals`) — Add user (`{ displayName, email?, principalId?, kind?, isAdmin?, password? }`; `isAdmin` requires System Admin).
+- `PATCH /api/v1/users/:principalId` (alias `PATCH /api/v1/principals/:principalId`) — Update user (`{ displayName?, email?, kind?, isAdmin?, password? }`).
+- `DELETE /api/v1/users/:principalId` (alias `DELETE /api/v1/principals/:principalId`) — Soft-delete user (`principal.deleted`), atomically revoking all active API tokens and Device Security Keys and blocking active sessions (System Admin only; protects `system:admin` and self-delete).
 - `POST /api/v1/tokens` — Issue an event-sourced SHA-256-hashed bearer API token (`n1b_...`, raw value returned once).
 
 ### Multi-Dimensional Aggregations

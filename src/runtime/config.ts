@@ -7,6 +7,7 @@ import {
   normalizeDomainList,
   normalizeEmailList
 } from '../server/google-oauth.js';
+import type { LocalAuthConfig } from '../server/local-auth.js';
 
 export const DEFAULT_BRIDGE_PORT = 8080;
 export const VIEWER_PRODUCT_NAME = 'bridge-main-viewer';
@@ -63,14 +64,25 @@ export interface BridgeGoogleOAuthConfigFile {
   cookieSecure?: CookieSecureMode;
 }
 
+export interface BridgeLocalAuthConfigFile {
+  enabled?: boolean;
+  adminEmails?: string[];
+  adminPasswordHash?: string;
+  sessionSecret?: string;
+  sessionTtlSeconds?: number;
+  cookieSecure?: CookieSecureMode;
+}
+
 export interface BridgeServiceConfigFile {
   host?: string;
   port?: number;
   dataDir?: string;
   adminToken?: string;
   allowDevHeaderAuth?: boolean;
+  localAuth?: BridgeLocalAuthConfigFile | false;
   googleOAuth?: BridgeGoogleOAuthConfigFile;
   adminEmails?: string[];
+  adminPasswordHash?: string;
   serveUi?: boolean;
   uiDir?: string;
   corsOrigin?: string;
@@ -94,6 +106,7 @@ export interface ResolvedBridgeServiceConfig {
   dataDir: string;
   adminToken?: string;
   allowDevHeaderAuth: boolean;
+  localAuth: LocalAuthConfig | false;
   googleOAuth?: GoogleOAuthConfig;
   serveUi: boolean;
   uiDir?: string;
@@ -510,6 +523,83 @@ export async function resolveBridgeServiceConfig(options: {
     return parts.length > 0 ? parts : undefined;
   };
 
+  const fileLocalAuth =
+    fileCfg.localAuth && typeof fileCfg.localAuth === 'object' ? fileCfg.localAuth : undefined;
+
+  const rawAdminEmails =
+    parseListString(flagString(flags, 'admin-emails')) ??
+    parseListString(flagString(flags, 'admin-email')) ??
+    parseListString(env.BRIDGE_ADMIN_EMAILS) ??
+    parseListString(env.BRIDGE_ADMIN_EMAIL) ??
+    fileLocalAuth?.adminEmails ??
+    fileCfg.googleOAuth?.adminEmails ??
+    fileCfg.adminEmails;
+  const normalizedAdminEmails = normalizeEmailList(rawAdminEmails);
+  const adminEmails =
+    normalizedAdminEmails.length > 0 ? normalizedAdminEmails : [...DEFAULT_ADMIN_EMAILS];
+
+  const sessionSecret =
+    flagString(flags, 'session-secret') ??
+    (env.BRIDGE_SESSION_SECRET?.trim() || undefined) ??
+    (env.BRIDGE_OAUTH_SESSION_SECRET?.trim() || undefined) ??
+    fileLocalAuth?.sessionSecret?.trim() ??
+    fileCfg.googleOAuth?.sessionSecret?.trim();
+  const sessionTtlRaw =
+    flagString(flags, 'session-ttl') ??
+    env.BRIDGE_SESSION_TTL_SECONDS ??
+    env.BRIDGE_OAUTH_SESSION_TTL_SECONDS ??
+    fileLocalAuth?.sessionTtlSeconds ??
+    fileCfg.googleOAuth?.sessionTtlSeconds;
+  const sessionTtlSeconds =
+    sessionTtlRaw !== undefined && sessionTtlRaw !== ''
+      ? parsePositiveInt(sessionTtlRaw, 7 * 24 * 3600)
+      : undefined;
+  const cookieSecureRaw = (
+    flagString(flags, 'cookie-secure') ??
+    flagString(flags, 'oauth-cookie-secure') ??
+    env.BRIDGE_COOKIE_SECURE ??
+    env.BRIDGE_OAUTH_COOKIE_SECURE ??
+    fileLocalAuth?.cookieSecure ??
+    fileCfg.googleOAuth?.cookieSecure ??
+    'auto'
+  )
+    .trim()
+    .toLowerCase();
+  const cookieSecure: CookieSecureMode =
+    cookieSecureRaw === 'true' || cookieSecureRaw === '1'
+      ? 'true'
+      : cookieSecureRaw === 'false' || cookieSecureRaw === '0'
+        ? 'false'
+        : 'auto';
+
+  const noLocalAuth = flagBool(flags, 'no-local-auth') === true;
+  const localAuthEnabled = noLocalAuth
+    ? false
+    : (flagBool(flags, 'local-auth') ??
+      envBool(env, 'BRIDGE_LOCAL_AUTH') ??
+      (fileCfg.localAuth === false ? false : fileLocalAuth?.enabled) ??
+      true);
+
+  const adminPassword =
+    flagString(flags, 'admin-password') ??
+    (env.BRIDGE_ADMIN_PASSWORD?.trim() || undefined);
+  const adminPasswordHash =
+    flagString(flags, 'admin-password-hash') ??
+    (env.BRIDGE_ADMIN_PASSWORD_HASH?.trim() || undefined) ??
+    fileLocalAuth?.adminPasswordHash?.trim() ??
+    fileCfg.adminPasswordHash?.trim();
+
+  const localAuth: LocalAuthConfig | false = localAuthEnabled
+    ? {
+        adminEmails,
+        ...(adminPassword ? { adminPassword } : {}),
+        ...(adminPasswordHash ? { adminPasswordHash } : {}),
+        ...(sessionSecret ? { sessionSecret } : {}),
+        ...(sessionTtlSeconds !== undefined ? { sessionTtlSeconds } : {}),
+        cookieSecure
+      }
+    : false;
+
   const googleClientId =
     flagString(flags, 'google-client-id') ??
     (env.BRIDGE_GOOGLE_CLIENT_ID?.trim() || undefined) ??
@@ -527,17 +617,6 @@ export async function resolveBridgeServiceConfig(options: {
 
   let googleOAuth: GoogleOAuthConfig | undefined;
   if (googleClientId) {
-    const rawAdminEmails =
-      parseListString(flagString(flags, 'admin-emails')) ??
-      parseListString(flagString(flags, 'admin-email')) ??
-      parseListString(env.BRIDGE_ADMIN_EMAILS) ??
-      parseListString(env.BRIDGE_ADMIN_EMAIL) ??
-      fileCfg.googleOAuth?.adminEmails ??
-      fileCfg.adminEmails;
-    const normalizedAdminEmails = normalizeEmailList(rawAdminEmails);
-    const adminEmails =
-      normalizedAdminEmails.length > 0 ? normalizedAdminEmails : [...DEFAULT_ADMIN_EMAILS];
-
     const allowedEmails = normalizeEmailList(
       parseListString(flagString(flags, 'google-allowed-emails')) ??
         parseListString(env.BRIDGE_GOOGLE_ALLOWED_EMAILS) ??
@@ -557,32 +636,6 @@ export async function resolveBridgeServiceConfig(options: {
       flagString(flags, 'google-redirect-uri') ??
       (env.BRIDGE_GOOGLE_REDIRECT_URI?.trim() || undefined) ??
       fileCfg.googleOAuth?.redirectUri?.trim();
-    const sessionSecret =
-      flagString(flags, 'session-secret') ??
-      (env.BRIDGE_OAUTH_SESSION_SECRET?.trim() || undefined) ??
-      fileCfg.googleOAuth?.sessionSecret?.trim();
-    const sessionTtlRaw =
-      flagString(flags, 'session-ttl') ??
-      env.BRIDGE_OAUTH_SESSION_TTL_SECONDS ??
-      fileCfg.googleOAuth?.sessionTtlSeconds;
-    const sessionTtlSeconds =
-      sessionTtlRaw !== undefined && sessionTtlRaw !== ''
-        ? parsePositiveInt(sessionTtlRaw, 7 * 24 * 3600)
-        : undefined;
-    const cookieSecureRaw = (
-      flagString(flags, 'oauth-cookie-secure') ??
-      env.BRIDGE_OAUTH_COOKIE_SECURE ??
-      fileCfg.googleOAuth?.cookieSecure ??
-      'auto'
-    )
-      .trim()
-      .toLowerCase();
-    const cookieSecure: CookieSecureMode =
-      cookieSecureRaw === 'true' || cookieSecureRaw === '1'
-        ? 'true'
-        : cookieSecureRaw === 'false' || cookieSecureRaw === '0'
-          ? 'false'
-          : 'auto';
 
     googleOAuth = {
       clientId: googleClientId,
@@ -604,6 +657,7 @@ export async function resolveBridgeServiceConfig(options: {
     dataDir,
     adminToken,
     allowDevHeaderAuth,
+    localAuth,
     ...(googleOAuth ? { googleOAuth } : {}),
     serveUi,
     uiDir,

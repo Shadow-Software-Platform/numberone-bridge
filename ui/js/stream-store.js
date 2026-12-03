@@ -526,7 +526,7 @@ export class BridgeStreamStore {
     this.showArchived = false; // Persistent 'Archived' category streams hidden by default
 
     // Settings -> Maintenance screen state (100% SSE-hydrated)
-    this.settingsTab = 'users'; // 'users' | 'tenants' | 'categories'
+    this.settingsTab = 'users'; // 'users' | 'tenants' | 'categories' | 'devices'
     this.settingsEdit = null; // null | { entity: 'user' | 'tenant' | 'category', id: string }
 
     // Session & runtime state hydrated from SSE
@@ -537,6 +537,15 @@ export class BridgeStreamStore {
     this.authErrorCode = null;
     this.server = {
       devHeaderAuth: false,
+      localAuthEnabled:
+        typeof window !== 'undefined' && window.__BRIDGE_MAIN_VIEWER_CONFIG__?.localAuthEnabled !== undefined
+          ? Boolean(window.__BRIDGE_MAIN_VIEWER_CONFIG__.localAuthEnabled)
+          : true,
+      localNeedsSetup: Boolean(
+        typeof window !== 'undefined' && window.__BRIDGE_MAIN_VIEWER_CONFIG__?.localNeedsSetup
+      ),
+      localAdminEmail:
+        (typeof window !== 'undefined' && window.__BRIDGE_MAIN_VIEWER_CONFIG__?.localAdminEmail) || null,
       googleOAuthEnabled: Boolean(
         typeof window !== 'undefined' && window.__BRIDGE_MAIN_VIEWER_CONFIG__?.googleOAuthEnabled
       ),
@@ -553,6 +562,7 @@ export class BridgeStreamStore {
     this.tenantsById = new Map();
     this.groupsById = new Map();
     this.principalsById = new Map();
+    this.deviceKeysById = new Map();
     this.streamsById = new Map(); // repoId -> ClientStreamState
     this.collapsedBuckets = new Set();
 
@@ -689,6 +699,29 @@ export class BridgeStreamStore {
     }
   }
 
+  setLocalAuthConfig({ enabled, needsSetup, adminEmail } = {}) {
+    let changed = false;
+    const next = { ...this.server };
+    if (enabled !== undefined && next.localAuthEnabled !== Boolean(enabled)) {
+      next.localAuthEnabled = Boolean(enabled);
+      changed = true;
+    }
+    if (needsSetup !== undefined && next.localNeedsSetup !== Boolean(needsSetup)) {
+      next.localNeedsSetup = Boolean(needsSetup);
+      changed = true;
+    }
+    if (adminEmail !== undefined && next.localAdminEmail !== (adminEmail || null)) {
+      next.localAdminEmail = adminEmail || null;
+      changed = true;
+    }
+    if (changed) {
+      this.server = next;
+      this._dirty.runtime = true;
+      this._dirty.transport = true;
+      this.scheduleFlush();
+    }
+  }
+
   resetForPrincipalSwitch() {
     this.hydrated = false;
     this.bridgeSeq = 0;
@@ -696,6 +729,8 @@ export class BridgeStreamStore {
     this.actor = null;
     this.tenantsById.clear();
     this.groupsById.clear();
+    this.principalsById.clear();
+    this.deviceKeysById.clear();
     this.streamsById.clear();
     this.wireFrames = [];
     this.wirePausedQueue = [];
@@ -910,6 +945,18 @@ export class BridgeStreamStore {
       this.server = {
         ...this.server,
         devHeaderAuth: Boolean(payload.server.devHeaderAuth),
+        localAuthEnabled:
+          typeof payload.server.localAuthEnabled === 'boolean'
+            ? payload.server.localAuthEnabled
+            : this.server.localAuthEnabled,
+        localNeedsSetup:
+          typeof payload.server.localNeedsSetup === 'boolean'
+            ? payload.server.localNeedsSetup
+            : this.server.localNeedsSetup,
+        localAdminEmail:
+          payload.server.localAdminEmail !== undefined
+            ? payload.server.localAdminEmail
+            : this.server.localAdminEmail,
         googleOAuthEnabled:
           typeof payload.server.googleOAuthEnabled === 'boolean'
             ? payload.server.googleOAuthEnabled
@@ -938,6 +985,11 @@ export class BridgeStreamStore {
     if (Array.isArray(payload.principals)) {
       this.principalsById.clear();
       for (const p of payload.principals) this.principalsById.set(p.principalId, p);
+    }
+
+    if (Array.isArray(payload.deviceKeys)) {
+      this.deviceKeysById.clear();
+      for (const dk of payload.deviceKeys) this.deviceKeysById.set(dk.keyId, dk);
     }
 
     const incomingStreams = new Map();
@@ -1296,7 +1348,7 @@ export class BridgeStreamStore {
   }
 
   setSettingsTab(tab) {
-    if (!['users', 'tenants', 'categories'].includes(tab)) return;
+    if (!['users', 'tenants', 'categories', 'devices'].includes(tab)) return;
     this.settingsTab = tab;
     this.settingsEdit = null;
     this._dirty.settings = true;

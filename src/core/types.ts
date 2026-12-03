@@ -217,8 +217,11 @@ export const BRIDGE_EVENT_TYPES = [
   'principal.registered',
   'principal.updated',
   'principal.deleted',
+  'principal.password.set',
   'principal.token.issued',
   'principal.token.revoked',
+  'device.key.registered',
+  'device.key.revoked',
   'tenant.created',
   'tenant.updated',
   'tenant.archived',
@@ -551,9 +554,25 @@ export interface PrincipalRecord {
   kind: 'human' | 'service' | 'system';
   email?: string;
   isAdmin?: boolean;
+  passwordHash?: string;
   status?: 'active' | 'deleted';
   createdAt: string;
   updatedAt: string;
+}
+
+export type DeviceKeyType = 'ecdsa_p256' | 'secret_key';
+
+export interface DeviceKeyRecord {
+  keyId: string;
+  principalId: string;
+  deviceName: string;
+  keyType: DeviceKeyType;
+  publicKeySpki?: string;
+  keyHash?: string;
+  prefix?: string;
+  createdAt: string;
+  revokedAt?: string;
+  active: boolean;
 }
 
 export interface ApiTokenRecord {
@@ -724,7 +743,7 @@ export interface AuthenticatedPrincipal {
   email?: string;
   picture?: string;
   isSystemAdmin: boolean;
-  authMethod: 'admin_token' | 'api_token' | 'google_oauth' | 'dev_header';
+  authMethod: 'admin_token' | 'api_token' | 'google_oauth' | 'local_password' | 'device_key' | 'dev_header';
 }
 
 export interface JournalBounds {

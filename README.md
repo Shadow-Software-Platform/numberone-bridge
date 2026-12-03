@@ -47,26 +47,29 @@ bridge-main-viewer --cli --url http://127.0.0.1:8080
 bridge-main-viewer --web --app-window --url https://bridge.corp.example.com:8080 --token n1b_...
 ```
 
-### Production Service Mode (Port 8080, Simplest Google OAuth, Settings Maintenance & Persistent `Archived`)
+### Production & Local Service Mode (Port 8080, Zero-Cloud Local Auth, Device Security Keys, Settings Maintenance & Persistent `Archived`)
 
-**Step 1 (Required on install)**: Configure your Administrator Google email (via `n1-bridge setup`, `BRIDGE_ADMIN_EMAIL`, or the Linux/Windows service installers).  
-**Step 2 (Simplest Google OAuth — Client ID only, no Client Secret needed)**:
+Runs **100% locally on your own machine — zero Google Cloud account or API keys required!**
+
+**Step 1 (Required on install)**: Configure your Administrator email (defaults to `onimurasame@gmail.com`) via `n1-bridge setup`, `BRIDGE_ADMIN_EMAIL`, or the Linux/Windows service installers.  
+**Step 2 (Local Password + 1-Click Device Security Key)**:
 
 ```bash
-# Optional interactive first-time setup wizard (Step 1 required: Admin email, Step 2: Google Client ID)
-n1-bridge setup --admin-email onimurasame@gmail.com --google-client-id "your-client-id.apps.googleusercontent.com"
+# Interactive first-time setup wizard (Step 1: Admin email, Step 2: scrypt-hashed local admin password)
+n1-bridge setup --admin-email onimurasame@gmail.com
 
-# Or run directly with environment variables (Client Secret is optional!)
+# Or run directly — on first browser visit, Bridge prompts once to create your local Admin password!
 BRIDGE_ADMIN_EMAIL="onimurasame@gmail.com" \
-BRIDGE_GOOGLE_CLIENT_ID="your-client-id.apps.googleusercontent.com" \
-BRIDGE_ADMIN_TOKEN="replace-with-strong-secret" \
-BRIDGE_TRUST_PROXY="true" \
 node dist/cli.js serve --service --host 0.0.0.0 --port 8080 --data-dir /var/lib/numberone-bridge
 ```
 
-- **Simplest Google OAuth (`gis` mode)**: Set only `BRIDGE_GOOGLE_CLIENT_ID` and add your origin (e.g. `http://localhost:8080` or `https://<your-domain>`) to **Authorized JavaScript origins** in Google Cloud Console. Bridge cryptographically verifies Google's `RS256` OIDC ID token via Google JWKS + single-use nonce and issues an `HttpOnly; SameSite=Lax` signed session cookie (auto-persisting a 256-bit key in `<dataDir>/.oauth-session.key`). *(If you also set `BRIDGE_GOOGLE_CLIENT_SECRET`, Bridge additionally enables the server-side Authorization Code + PKCE `S256` redirect flow at `/api/v1/auth/google/login`.)*
-- **Admin Login & Settings → Maintenance (`⚙`)**: Sign in with Google as your Step 1 Admin email (defaults to `onimurasame@gmail.com`) and open **Settings (`⚙`) → Maintenance** to **Add, Update, and Delete Users, Tenants, and Categories** live over SSE. Users added in Maintenance are immediately authorized for Google OAuth sign-in; deleted users are immediately blocked and have API tokens revoked.
+- **Local Email & Password Login (Default, Zero Cloud)**: Passwords are hashed asynchronously with Node.js native `scrypt` (random salt + `timingSafeEqual`), never exposed over REST/SSE, and backed by an `HttpOnly; SameSite=Lax` signed session cookie (`n1b_local_session`, persisted across restarts via `<dataDir>/.local-session.key` mode `0600`) with brute-force rate limiting and CSRF protection.
+- **Device Security Keys (1-Click Login on Your Device)**:
+  - **In-Browser Hardware-Grade Key (ECDSA P-256)**: Check *"Save a Device Security Key on this device"* when signing in (or enroll in **Settings (`⚙`) → Device Keys**). Your browser generates a **non-extractable WebCrypto ECDSA P-256 keypair** stored locally in IndexedDB; Bridge stores only the public key and authenticates 1-click sign-in via single-use cryptographic challenge-response.
+  - **Portable Key File (`.n1b-device-key.json`)**: Generate & download a portable 256-bit security key file (stored strictly as a SHA-256 hash on Bridge) to keep on a device or USB drive and sign in with **"Sign in with Portable Key File"**. Revoke any device key instantly in **Settings (`⚙`) → Device Keys**.
+- **Admin Login & Settings → Maintenance (`⚙`)**: Sign in as your Step 1 Admin (`onimurasame@gmail.com`) and open **Settings (`⚙`) → Maintenance** to **Add, Update, and Delete Users (with local passwords), Tenants, Categories, and Device Security Keys** live over SSE. Deleting a user immediately revokes all their API tokens, Device Security Keys, and active sessions.
 - **Persistent `Archived` Category**: Every Tenant automatically includes a protected, persistent **`Archived`** category (cannot be deleted or renamed). Move unused or retired streams into `Archived` (via the one-click Archive icon or Move control) to hide them from active dashboard totals and the optical stream canvas, and toggle **Archived (`N`)** whenever you want to inspect or restore them.
+- **Optional Google OAuth**: If you also want Google Sign-In on a hosted deployment, set `BRIDGE_GOOGLE_CLIENT_ID` (simplest Client-ID-only GIS mode, or add `BRIDGE_GOOGLE_CLIENT_SECRET` for redirect+PKCE). Leave it unset for 100% local authentication.
 
 Generate native service descriptors directly from the CLI:
 

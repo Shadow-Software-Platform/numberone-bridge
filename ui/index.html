@@ -265,12 +265,12 @@
           </div>
 
           <div class="auth-user-chip" id="auth-user-chip" hidden>
-            <button type="button" id="auth-user-chip-btn" class="auth-user-chip-btn" title="Signed-in Google account & session details">
+            <button type="button" id="auth-user-chip-btn" class="auth-user-chip-btn" title="Signed-in account &amp; session details">
               <span class="auth-user-avatar" id="auth-user-avatar" aria-hidden="true">U</span>
               <span class="auth-user-label" id="auth-user-label">user</span>
               <span class="auth-admin-pill mono-stat" id="auth-admin-pill" hidden>ADMIN</span>
             </button>
-            <button type="button" id="auth-signout-btn" class="icon-btn auth-signout-btn" title="Sign out of Google session" aria-label="Sign out">
+            <button type="button" id="auth-signout-btn" class="icon-btn auth-signout-btn" title="Sign out" aria-label="Sign out">
               <svg class="glyph glyph-xs" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                 <path d="M6.2 2.6H3.8A1.2 1.2 0 0 0 2.6 3.8v8.4a1.2 1.2 0 0 0 1.2 1.2h2.4"/>
                 <path d="M10.4 11.2L13.6 8l-3.2-3.2"/>
@@ -279,6 +279,14 @@
             </button>
           </div>
 
+          <button type="button" id="topbar-signin-btn" class="btn btn-hud btn-accent-subtle" hidden title="Sign in with Email &amp; Password or Device Security Key">
+            <svg class="glyph glyph-xs" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <circle cx="5.8" cy="8" r="2.6"/>
+              <path d="M8.4 8h5.2M11.6 8v2.1M13.6 8v1.4"/>
+            </svg>
+            <span id="topbar-signin-label">Sign in</span>
+          </button>
+
           <button type="button" id="topbar-google-signin-btn" class="btn btn-hud btn-google" hidden title="Sign in with Google">
             <svg class="glyph glyph-xs google-mark" viewBox="0 0 18 18" aria-hidden="true">
               <path fill="#4285F4" d="M17.64 9.2c0-.64-.06-1.25-.16-1.84H9v3.48h4.84a4.14 4.14 0 0 1-1.8 2.72v2.26h2.92c1.71-1.57 2.68-3.89 2.68-6.62z"/>
@@ -286,17 +294,17 @@
               <path fill="#FBBC05" d="M3.96 10.71A5.41 5.41 0 0 1 3.68 9c0-.59.1-1.17.28-1.71V4.96H.96A9 9 0 0 0 0 9c0 1.45.35 2.82.96 4.04l3-2.33z"/>
               <path fill="#EA4335" d="M9 3.58c1.32 0 2.51.45 3.44 1.35l2.58-2.59C13.46.89 11.43 0 9 0A9 9 0 0 0 .96 4.96l3 2.33C4.67 5.16 6.66 3.58 9 3.58z"/>
             </svg>
-            <span>Sign in</span>
+            <span>Google</span>
           </button>
 
-          <button type="button" id="settings-btn" class="icon-btn" hidden title="Settings — Maintenance (Users, Tenants, Categories)" aria-label="Settings and Maintenance">
+          <button type="button" id="settings-btn" class="icon-btn" hidden title="Settings — Maintenance (Users, Tenants, Categories, Device Keys)" aria-label="Settings and Maintenance">
             <svg class="glyph glyph-sm" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
               <circle cx="8" cy="8" r="2.2"/>
               <path d="M8 2.1v1.4M8 12.5v1.4M2.1 8h1.4M12.5 8h1.4M3.8 3.8l1 1M11.2 11.2l1 1M12.2 3.8l-1 1M4.8 11.2l-1 1"/>
             </svg>
           </button>
 
-          <button type="button" id="auth-token-btn" class="icon-btn" title="Bridge Connection & Authentication" aria-label="Configure Bridge Endpoint and Authentication">
+          <button type="button" id="auth-token-btn" class="icon-btn" title="Bridge Connection &amp; Authentication" aria-label="Configure Bridge Endpoint and Authentication">
             <svg class="glyph glyph-sm" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
               <rect x="3.5" y="7" width="9" height="6.5" rx="1.2"/>
               <path d="M5.5 7V5.2a2.5 2.5 0 0 1 5 0V7"/>
@@ -329,10 +337,18 @@
       </div>
     </header>
 
-    <!-- Auth Required Notice (Google OAuth & Bearer Token Mode) -->
+    <!-- Auth Required Notice (Local Auth, Device Security Key, Optional Google OAuth & Bearer Token) -->
     <div class="auth-banner" id="auth-required-banner" hidden role="alert">
       <span id="auth-banner-msg">Authentication required for SSE connection.</span>
       <div class="auth-banner-actions">
+        <button type="button" id="auth-banner-device-btn" class="btn btn-xs btn-accent" hidden>
+          <svg class="glyph glyph-xs" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <circle cx="5.8" cy="8" r="2.6"/>
+            <path d="M8.4 8h5.2M11.6 8v2.1M13.6 8v1.4"/>
+          </svg>
+          <span id="auth-banner-device-label">1-Click Device Key Sign In</span>
+        </button>
+        <button type="button" id="auth-banner-local-btn" class="btn btn-xs btn-accent" hidden>Sign In</button>
         <div id="gis-banner-btn-slot" class="gis-btn-slot" hidden></div>
         <button type="button" id="auth-banner-google-btn" class="btn btn-xs btn-google" hidden>
           <svg class="glyph glyph-xs google-mark" viewBox="0 0 18 18" aria-hidden="true">
@@ -343,7 +359,7 @@
           </svg>
           <span>Sign in with Google</span>
         </button>
-        <button type="button" id="auth-banner-open-btn" class="btn btn-xs btn-accent">Set Token</button>
+        <button type="button" id="auth-banner-open-btn" class="btn btn-xs btn-ghost">Token</button>
       </div>
     </div>
 
@@ -696,9 +712,108 @@
 
   <!-- Connection & Authentication Modal -->
   <dialog id="token-dialog" class="modal-dialog">
-    <form method="dialog" id="token-form" class="modal-form">
-      <h2 class="modal-title">Bridge Authentication &amp; Connection</h2>
+    <div class="modal-form">
+      <div class="modal-head-row">
+        <h2 class="modal-title">Bridge Sign In &amp; Connection</h2>
+        <button type="button" id="token-dialog-close-btn" class="icon-btn" aria-label="Close authentication dialog">
+          <svg class="glyph glyph-sm" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true"><path d="M4 4l8 8M12 4l-8 8"/></svg>
+        </button>
+      </div>
 
+      <!-- First-Time Local Admin Setup (Zero Cloud Required) -->
+      <div id="modal-local-setup" class="modal-oauth-box modal-local-box" hidden>
+        <div class="modal-section-heading">First-Time Local Admin Setup</div>
+        <p class="modal-desc">
+          Runs 100% locally on your machine — no cloud account required. Set your local administrator password to unlock Bridge.
+        </p>
+        <form id="local-setup-form" class="local-auth-form">
+          <label class="modal-field">
+            <span class="modal-label">Admin Email</span>
+            <input type="email" id="local-setup-email" class="text-input" placeholder="onimurasame@gmail.com" required autocomplete="username" />
+          </label>
+          <label class="modal-field">
+            <span class="modal-label">Create Password (min 6 characters)</span>
+            <input type="password" id="local-setup-password" class="text-input" placeholder="Enter local admin password" required minlength="6" autocomplete="new-password" />
+          </label>
+          <label class="modal-field">
+            <span class="modal-label">Confirm Password</span>
+            <input type="password" id="local-setup-confirm" class="text-input" placeholder="Confirm local admin password" required minlength="6" autocomplete="new-password" />
+          </label>
+          <label class="settings-check local-device-check">
+            <input type="checkbox" id="local-setup-save-device" checked />
+            <span>Save a Device Security Key on this device for 1-click login</span>
+          </label>
+          <button type="submit" id="local-setup-submit-btn" class="btn btn-accent btn-full">Create Admin &amp; Sign In</button>
+        </form>
+      </div>
+
+      <!-- Local Email + Password & Device Security Key Login -->
+      <div id="modal-local-login" class="modal-oauth-box modal-local-box" hidden>
+        <div id="modal-device-key-card" class="device-key-quick-card" hidden>
+          <div class="device-key-quick-meta">
+            <div class="modal-section-heading">Saved Device Security Key</div>
+            <span class="mono-stat device-key-quick-desc" id="modal-device-key-desc">Ready for 1-click login</span>
+          </div>
+          <button type="button" id="modal-device-login-btn" class="btn btn-accent btn-full">
+            1-Click Sign In with Device Key
+          </button>
+          <div class="modal-divider mono-stat"><span>or sign in with email &amp; password</span></div>
+        </div>
+
+        <form id="local-login-form" class="local-auth-form">
+          <label class="modal-field">
+            <span class="modal-label">Email</span>
+            <input type="email" id="local-login-email" class="text-input" placeholder="onimurasame@gmail.com" required autocomplete="username" />
+          </label>
+          <label class="modal-field">
+            <span class="modal-label">Password</span>
+            <input type="password" id="local-login-password" class="text-input" placeholder="Your Bridge password" required autocomplete="current-password" />
+          </label>
+          <label class="settings-check local-device-check">
+            <input type="checkbox" id="local-login-save-device" />
+            <span>Store a Device Security Key on this device for 1-click login</span>
+          </label>
+          <button type="submit" id="local-login-submit-btn" class="btn btn-accent btn-full">Sign In</button>
+        </form>
+
+        <div class="device-key-file-row">
+          <button type="button" id="modal-keyfile-login-btn" class="btn btn-xs btn-ghost btn-full">
+            Sign in with Portable Key File (.json)
+          </button>
+          <input type="file" id="device-key-file-input" accept=".json,.txt,application/json,text/plain" hidden />
+        </div>
+      </div>
+
+      <!-- Signed-In Session Account Card (Local Password, Device Key, or Google OAuth) -->
+      <div id="modal-oauth-signedin" class="modal-oauth-box" hidden>
+        <div class="modal-oauth-account">
+          <div class="modal-oauth-identity">
+            <strong id="modal-oauth-name">—</strong>
+            <span class="mono-stat" id="modal-oauth-email">—</span>
+          </div>
+          <div class="modal-account-pills">
+            <span class="settings-role-pill mono-stat" id="modal-auth-method-pill">LOCAL</span>
+            <span class="auth-admin-pill mono-stat" id="modal-oauth-role">USER</span>
+          </div>
+        </div>
+        <div class="modal-oauth-actions">
+          <button type="button" id="modal-save-device-key-btn" class="btn btn-xs btn-accent-subtle">Save Device Key</button>
+          <button type="button" id="modal-oauth-switch-btn" class="btn btn-xs btn-ghost" hidden>Switch Google Account</button>
+          <button type="button" id="modal-issue-token-btn" class="btn btn-xs btn-subtle">Issue CLI Token</button>
+          <button type="button" id="modal-oauth-logout-btn" class="btn btn-xs btn-ghost">Sign Out</button>
+        </div>
+        <div id="modal-issued-token-box" class="modal-token-output" hidden>
+          <span class="modal-label">One-time API Token (save now for CLI / Connectors)</span>
+          <div class="modal-token-row">
+            <code id="modal-issued-token-val" class="mono-stat"></code>
+            <button type="button" id="modal-copy-token-btn" class="btn btn-xs btn-accent">Copy</button>
+          </div>
+        </div>
+      </div>
+
+      <div id="modal-oauth-feedback" class="cmd-feedback" hidden role="status" aria-live="polite"></div>
+
+      <!-- Optional Google OAuth Section (only shown when BRIDGE_GOOGLE_CLIENT_ID is configured) -->
       <div id="modal-oauth-section" class="modal-oauth-box" hidden>
         <div id="modal-oauth-signedout">
           <p class="modal-desc">
@@ -715,60 +830,39 @@
             <span>Continue with Google</span>
           </button>
         </div>
-
-        <div id="modal-oauth-signedin" hidden>
-          <div class="modal-oauth-account">
-            <div class="modal-oauth-identity">
-              <strong id="modal-oauth-name">—</strong>
-              <span class="mono-stat" id="modal-oauth-email">—</span>
-            </div>
-            <span class="auth-admin-pill mono-stat" id="modal-oauth-role">USER</span>
-          </div>
-          <div class="modal-oauth-actions">
-            <button type="button" id="modal-oauth-switch-btn" class="btn btn-xs btn-ghost">Switch Account</button>
-            <button type="button" id="modal-issue-token-btn" class="btn btn-xs btn-subtle">Issue CLI Token</button>
-            <button type="button" id="modal-oauth-logout-btn" class="btn btn-xs btn-ghost">Sign Out</button>
-          </div>
-          <div id="modal-issued-token-box" class="modal-token-output" hidden>
-            <span class="modal-label">One-time API Token (save now for CLI / Connectors)</span>
-            <div class="modal-token-row">
-              <code id="modal-issued-token-val" class="mono-stat"></code>
-              <button type="button" id="modal-copy-token-btn" class="btn btn-xs btn-accent">Copy</button>
-            </div>
-          </div>
-          <div id="modal-oauth-feedback" class="cmd-feedback" hidden></div>
-        </div>
       </div>
 
       <div id="modal-oauth-divider" class="modal-divider mono-stat" hidden>
         <span>or use endpoint / bearer token</span>
       </div>
 
-      <p class="modal-desc">
-        Leave endpoint empty for the current Bridge service (<code>:8080</code> default view), or target a remote Bridge URL. Provide an API (<code>n1b_...</code>) or Admin bearer token when required.
-      </p>
-      <label class="modal-field">
-        <span class="modal-label">Bridge Endpoint URL</span>
-        <input type="url" id="endpoint-input" class="text-input" placeholder="Same-origin (e.g. http://127.0.0.1:8080)" autocomplete="off" />
-      </label>
-      <label class="modal-field">
-        <span class="modal-label">Bearer Token</span>
-        <input type="password" id="token-input" class="text-input" placeholder="Bearer token (sessionStorage only)" autocomplete="off" />
-      </label>
-      <div class="modal-actions">
-        <button type="button" id="token-clear-btn" class="btn btn-ghost">Reset</button>
-        <button type="submit" class="btn btn-accent">Connect</button>
-      </div>
-    </form>
+      <form method="dialog" id="token-form" class="token-endpoint-form">
+        <p class="modal-desc">
+          Leave endpoint empty for the current Bridge service (<code>:8080</code> default view), or target a remote Bridge URL. Provide an API (<code>n1b_...</code>) or Admin bearer token when required.
+        </p>
+        <label class="modal-field">
+          <span class="modal-label">Bridge Endpoint URL</span>
+          <input type="url" id="endpoint-input" class="text-input" placeholder="Same-origin (e.g. http://127.0.0.1:8080)" autocomplete="off" />
+        </label>
+        <label class="modal-field">
+          <span class="modal-label">Bearer Token</span>
+          <input type="password" id="token-input" class="text-input" placeholder="Bearer token (sessionStorage only)" autocomplete="off" />
+        </label>
+        <div class="modal-actions">
+          <button type="button" id="token-clear-btn" class="btn btn-ghost">Reset</button>
+          <button type="submit" class="btn btn-accent">Connect</button>
+        </div>
+      </form>
+    </div>
   </dialog>
 
-  <!-- Settings -> Maintenance Modal (Users, Tenants, Categories CRUD over SSE) -->
+  <!-- Settings -> Maintenance Modal (Users, Tenants, Categories, Device Keys CRUD over SSE) -->
   <dialog id="settings-dialog" class="modal-dialog modal-settings" aria-labelledby="settings-dialog-title">
     <div class="settings-shell">
       <header class="settings-head">
         <div>
           <h2 class="modal-title" id="settings-dialog-title">Settings — Maintenance</h2>
-          <p class="settings-subtitle">Manage Users, Tenants, and Categories. Every tenant automatically keeps a persistent <strong>Archived</strong> category for hidden streams.</p>
+          <p class="settings-subtitle">Manage Users, Tenants, Categories, and Device Security Keys. Every tenant automatically keeps a persistent <strong>Archived</strong> category for hidden streams.</p>
         </div>
         <button type="button" id="settings-close-btn" class="icon-btn" aria-label="Close settings">
           <svg class="glyph glyph-sm" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true"><path d="M4 4l8 8M12 4l-8 8"/></svg>
@@ -784,6 +878,9 @@
         </button>
         <button type="button" class="settings-tab" data-settings-tab="categories" role="tab" aria-selected="false" id="settings-tab-categories">
           Categories <span class="mono-stat settings-tab-count" id="settings-count-categories">0</span>
+        </button>
+        <button type="button" class="settings-tab" data-settings-tab="devices" role="tab" aria-selected="false" id="settings-tab-devices">
+          Device Keys <span class="mono-stat settings-tab-count" id="settings-count-devices">0</span>
         </button>
       </div>
 
