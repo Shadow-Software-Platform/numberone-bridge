@@ -3,6 +3,7 @@ import { KarenStreamCanvas } from './js/karen-canvas.js';
 import { BridgeRenderer } from './js/renderers.js';
 import { SseTransport } from './js/sse-transport.js';
 import { BridgeStreamStore } from './js/stream-store.js';
+import { DEFAULT_TIME_RANGE, resolveTimeRange } from './js/time-range.js';
 
 const $ = (id) => document.getElementById(id);
 
@@ -35,6 +36,18 @@ function sanitizeRemoteEndpoint(raw) {
   }
 }
 
+function toLocalDateInputValue(ms) {
+  const d = new Date(ms);
+  const pad = (n) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+}
+
+function toLocalDateTimeInputValue(ms) {
+  const d = new Date(ms);
+  const pad = (n) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+}
+
 const viewerConfig = (typeof window !== 'undefined' && window.__BRIDGE_MAIN_VIEWER_CONFIG__) || {};
 const defaultBasePath = sanitizeBasePath(viewerConfig.basePath || '');
 
@@ -56,7 +69,7 @@ function commandHeaders() {
 
 /**
  * Strictly for event-sourced CQRS write commands (POST / PUT / PATCH / DELETE).
- * All live reads flow exclusively over Server-Sent Events (SSE).
+ * All live & historical reads flow exclusively over Server-Sent Events (SSE).
  */
 async function sendCommand(apiPath, method, bodyObj = {}) {
   if (typeof apiPath !== 'string' || !apiPath.startsWith('/api/v1/')) {
@@ -67,11 +80,14 @@ async function sendCommand(apiPath, method, bodyObj = {}) {
       ? defaultBasePath
       : sanitizeRemoteEndpoint(authState.baseUrl) || defaultBasePath;
   const targetUrl = `${safeBase}${apiPath}`;
-  const res = await fetch(targetUrl, {
+  const init = {
     method,
-    headers: commandHeaders(),
-    body: JSON.stringify(bodyObj)
-  });
+    headers: commandHeaders()
+  };
+  if (method !== 'DELETE' || (bodyObj && Object.keys(bodyObj).length > 0)) {
+    init.body = JSON.stringify(bodyObj);
+  }
+  const res = await fetch(targetUrl, init);
   const text = await res.text();
   const data = text ? JSON.parse(text) : {};
   if (!res.ok) {
@@ -90,13 +106,77 @@ function showCommandFeedback(message, isError = false) {
 }
 
 const renderer = new BridgeRenderer({
-  onInspectStream: (repoId) => store.selectStream(repoId),
+  onInspectStream: (repoId, taskStreamId = '') => store.selectStream(repoId, taskStreamId),
   onToggleStreamPause: (repoId) => store.toggleStreamPause(repoId),
+  onToggleStreamTasks: (repoId, currentlyExpanded) =>
+    store.toggleStreamTasksExpanded(repoId, currentlyExpanded),
   onFocusStream: (repoId) => store.setFocusedRepo(repoId),
   onHoverStream: (repoId) => store.setHoveredRepo(repoId),
   onUnlockPoint: () => store.setLockedPoint(null),
   onToggleBucketCollapse: (bucketKey) => store.toggleBucketCollapse(bucketKey),
   onInspectorCategoryChange: (category) => store.setInspectorCategoryFilter(category),
+  onInspectorTaskFilterChange: (taskStreamId) => store.setInspectorTaskFilter(taskStreamId),
+  onOpenMoveStream: (repoId) => store.setCategoryAction({ mode: 'move-stream', repoId }),
+  onCreateCategory: async (tenantId, { name, slug, description }) => {
+    try {
+      const res = await sendCommand(`/api/v1/tenants/${encodeURIComponent(tenantId)}/groups`, 'POST', {
+        name,
+        slug,
+        description: description || ''
+      });
+      store.showCategoryNotice(`Category created · ${res.group?.name || name}`);
+      return { ok: true };
+    } catch (err) {
+      store.showCategoryNotice(err.message, true);
+      return { ok: false, message: err.message };
+    }
+  },
+  onUpdateCategory: async (groupId, { name, description }) => {
+    try {
+      const res = await sendCommand(`/api/v1/groups/${encodeURIComponent(groupId)}`, 'PATCH', {
+        name,
+        description
+      });
+      store.showCategoryNotice(`Category updated · ${res.group?.name || name}`);
+      return { ok: true };
+    } catch (err) {
+      store.showCategoryNotice(err.message, true);
+      return { ok: false, message: err.message };
+    }
+  },
+  onArchiveCategory: async (groupId, reassignToGroupId) => {
+    try {
+      const groupName = store.groupsById.get(groupId)?.name || groupId;
+      if (reassignToGroupId) {
+        const toMove = Array.from(store.streamsById.values()).filter((s) => s.groupId === groupId);
+        for (const stream of toMove) {
+          await sendCommand(`/api/v1/repos/${encodeURIComponent(stream.repoId)}/move`, 'POST', {
+            targetGroupId: reassignToGroupId
+          });
+        }
+      }
+      await sendCommand(`/api/v1/groups/${encodeURIComponent(groupId)}`, 'DELETE', {});
+      store.showCategoryNotice(`Category archived · ${groupName}`);
+      return { ok: true };
+    } catch (err) {
+      store.showCategoryNotice(err.message, true);
+      return { ok: false, message: err.message };
+    }
+  },
+  onMoveStreamCategory: async (repoId, targetGroupId) => {
+    try {
+      const targetName = store.groupsById.get(targetGroupId)?.name || targetGroupId;
+      const streamName = store.streamsById.get(repoId)?.name || repoId;
+      await sendCommand(`/api/v1/repos/${encodeURIComponent(repoId)}/move`, 'POST', {
+        targetGroupId
+      });
+      store.showCategoryNotice(`Moved ${streamName} → ${targetName}`);
+      return { ok: true };
+    } catch (err) {
+      store.showCategoryNotice(err.message, true);
+      return { ok: false, message: err.message };
+    }
+  },
   onEmitStreamEvent: async (repoId, { type, harness, summary }) => {
     try {
       await sendCommand(`/api/v1/repos/${encodeURIComponent(repoId)}/streams/events`, 'POST', {
@@ -147,6 +227,8 @@ let karenCanvas = null;
 const transport = new SseTransport({
   onTransportChange: () => store.markTransportDirty(),
   onSnapshot: (payload, kind) => store.applySnapshot(payload, kind),
+  onHistoryBatch: (payload) => store.applyHistoryBatch(payload),
+  onHistoryComplete: (payload) => store.applyHistoryComplete(payload),
   onStreamGrowth: (payload) => {
     const applied = store.applyStreamGrowth(payload);
     if (!applied) transport.reconnectFresh();
@@ -159,12 +241,22 @@ const transport = new SseTransport({
 });
 
 function connectActiveSse({ resumeCursor = true } = {}) {
+  const history = store.getHistoryQueryForCurrentRange();
   transport.connect({
     baseUrl: authState.baseUrl,
     token: authState.token,
     principal: authState.principal,
-    resumeCursor
+    resumeCursor,
+    history
   });
+}
+
+function applyTimeRangeSpec(spec) {
+  const res = store.setTimeRange(spec);
+  if (res.needsFetch) {
+    transport.reconnectWithHistory(res.historyQuery);
+  }
+  karenCanvas?.draw(Date.now());
 }
 
 function updateThemeButton(theme) {
@@ -194,7 +286,175 @@ function updatePerspectiveIndicator(activeBtn = null) {
   ind.style.transform = `translateX(${btnRect.left - tabsRect.left}px)`;
 }
 
+function wireTimeRangePicker() {
+  const wrap = $('time-range-wrap');
+  const btn = $('time-range-btn');
+  const resetBtn = $('time-range-reset-btn');
+  const popover = $('time-range-popover');
+  if (!wrap || !btn || !popover) return { isOpen: () => false, close: () => {}, toggle: () => {} };
+
+  const syncDateDefaults = () => {
+    const now = Date.now();
+    const dStart = $('tr-date-start');
+    const dEnd = $('tr-date-end');
+    const dtStart = $('tr-dt-start');
+    const dtEnd = $('tr-dt-end');
+    if (dStart && !dStart.value) dStart.value = toLocalDateInputValue(now);
+    if (dEnd && !dEnd.value) dEnd.value = toLocalDateInputValue(now);
+    if (dtStart && !dtStart.value) dtStart.value = toLocalDateTimeInputValue(now - 3_600_000);
+    if (dtEnd && !dtEnd.value) dtEnd.value = toLocalDateTimeInputValue(now);
+  };
+
+  const setOpen = (open) => {
+    popover.hidden = !open;
+    btn.setAttribute('aria-expanded', String(open));
+    if (open) {
+      syncDateDefaults();
+      renderer.renderTimeRangeChrome(store, store.getTimeWindowBounds(Date.now()));
+    }
+  };
+
+  const toggle = () => setOpen(popover.hidden);
+  const close = () => setOpen(false);
+  const isOpen = () => !popover.hidden;
+
+  btn.addEventListener('click', (e) => {
+    e.stopPropagation();
+    toggle();
+  });
+
+  resetBtn?.addEventListener('click', () => {
+    applyTimeRangeSpec(DEFAULT_TIME_RANGE);
+    close();
+  });
+
+  document.addEventListener('click', (e) => {
+    if (!popover.hidden && !wrap.contains(e.target)) {
+      close();
+    }
+  });
+
+  // Splunk Popover Tabs
+  popover.querySelectorAll('[data-tr-tab]').forEach((tabBtn) => {
+    tabBtn.addEventListener('click', () => {
+      const mode = tabBtn.dataset.trTab;
+      popover.querySelectorAll('[data-tr-tab]').forEach((b) => {
+        const active = b.dataset.trTab === mode;
+        b.classList.toggle('active', active);
+        b.setAttribute('aria-selected', String(active));
+      });
+      popover.querySelectorAll('[data-tr-panel]').forEach((p) => {
+        p.classList.toggle('active', p.dataset.trPanel === mode);
+      });
+      if (mode === 'date-range' || mode === 'datetime-range') {
+        syncDateDefaults();
+        updateDatePreview();
+        updateDateTimePreview();
+      } else if (mode === 'relative') {
+        updateRelativePreview();
+      }
+    });
+  });
+
+  // Tab 1: Presets
+  popover.querySelectorAll('.tr-preset-item[data-preset-id]').forEach((item) => {
+    item.addEventListener('click', () => {
+      applyTimeRangeSpec({ kind: 'preset', presetId: item.dataset.presetId });
+      close();
+    });
+  });
+
+  // Tab 2: Relative Builder
+  const relForm = $('tr-panel-relative');
+  const buildRelativeSpec = () => {
+    const earliestMode = relForm?.querySelector('[name="relEarliestMode"]:checked')?.value || 'relative';
+    const latestMode = relForm?.querySelector('[name="relLatestMode"]:checked')?.value || 'now';
+    return {
+      kind: 'relative',
+      earliestMode,
+      earliestAmount: Number($('tr-rel-e-amt')?.value || 15),
+      earliestUnit: $('tr-rel-e-unit')?.value || 'm',
+      earliestSnap: $('tr-rel-e-snap')?.value || 'none',
+      latestMode,
+      latestAmount: Number($('tr-rel-l-amt')?.value || 1),
+      latestUnit: $('tr-rel-l-unit')?.value || 'm',
+      latestSnap: $('tr-rel-l-snap')?.value || 'none'
+    };
+  };
+  const updateRelativePreview = () => {
+    const spec = buildRelativeSpec();
+    const eInputs = $('tr-rel-earliest-inputs');
+    const lInputs = $('tr-rel-latest-inputs');
+    if (eInputs) eInputs.hidden = spec.earliestMode === 'beginning';
+    if (lInputs) lInputs.hidden = spec.latestMode !== 'relative';
+    const resolved = resolveTimeRange(spec, Date.now(), store.getEffectiveJournalBounds());
+    const prev = $('tr-rel-preview');
+    if (prev) prev.textContent = `${resolved.token} (${resolved.rangeDescription})`;
+  };
+  relForm?.addEventListener('input', updateRelativePreview);
+  relForm?.addEventListener('change', updateRelativePreview);
+  relForm?.addEventListener('submit', (e) => {
+    e.preventDefault();
+    applyTimeRangeSpec(buildRelativeSpec());
+    close();
+  });
+
+  // Tab 3: Date Range
+  const dateForm = $('tr-panel-date-range');
+  const buildDateSpec = () => ({
+    kind: 'date-range',
+    mode: $('tr-date-mode')?.value || 'between',
+    startDate: $('tr-date-start')?.value || toLocalDateInputValue(Date.now()),
+    endDate: $('tr-date-end')?.value || toLocalDateInputValue(Date.now())
+  });
+  const updateDatePreview = () => {
+    const spec = buildDateSpec();
+    const sWrap = $('tr-date-start-wrap');
+    const eWrap = $('tr-date-end-wrap');
+    if (sWrap) sWrap.hidden = spec.mode === 'before';
+    if (eWrap) eWrap.hidden = spec.mode === 'since';
+    const resolved = resolveTimeRange(spec, Date.now(), store.getEffectiveJournalBounds());
+    const prev = $('tr-date-preview');
+    if (prev) prev.textContent = resolved.rangeDescription;
+  };
+  dateForm?.addEventListener('input', updateDatePreview);
+  dateForm?.addEventListener('change', updateDatePreview);
+  dateForm?.addEventListener('submit', (e) => {
+    e.preventDefault();
+    applyTimeRangeSpec(buildDateSpec());
+    close();
+  });
+
+  // Tab 4: Date & Time Range
+  const dtForm = $('tr-panel-datetime-range');
+  const buildDateTimeSpec = () => ({
+    kind: 'datetime-range',
+    startIso: $('tr-dt-start')?.value ? new Date($('tr-dt-start').value).toISOString() : '',
+    endIso: $('tr-dt-end')?.value ? new Date($('tr-dt-end').value).toISOString() : '',
+    latestNow: Boolean($('tr-dt-latest-now')?.checked)
+  });
+  const updateDateTimePreview = () => {
+    const latestNow = Boolean($('tr-dt-latest-now')?.checked);
+    const dtEnd = $('tr-dt-end');
+    if (dtEnd) dtEnd.disabled = latestNow;
+    const resolved = resolveTimeRange(buildDateTimeSpec(), Date.now(), store.getEffectiveJournalBounds());
+    const prev = $('tr-dt-preview');
+    if (prev) prev.textContent = resolved.rangeDescription;
+  };
+  dtForm?.addEventListener('input', updateDateTimePreview);
+  dtForm?.addEventListener('change', updateDateTimePreview);
+  dtForm?.addEventListener('submit', (e) => {
+    e.preventDefault();
+    applyTimeRangeSpec(buildDateTimeSpec());
+    close();
+  });
+
+  return { isOpen, close, toggle };
+}
+
 function wireEvents() {
+  const timePicker = wireTimeRangePicker();
+
   // Theme toggle
   $('theme-toggle-btn').addEventListener('click', () => {
     const html = document.documentElement;
@@ -207,6 +467,30 @@ function wireEvents() {
   // New Event Highlight Effect toggle (default OFF)
   $('fx-toggle-btn').addEventListener('click', () => {
     store.toggleHighlightEffects();
+  });
+
+  // Quick-add Category glyph on Dashboard Bar
+  $('dash-add-category-btn')?.addEventListener('click', () => {
+    const owned = store.getOwnedTenants();
+    if (owned.length === 0) return;
+    const targetTenantId =
+      store.tenantFilter && store.canCreateCategory(store.tenantFilter)
+        ? store.tenantFilter
+        : owned[0].tenantId;
+
+    // Ensure Tenant view is active so the inline Create Category bar opens right inside the Tenant
+    if (store.groupBy !== 'tenant') {
+      const tenantTab = $('tab-group-tenant');
+      if (tenantTab) tenantTab.click();
+    }
+    if (store.dashboardCollapsed) {
+      store.setDashboardCollapsed(false);
+    }
+    const bKey = `tenant:${targetTenantId}`;
+    if (store.collapsedBuckets.has(bKey)) {
+      store.toggleBucketCollapse(bKey);
+    }
+    store.setCategoryAction({ mode: 'create', tenantId: targetTenantId });
   });
 
   // Lower-half Collapsible Tenant Dashboard toggle + interactive vertical drag-to-resize
@@ -255,7 +539,6 @@ function wireEvents() {
         resizeHandle.removeEventListener('pointerup', onUp);
         resizeHandle.removeEventListener('pointercancel', onUp);
         if (!dragged) {
-          // Single subtle tap on handle does nothing unintended; double-click toggles
           karenCanvas?.resize();
         }
       };
@@ -286,7 +569,7 @@ function wireEvents() {
     $('token-dialog').showModal();
   });
 
-  // Grouping tabs (Tenant / Group / Owner — 0ms client-side + smooth sliding indicator)
+  // Grouping tabs (Tenant / Category / Owner — 0ms client-side + smooth sliding indicator)
   document.querySelectorAll('[data-groupby]').forEach((btn) => {
     btn.addEventListener('click', () => {
       document.querySelectorAll('[data-groupby]').forEach((b) => {
@@ -377,21 +660,9 @@ function wireEvents() {
     }
   });
 
-  // Inspector close + Escape
+  // Inspector close
   $('inspector-close-btn').addEventListener('click', () => store.closeInspector());
   $('inspector-backdrop').addEventListener('click', () => store.closeInspector());
-  document.addEventListener('keydown', (e) => {
-    if (e.key === 'Escape') {
-      if (store.selectedRepoId) store.closeInspector();
-      else if (store.activeBlade) store.toggleBlade(store.activeBlade);
-      else if (!diagPanel.hidden) {
-        diagPanel.hidden = true;
-        sseStrip.setAttribute('aria-expanded', 'false');
-      } else if (store.lockedPoint || store.focusedRepoId) {
-        store.setLockedPoint(null);
-      }
-    }
-  });
 
   // Connection & Token modal
   const dialog = $('token-dialog');
@@ -429,7 +700,7 @@ function wireEvents() {
     connectActiveSse({ resumeCursor: false });
   });
 
-  // Keyboard shortcuts for bridge-main-viewer operators (Windows & Linux)
+  // Unified keyboard shortcuts for bridge-main-viewer operators (Windows & Linux)
   window.addEventListener('keydown', (e) => {
     const target = e.target;
     const isTyping =
@@ -437,8 +708,20 @@ function wireEvents() {
       (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.tagName === 'SELECT' || target.isContentEditable);
 
     if (e.key === 'Escape') {
-      if (store.selectedRepoId) store.selectStream(null);
-      else if (store.activeBlade) store.toggleBlade(null);
+      if (timePicker.isOpen()) {
+        timePicker.close();
+      } else if (store.categoryAction) {
+        store.setCategoryAction(null);
+      } else if (store.selectedRepoId) {
+        store.closeInspector();
+      } else if (store.activeBlade) {
+        store.toggleBlade(store.activeBlade);
+      } else if (!diagPanel.hidden) {
+        diagPanel.hidden = true;
+        sseStrip.setAttribute('aria-expanded', 'false');
+      } else if (store.lockedPoint || store.focusedRepoId) {
+        store.setLockedPoint(null);
+      }
       return;
     }
     if (isTyping || e.metaKey || e.ctrlKey || e.altKey) return;
@@ -447,6 +730,9 @@ function wireEvents() {
       store.toggleDashboardCollapsed();
     } else if (e.key === 'f' || e.key === 'F') {
       store.toggleHighlightEffects();
+    } else if (e.key === 't' || e.key === 'T') {
+      e.preventDefault();
+      timePicker.toggle();
     } else if (e.key === '/') {
       e.preventDefault();
       if (store.dashboardCollapsed) store.setDashboardCollapsed(false);
@@ -561,13 +847,13 @@ function bootstrap() {
       onHoverStream: (repoId) => store.setHoveredRepo(repoId),
       onLockPoint: (pt) => store.setLockedPoint(pt),
       onFocusStream: (repoId) => store.setFocusedRepo(repoId),
-      onInspectStream: (repoId) => store.selectStream(repoId)
+      onInspectStream: (repoId, taskStreamId = '') => store.selectStream(repoId, taskStreamId)
     });
     karenCanvas.start();
   }
 
-  // Sync initial HUD chrome (FX OFF, dashboard expanded) & sliding perspective tab indicator
   renderer.syncHudChrome(store);
+  renderer.renderTimeRangeChrome(store, store.getTimeWindowBounds(Date.now()));
   requestAnimationFrame(() => updatePerspectiveIndicator());
   window.addEventListener('resize', () => updatePerspectiveIndicator());
   store.startClock();

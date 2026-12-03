@@ -56,7 +56,7 @@ export class SseTransport {
     };
   }
 
-  connect({ baseUrl = '', token = '', principal = 'system:admin', resumeCursor = true } = {}) {
+  connect({ baseUrl = '', token = '', principal = 'system:admin', resumeCursor = true, history = null } = {}) {
     this.disconnect({ resetCursor: !resumeCursor });
 
     const rawBase = String(baseUrl || '').trim();
@@ -64,6 +64,7 @@ export class SseTransport {
     while (end > 0 && rawBase.charCodeAt(end - 1) === 47) end -= 1;
     const normalizedBase = rawBase.slice(0, end);
     this.credentials = { baseUrl: normalizedBase, token, principal };
+    this.historyQuery = history || null;
     this.metrics.targetBaseUrl = normalizedBase;
     this._receivedSnapshotOnCurrentConn = false;
     this.metrics.lastErrorDetail = '';
@@ -77,6 +78,18 @@ export class SseTransport {
     }
     if (resumeCursor && this.metrics.lastEventId > 0) {
       params.set('lastEventId', String(this.metrics.lastEventId));
+    }
+    if (history && history.mode === 'window') {
+      params.set('historyMode', 'window');
+      if (typeof history.sinceMs === 'number' && Number.isFinite(history.sinceMs)) {
+        params.set('since', String(Math.max(0, Math.floor(history.sinceMs))));
+      }
+      if (typeof history.untilMs === 'number' && Number.isFinite(history.untilMs)) {
+        params.set('until', String(Math.max(0, Math.floor(history.untilMs))));
+      }
+      if (typeof history.maxHistoryEvents === 'number' && Number.isFinite(history.maxHistoryEvents)) {
+        params.set('maxHistoryEvents', String(Math.floor(history.maxHistoryEvents)));
+      }
     }
 
     const url = `${normalizedBase}/api/v1/sse?${params.toString()}`;
@@ -140,6 +153,14 @@ export class SseTransport {
       this.handlers.onSnapshot?.(payload, 'resync');
     });
 
+    bindJsonEvent('history.batch', (payload) => {
+      this.handlers.onHistoryBatch?.(payload);
+    });
+
+    bindJsonEvent('history.complete', (payload) => {
+      this.handlers.onHistoryComplete?.(payload);
+    });
+
     bindJsonEvent('stream.growth', (payload) => {
       if (payload.bridgeSeq) this.metrics.lastEventId = Math.max(this.metrics.lastEventId, payload.bridgeSeq);
       this.handlers.onStreamGrowth?.(payload);
@@ -168,11 +189,23 @@ export class SseTransport {
     });
   }
 
-  reconnectFresh() {
+  reconnectWithHistory(history) {
     this.connect({
+      baseUrl: this.credentials.baseUrl,
       token: this.credentials.token,
       principal: this.credentials.principal,
-      resumeCursor: false
+      resumeCursor: false,
+      history
+    });
+  }
+
+  reconnectFresh() {
+    this.connect({
+      baseUrl: this.credentials.baseUrl,
+      token: this.credentials.token,
+      principal: this.credentials.principal,
+      resumeCursor: false,
+      history: this.historyQuery
     });
   }
 

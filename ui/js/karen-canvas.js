@@ -2,18 +2,38 @@ import {
   CATEGORY_COLORS_DARK,
   CATEGORY_COLORS_LIGHT,
   CATEGORY_SIGNIFICANCE,
+  formatDurationMs,
   shortEventLabel
 } from './formatters.js';
-import { computeActivityStatus, computeEventLatencyMs } from './stream-store.js';
+import {
+  computeActivityStatus,
+  computeEventLatencyMs,
+  getEventTimestampMs
+} from './stream-store.js';
+import {
+  buildTimelineRulerTicks,
+  formatReadableTimestamp
+} from './time-range.js';
 
-const WINDOW_MS = 210_000; // 3.5-minute rolling horizontal timeline window
+function isTaskActive(status) {
+  return status !== 'completed' && status !== 'failed' && status !== 'crashed' && status !== 'cancelled';
+}
+
+function taskKindShort(kind) {
+  if (kind === 'subagent') return 'SUB';
+  if (kind === 'subprocess' || kind === 'command') return 'PROC';
+  if (kind === 'workflow') return 'FLOW';
+  if (kind === 'chat') return 'CHAT';
+  return 'TASK';
+}
 
 /**
  * Karen-inspired cinematic optical streaming canvas for distributed Number One streams.
  *
  * - Renders each distributed stream as a luminous horizontal telemetry conduit grouped by Tenant.
+ * - Dynamically scales across any Splunk-style History interval (default Last 1 minute up to Beginning of time).
+ * - Renders nested optical sub-conduits for Subtasks & Subprocesses directly beneath their parent stream.
  * - Highlights active burst sections and plots Elements of Interest as interactive vector glyphs.
- * - Draws hairline Karen-style callout leader lines and targeting reticles on hover/lock.
  * - Strictly gates new-event arrival highlight ripples behind `store.highlightEffectsEnabled` (default OFF).
  */
 export class KarenStreamCanvas {
@@ -33,8 +53,8 @@ export class KarenStreamCanvas {
     this.lastTickMs = performance.now();
 
     // Hit-test geometry rebuilt each render frame
-    this.hitPoints = []; // { x, y, r, repoId, event, stream }
-    this.hitLanes = []; // { yTop, yBottom, repoId, labelRight }
+    this.hitPoints = []; // { x, y, yMin, yMax, r, repoId, taskStreamId, event, stream }
+    this.hitLanes = []; // { yTop, yBottom, repoId, taskStreamId, labelRight }
     this.pointer = { x: -1, y: -1, inside: false };
 
     this._bindEvents();
@@ -130,7 +150,11 @@ export class KarenStreamCanvas {
       }
       const lane = this._findLane(pos.y);
       if (lane && pos.x <= lane.labelRight + 16) {
-        this.callbacks.onFocusStream?.(lane.repoId);
+        if (lane.taskStreamId) {
+          this.callbacks.onInspectStream?.(lane.repoId, lane.taskStreamId);
+        } else {
+          this.callbacks.onFocusStream?.(lane.repoId);
+        }
       } else {
         this.callbacks.onLockPoint?.(null);
       }
@@ -140,12 +164,12 @@ export class KarenStreamCanvas {
       const pos = getPos(e);
       const hit = this._findClosestPoint(pos.x, pos.y, 18);
       if (hit) {
-        this.callbacks.onInspectStream?.(hit.repoId);
+        this.callbacks.onInspectStream?.(hit.repoId, hit.taskStreamId || hit.event?.taskStream?.id || '');
         return;
       }
       const lane = this._findLane(pos.y);
       if (lane) {
-        this.callbacks.onInspectStream?.(lane.repoId);
+        this.callbacks.onInspectStream?.(lane.repoId, lane.taskStreamId || '');
       }
     });
   }
@@ -183,6 +207,7 @@ export class KarenStreamCanvas {
         gridLine: 'rgba(22, 42, 66, 0.08)',
         gridStrong: 'rgba(22, 42, 66, 0.16)',
         sectorLine: 'rgba(2, 132, 199, 0.35)',
+        treeLine: 'rgba(2, 132, 199, 0.38)',
         textPrimary: '#132236',
         textMuted: '#5b6b80',
         cyan: '#0284c7',
@@ -197,9 +222,12 @@ export class KarenStreamCanvas {
         conduitBase: 'rgba(2, 132, 199, 0.32)',
         conduitHot: 'rgba(5, 150, 105, 0.72)',
         conduitPaused: 'rgba(194, 109, 4, 0.52)',
+        subConduit: 'rgba(2, 132, 199, 0.28)',
+        subConduitActive: 'rgba(5, 150, 105, 0.65)',
+        subConduitError: 'rgba(220, 38, 38, 0.65)',
         sectionGlow: 'rgba(2, 132, 199, 0.075)',
         reticle: '#0284c7',
-        calloutBg: 'rgba(252, 250, 246, 0.9)',
+        calloutBg: 'rgba(252, 250, 246, 0.92)',
         catColors: CATEGORY_COLORS_LIGHT
       };
     }
@@ -209,6 +237,7 @@ export class KarenStreamCanvas {
       gridLine: 'rgba(125, 211, 252, 0.07)',
       gridStrong: 'rgba(125, 211, 252, 0.17)',
       sectorLine: 'rgba(56, 189, 248, 0.34)',
+      treeLine: 'rgba(56, 189, 248, 0.38)',
       textPrimary: '#e8eef7',
       textMuted: '#78899f',
       cyan: '#38bdf8',
@@ -223,11 +252,132 @@ export class KarenStreamCanvas {
       conduitBase: 'rgba(56, 189, 248, 0.34)',
       conduitHot: 'rgba(56, 189, 248, 0.78)',
       conduitPaused: 'rgba(245, 158, 11, 0.5)',
+      subConduit: 'rgba(56, 189, 248, 0.28)',
+      subConduitActive: 'rgba(16, 185, 129, 0.68)',
+      subConduitError: 'rgba(251, 113, 133, 0.7)',
       sectionGlow: 'rgba(56, 189, 248, 0.07)',
       reticle: '#67e8f9',
-      calloutBg: 'rgba(10, 15, 23, 0.88)',
+      calloutBg: 'rgba(10, 15, 23, 0.9)',
       catColors: CATEGORY_COLORS_DARK
     };
+  }
+
+  _buildPlottedPoints(events, bounds, trackLeft, trackWidth, waveYFn, maxBarH, pal) {
+    const startMs = bounds.startMs;
+    const endMs = bounds.endMs;
+    const spanMs = Math.max(10_000, endMs - startMs);
+    const plotted = [];
+
+    // High-density history pixel binning keeps 60fps even across thousands of All-Time events
+    const useBinning = events.length > 180 && trackWidth > 60;
+    if (useBinning) {
+      const binWidthPx = 4;
+      const binCount = Math.max(16, Math.floor(trackWidth / binWidthPx));
+      const bins = new Map();
+      for (const ev of events) {
+        const ts = getEventTimestampMs(ev);
+        if (!Number.isFinite(ts) || ts < startMs - 2000 || ts > endMs + 2000) continue;
+        const u = Math.max(0.012, Math.min(0.992, (ts - startMs) / spanMs));
+        const bIdx = Math.min(binCount - 1, Math.max(0, Math.floor(u * binCount)));
+        const sig = CATEGORY_SIGNIFICANCE[ev.category] || 1;
+        const sizeBytes = ev.totalBytes || ev.payloadBytes || 0;
+        const latencyMs = computeEventLatencyMs(ev);
+        const cur = bins.get(bIdx);
+        if (!cur) {
+          bins.set(bIdx, { u, ev, sig, maxSize: sizeBytes, maxLat: latencyMs, count: 1 });
+        } else {
+          cur.count += 1;
+          if (sizeBytes > cur.maxSize) cur.maxSize = sizeBytes;
+          if (latencyMs > cur.maxLat) cur.maxLat = latencyMs;
+          if (sig > cur.sig || (sig === cur.sig && (ev.bridgeSeq || 0) > (cur.ev.bridgeSeq || 0))) {
+            cur.ev = ev;
+            cur.sig = sig;
+            cur.u = u;
+          }
+        }
+      }
+      for (const b of bins.values()) {
+        const x = trackLeft + b.u * trackWidth;
+        const y = waveYFn(x);
+        const color = pal.catColors[b.ev.category] || pal.cyan;
+        const sizeH = b.maxSize > 0 ? Math.max(3, Math.min(1, Math.sqrt(b.maxSize / 320)) * maxBarH) : 0;
+        const latH = b.maxLat > 0 ? Math.max(3, Math.min(1, Math.sqrt(b.maxLat / 400)) * maxBarH) : 0;
+        const baseR = b.sig >= 4 ? 4.8 : b.sig >= 3 ? 3.8 : 2.9;
+        plotted.push({
+          x,
+          y,
+          ev: b.ev,
+          sig: b.sig,
+          color,
+          r: b.count > 3 ? Math.min(5.5, baseR + 0.8) : baseR,
+          sizeH,
+          latH
+        });
+      }
+      return plotted;
+    }
+
+    for (const ev of events) {
+      const ts = getEventTimestampMs(ev);
+      if (!Number.isFinite(ts) || ts < startMs - 2000 || ts > endMs + 2000) continue;
+      const u = Math.max(0.015, Math.min(0.992, (ts - startMs) / spanMs));
+      const x = trackLeft + u * trackWidth;
+      const y = waveYFn(x);
+      const sig = CATEGORY_SIGNIFICANCE[ev.category] || 1;
+      const color = pal.catColors[ev.category] || pal.cyan;
+      const sizeBytes = ev.totalBytes || ev.payloadBytes || 0;
+      const latencyMs = computeEventLatencyMs(ev);
+      const sizeH = sizeBytes > 0 ? Math.max(3.5, Math.min(1, Math.sqrt(sizeBytes / 320)) * maxBarH) : 0;
+      const latH = latencyMs > 0 ? Math.max(3.5, Math.min(1, Math.sqrt(latencyMs / 400)) * maxBarH) : 0;
+      plotted.push({ x, y, ev, sig, color, r: sig >= 4 ? 5.2 : sig >= 3 ? 4 : 3, sizeH, latH });
+    }
+    return plotted;
+  }
+
+  _buildLayoutRows(ordered, plotHeight, focusedRepoId) {
+    // Decide how many nested subtask/subprocess sub-conduits fit cleanly beneath each stream
+    const canShowSubLanes = plotHeight >= ordered.length * 42 + 24;
+    const rows = [];
+    for (let sIdx = 0; sIdx < ordered.length; sIdx++) {
+      const stream = ordered[sIdx];
+      rows.push({ kind: 'stream', stream, sIdx, weight: 1.0 });
+
+      if (!canShowSubLanes) continue;
+      const tasks = stream.windowTasks?.flat || [];
+      if (tasks.length === 0) continue;
+
+      const maxSubs =
+        focusedRepoId === stream.repoId
+          ? 5
+          : ordered.length <= 4
+            ? 3
+            : ordered.length <= 8
+              ? 2
+              : 1;
+      const shown = tasks.slice(0, maxSubs);
+      shown.forEach((task, tIdx) => {
+        rows.push({
+          kind: 'subtask',
+          stream,
+          sIdx,
+          task,
+          isLastSub: tIdx === shown.length - 1,
+          hiddenMore: tIdx === shown.length - 1 ? Math.max(0, tasks.length - shown.length) : 0,
+          weight: 0.48
+        });
+      });
+    }
+
+    const totalWeight = rows.reduce((sum, r) => sum + r.weight, 0) || 1;
+    let cursorY = 0;
+    for (const r of rows) {
+      const rowH = (r.weight / totalWeight) * plotHeight;
+      r.relTop = cursorY;
+      r.height = rowH;
+      r.relCenter = cursorY + rowH * 0.5;
+      cursorY += rowH;
+    }
+    return rows;
   }
 
   draw(nowMs) {
@@ -243,13 +393,15 @@ export class KarenStreamCanvas {
     ctx.clearRect(0, 0, w, h);
 
     const view = this.store.computeView(nowMs);
+    const bounds = view.timeWindow || this.store.getTimeWindowBounds(nowMs);
+    const spanMs = Math.max(10_000, bounds.endMs - bounds.startMs);
     const streams = view.visibleStreams;
 
     // Layout geometry
     const compact = w < 640;
     const padTop = 32;
     const padBottom = 26;
-    const labelGutter = compact ? 118 : 202;
+    const labelGutter = compact ? 124 : 212;
     const rightMargin = compact ? 16 : 36;
     const trackLeft = labelGutter;
     const trackRight = Math.max(trackLeft + 100, w - rightMargin);
@@ -259,18 +411,25 @@ export class KarenStreamCanvas {
     this.hitPoints = [];
     this.hitLanes = [];
 
-    // 1. Subtle cinematic time-axis sections & ticks
-    this._drawTimelineRuler(ctx, pal, trackLeft, trackRight, padTop, h - padBottom, nowMs);
+    // 1. Dynamic Splunk-synchronized optical timeline ruler
+    this._drawTimelineRuler(ctx, pal, trackLeft, trackRight, padTop, h - padBottom, nowMs, bounds);
 
-    // Subtle living optical radar sweep across the timeline corridor
-    const sweepU = (this.phase * 0.085) % 1;
-    const sweepX = trackLeft + sweepU * trackWidth;
-    const sweepGrad = ctx.createLinearGradient(sweepX - 52, 0, sweepX + 6, 0);
-    sweepGrad.addColorStop(0, 'rgba(56, 189, 248, 0)');
-    sweepGrad.addColorStop(0.85, pal.isLight ? 'rgba(2, 132, 199, 0.032)' : 'rgba(56, 189, 248, 0.042)');
-    sweepGrad.addColorStop(1, 'rgba(56, 189, 248, 0)');
-    ctx.fillStyle = sweepGrad;
-    ctx.fillRect(Math.max(trackLeft, sweepX - 52), padTop, Math.min(58, trackRight - Math.max(trackLeft, sweepX - 52)), plotHeight);
+    // Subtle living optical radar sweep across the timeline corridor (live mode only)
+    if (bounds.isLive) {
+      const sweepU = (this.phase * 0.085) % 1;
+      const sweepX = trackLeft + sweepU * trackWidth;
+      const sweepGrad = ctx.createLinearGradient(sweepX - 52, 0, sweepX + 6, 0);
+      sweepGrad.addColorStop(0, 'rgba(56, 189, 248, 0)');
+      sweepGrad.addColorStop(0.85, pal.isLight ? 'rgba(2, 132, 199, 0.032)' : 'rgba(56, 189, 248, 0.042)');
+      sweepGrad.addColorStop(1, 'rgba(56, 189, 248, 0)');
+      ctx.fillStyle = sweepGrad;
+      ctx.fillRect(
+        Math.max(trackLeft, sweepX - 52),
+        padTop,
+        Math.min(58, trackRight - Math.max(trackLeft, sweepX - 52)),
+        plotHeight
+      );
+    }
 
     if (streams.length === 0) {
       ctx.fillStyle = pal.textMuted;
@@ -285,26 +444,25 @@ export class KarenStreamCanvas {
       return;
     }
 
-    // Group streams by Tenant for subtle sector bracketing (stable order)
+    // Stable tenant-grouped ordering
     const ordered = [...streams].sort(
       (a, b) => a.tenantName.localeCompare(b.tenantName) || a.name.localeCompare(b.name)
     );
 
-    const laneCount = ordered.length;
-    const laneStep = plotHeight / laneCount;
     const focusedRepoId = this.store.focusedRepoId;
+    const layoutRows = this._buildLayoutRows(ordered, plotHeight, focusedRepoId);
 
-    // Draw Tenant sector brackets along left edge with rotated micro sector tag
-    let sectorStart = 0;
-    while (sectorStart < laneCount) {
-      const tenantId = ordered[sectorStart].tenantId;
-      const tenantName = ordered[sectorStart].tenantName || 'SECTOR';
-      let sectorEnd = sectorStart;
-      while (sectorEnd + 1 < laneCount && ordered[sectorEnd + 1].tenantId === tenantId) {
-        sectorEnd++;
+    // Draw Tenant sector brackets along left edge spanning all streams + their sub-lanes
+    let rStart = 0;
+    while (rStart < layoutRows.length) {
+      const tenantId = layoutRows[rStart].stream.tenantId;
+      const tenantName = layoutRows[rStart].stream.tenantName || 'SECTOR';
+      let rEnd = rStart;
+      while (rEnd + 1 < layoutRows.length && layoutRows[rEnd + 1].stream.tenantId === tenantId) {
+        rEnd++;
       }
-      const y1 = padTop + sectorStart * laneStep + 8;
-      const y2 = padTop + (sectorEnd + 1) * laneStep - 8;
+      const y1 = padTop + layoutRows[rStart].relTop + 6;
+      const y2 = padTop + layoutRows[rEnd].relTop + layoutRows[rEnd].height - 6;
       const bx = compact ? 10 : 18;
       ctx.strokeStyle = pal.sectorLine;
       ctx.lineWidth = 1.25;
@@ -315,7 +473,7 @@ export class KarenStreamCanvas {
       ctx.lineTo(bx + 4, y2);
       ctx.stroke();
 
-      if (!compact && y2 - y1 >= 68) {
+      if (!compact && y2 - y1 >= 64) {
         const shortSector = tenantName.split(/\s+/)[0].toUpperCase().slice(0, 10);
         ctx.save();
         ctx.translate(9, (y1 + y2) / 2);
@@ -328,9 +486,8 @@ export class KarenStreamCanvas {
         ctx.restore();
       }
 
-      // Subtle hairline divider between tenants
-      if (sectorEnd + 1 < laneCount) {
-        const divY = padTop + (sectorEnd + 1) * laneStep;
+      if (rEnd + 1 < layoutRows.length) {
+        const divY = padTop + layoutRows[rEnd].relTop + layoutRows[rEnd].height;
         ctx.strokeStyle = pal.gridLine;
         ctx.setLineDash([2, 5]);
         ctx.beginPath();
@@ -339,41 +496,70 @@ export class KarenStreamCanvas {
         ctx.stroke();
         ctx.setLineDash([]);
       }
-      sectorStart = sectorEnd + 1;
+      rStart = rEnd + 1;
     }
 
     const activeHover = this.store.hoveredPoint;
     const activeLock = this.store.lockedPoint;
-    const placedLabels = []; // collision avoidance boxes { x1, x2, y1, y2 }
+    const placedLabels = [];
+    const labelX = compact ? 16 : 26;
 
-    // 2. Render each distributed stream conduit + sections + elements of interest
-    ordered.forEach((stream, idx) => {
-      const centerY = padTop + (idx + 0.5) * laneStep;
-      const laneTop = padTop + idx * laneStep;
-      const laneBottom = laneTop + laneStep;
-      const m = stream.displayMetrics;
-      const status = computeActivityStatus(m.lastActivityAt, nowMs);
+    // 2. Render each primary stream conduit + nested subtask/subprocess sub-conduits
+    for (const row of layoutRows) {
+      const stream = row.stream;
+      const laneTop = padTop + row.relTop;
+      const laneBottom = laneTop + row.height;
+      const centerY = padTop + row.relCenter;
+      const laneStep = row.height;
       const isFocused = !focusedRepoId || focusedRepoId === stream.repoId;
       const dimAlpha = isFocused ? 1 : 0.34;
+      const isLaneHovered = this.store.hoveredRepoId === stream.repoId;
+
+      if (row.kind === 'subtask') {
+        this._drawSubtaskLane(ctx, pal, {
+          row,
+          stream,
+          bounds,
+          spanMs,
+          laneTop,
+          laneBottom,
+          centerY,
+          laneStep,
+          labelX,
+          trackLeft,
+          trackRight,
+          trackWidth,
+          dimAlpha,
+          compact,
+          activeHover,
+          activeLock
+        });
+        continue;
+      }
+
+      // Primary stream conduit
+      const m = stream.windowMetrics || stream.displayMetrics;
+      const liveStatus = computeActivityStatus(stream.displayMetrics?.lastActivityAt, nowMs);
 
       this.hitLanes.push({
         yTop: laneTop,
         yBottom: laneBottom,
         repoId: stream.repoId,
+        taskStreamId: '',
         labelRight: trackLeft - 8
       });
 
       ctx.save();
       ctx.globalAlpha = dimAlpha;
 
-      // Active burst section highlights along the stream (7 x 30s sections) with optical corner ticks
-      const events = stream.displayEvents || [];
+      // Active burst section highlights along the active time window (7 equal sections)
+      const events = stream.windowEvents || [];
       const sectionCounts = new Array(7).fill(0);
-      const sectionMs = WINDOW_MS / 7;
+      const sectionMs = spanMs / 7;
       for (const ev of events) {
-        const age = nowMs - Date.parse(ev.ingestedAt || ev.sourceTimestamp || '');
-        if (age >= 0 && age <= WINDOW_MS) {
-          const sIdx = Math.min(6, Math.floor((WINDOW_MS - age) / sectionMs));
+        const ts = getEventTimestampMs(ev);
+        if (Number.isFinite(ts) && ts >= bounds.startMs && ts <= bounds.endMs) {
+          const sIdx = Math.min(6, Math.max(0, Math.floor((ts - bounds.startMs) / sectionMs)));
           sectionCounts[sIdx]++;
         }
       }
@@ -382,14 +568,13 @@ export class KarenStreamCanvas {
         if (sectionCounts[s] >= 2) {
           const sx = trackLeft + s * secWidth + 1;
           const sw = secWidth - 2;
-          const sh = Math.min(38, laneStep * 0.64);
+          const sh = Math.min(36, laneStep * 0.62);
           const sy = centerY - sh / 2;
           const intensity = Math.min(1, sectionCounts[s] / 6);
           ctx.fillStyle = pal.sectionGlow;
           ctx.globalAlpha = dimAlpha * (0.45 + intensity * 0.85);
           ctx.fillRect(sx, sy, sw, sh);
 
-          // Delicate Karen optical section corner ticks + burst count micro-tag
           ctx.strokeStyle = pal.sectorLine;
           ctx.globalAlpha = dimAlpha * (0.38 + intensity * 0.45);
           ctx.lineWidth = 1;
@@ -402,7 +587,7 @@ export class KarenStreamCanvas {
           ctx.lineTo(sx + sw, sy + sh - 5);
           ctx.stroke();
 
-          if (laneStep >= 48 && sectionCounts[s] >= 3) {
+          if (laneStep >= 44 && sectionCounts[s] >= 3) {
             ctx.fillStyle = pal.textMuted;
             ctx.globalAlpha = dimAlpha * 0.72;
             ctx.font = '500 8.5px "JetBrains Mono", ui-monospace, monospace';
@@ -414,28 +599,26 @@ export class KarenStreamCanvas {
       }
       ctx.globalAlpha = dimAlpha;
 
-      // Flowing harmonic telemetry conduit line
-      const amp = stream.paused
-        ? 0.8
-        : Math.min(laneStep * 0.16, 1.4 + Math.min(18, m.eventsPerMinute || 0) * 0.28);
-      const speed = stream.paused ? 0 : 1.5 + Math.min(10, (m.eventsPerMinute || 0) * 0.15);
+      // Flowing harmonic telemetry conduit line (calm precision rail when viewing fixed historical range)
+      const calm = stream.paused || !bounds.isLive;
+      const amp = calm
+        ? 0.6
+        : Math.min(laneStep * 0.15, 1.3 + Math.min(18, m.eventsPerMinute || 0) * 0.25);
+      const speed = calm ? 0 : 1.5 + Math.min(10, (m.eventsPerMinute || 0) * 0.15);
       const waveY = (x) => {
+        if (calm) return centerY;
         const u = (x - trackLeft) / trackWidth;
         const t = this.phase * speed;
-        const primary = Math.sin(u * Math.PI * 6 - t + idx * 1.1) * amp;
-        const secondary = Math.cos(u * Math.PI * 13 - t * 1.4 + idx * 2.3) * (amp * 0.35);
-        // Taper subtly near left origin & right live edge
+        const primary = Math.sin(u * Math.PI * 6 - t + row.sIdx * 1.1) * amp;
+        const secondary = Math.cos(u * Math.PI * 13 - t * 1.4 + row.sIdx * 2.3) * (amp * 0.35);
         const env = Math.sin(Math.min(1, Math.max(0, u)) * Math.PI);
         return centerY + (primary + secondary) * (0.35 + 0.65 * env);
       };
 
-      // Subtle under-glow stroke + soft cross-highlight when hovered from Tenant Dashboard
-      const labelX = compact ? 16 : 26;
-      const isLaneHovered = this.store.hoveredRepoId === stream.repoId;
       if (isLaneHovered) {
         ctx.fillStyle = pal.cyanSoft;
         ctx.globalAlpha = dimAlpha * 0.28;
-        ctx.fillRect(labelX - 6, laneTop + 2, trackRight - labelX + 10, laneStep - 4);
+        ctx.fillRect(labelX - 6, laneTop + 1, trackRight - labelX + 10, laneStep - 2);
         ctx.globalAlpha = dimAlpha;
       }
 
@@ -443,13 +626,13 @@ export class KarenStreamCanvas {
         ? pal.conduitPaused
         : isLaneHovered
           ? pal.cyan
-          : status === 'hot'
+          : liveStatus === 'hot' && bounds.isLive
             ? pal.conduitHot
             : pal.conduitBase;
       ctx.lineWidth = focusedRepoId === stream.repoId || isLaneHovered ? 1.85 : 1.15;
       if (stream.paused) ctx.setLineDash([4, 4]);
       ctx.beginPath();
-      const segs = 72;
+      const segs = calm ? 2 : 72;
       for (let i = 0; i <= segs; i++) {
         const x = trackLeft + (i / segs) * trackWidth;
         const y = waveY(x);
@@ -459,22 +642,20 @@ export class KarenStreamCanvas {
       ctx.stroke();
       ctx.setLineDash([]);
 
-      // Left origin anchor + compact stream label (minimal text, glyph beacon)
+      // Origin anchor circle
       const beaconColor = stream.paused
         ? pal.amber
-        : status === 'hot'
+        : liveStatus === 'hot'
           ? pal.emerald
-          : status === 'active'
+          : liveStatus === 'active'
             ? pal.cyan
             : pal.textMuted;
-
-      // Origin anchor circle
       ctx.fillStyle = beaconColor;
       ctx.beginPath();
       ctx.arc(trackLeft, centerY, isLaneHovered ? 3.5 : 2.8, 0, Math.PI * 2);
       ctx.fill();
 
-      // Stream name + right-aligned velocity
+      // Stream name + sub-line (velocity, events, and subtask count if present)
       const nameMaxLen = compact ? 13 : 22;
       const dispName =
         stream.name.length > nameMaxLen ? `${stream.name.slice(0, nameMaxLen - 1)}…` : stream.name;
@@ -482,38 +663,24 @@ export class KarenStreamCanvas {
       ctx.font = `${focusedRepoId === stream.repoId ? '600' : '500'} ${compact ? 11 : 12}px "JetBrains Mono", ui-monospace, monospace`;
       ctx.textAlign = 'left';
       ctx.textBaseline = 'middle';
-      ctx.fillText(dispName, labelX, centerY - (laneStep > 44 ? 6 : 0));
+      ctx.fillText(dispName, labelX, centerY - (laneStep > 38 ? 6 : 0));
 
-      if (laneStep > 44) {
+      if (laneStep > 38) {
+        const taskCount = stream.windowTasks?.totalCount || 0;
+        const activeTasks = stream.windowTasks?.activeCount || 0;
+        const taskTag = taskCount > 0 ? ` · ${activeTasks > 0 ? `${activeTasks}▶/` : ''}${taskCount} sub` : '';
         ctx.fillStyle = stream.paused ? pal.amber : pal.textMuted;
-        ctx.font = '400 10.5px "JetBrains Mono", ui-monospace, monospace';
+        ctx.font = '400 10px "JetBrains Mono", ui-monospace, monospace';
         const subLine = stream.paused
           ? `HOLD +${stream.pausedBuffer.length}`
-          : `${m.eventsPerMinute}/m · #${m.lastSourceSeq}`;
-        ctx.fillText(subLine, labelX, centerY + 9);
+          : `${m.totalEvents} ev · ${m.eventsPerMinute}/m${taskTag}`;
+        ctx.fillText(subLine, labelX, centerY + 8);
       }
 
-      // 3. Plot Elements of Interest along the stream with Upwards Green (Size) & Downwards Red (Latency) telemetry bars
-      const plotted = [];
-      const maxBarH = Math.min(24, Math.max(9, laneStep * 0.36));
-      for (const ev of events) {
-        const ts = Date.parse(ev.ingestedAt || ev.sourceTimestamp || '');
-        if (!Number.isFinite(ts)) continue;
-        const age = nowMs - ts;
-        if (age < -2000 || age > WINDOW_MS) continue;
-        const u = Math.max(0.015, Math.min(0.992, 1 - age / WINDOW_MS));
-        const x = trackLeft + u * trackWidth;
-        const y = waveY(x);
-        const sig = CATEGORY_SIGNIFICANCE[ev.category] || 1;
-        const color = pal.catColors[ev.category] || pal.cyan;
-        const sizeBytes = ev.totalBytes || ev.payloadBytes || 0;
-        const latencyMs = computeEventLatencyMs(ev);
-        const sizeH = sizeBytes > 0 ? Math.max(3.5, Math.min(1, Math.sqrt(sizeBytes / 320)) * maxBarH) : 0;
-        const latH = latencyMs > 0 ? Math.max(3.5, Math.min(1, Math.sqrt(latencyMs / 400)) * maxBarH) : 0;
-        plotted.push({ x, y, ev, sig, color, r: sig >= 4 ? 5.2 : sig >= 3 ? 4 : 3, sizeH, latH });
-      }
+      // 3. Plot Elements of Interest with bi-directional telemetry bars
+      const maxBarH = Math.min(22, Math.max(8, laneStep * 0.34));
+      const plotted = this._buildPlottedPoints(events, bounds, trackLeft, trackWidth, waveY, maxBarH, pal);
 
-      // Draw each point's bi-directional vertical telemetry bars + geometric glyph
       let bestCallout = null;
       for (const pt of plotted) {
         const isLocked =
@@ -528,7 +695,6 @@ export class KarenStreamCanvas {
         const barW = isHovered || isLocked ? 3.8 : 2.6;
         const gapFromGlyph = pt.r * 0.72;
 
-        // Upwards vertical green bar -> Event Size (bytes)
         if (pt.sizeH > 0) {
           const topY = pt.y - gapFromGlyph - pt.sizeH;
           ctx.fillStyle = pal.sizeBar;
@@ -536,8 +702,6 @@ export class KarenStreamCanvas {
           ctx.fillStyle = pal.sizeCap;
           ctx.fillRect(pt.x - barW / 2, topY, barW, 1.8);
         }
-
-        // Downwards vertical red bar -> Event Latency (ms)
         if (pt.latH > 0) {
           const baseY = pt.y + gapFromGlyph;
           ctx.fillStyle = pal.latBar;
@@ -554,6 +718,7 @@ export class KarenStreamCanvas {
           yMax: pt.y + gapFromGlyph + pt.latH + 4,
           r: pt.r + 5,
           repoId: stream.repoId,
+          taskStreamId: pt.ev.taskStream?.id || '',
           event: pt.ev,
           stream
         });
@@ -561,18 +726,12 @@ export class KarenStreamCanvas {
         if (isHovered || isLocked) {
           this._drawTargetReticle(ctx, pt.x, pt.y, pt.r + 7, isLocked ? pal.amber : pal.reticle);
         }
-
-        // Pick top high-significance point on this lane for an automatic Karen callout
-        if (
-          pt.sig >= 4 &&
-          (!bestCallout || pt.x > bestCallout.x)
-        ) {
+        if ((pt.sig >= 4 || pt.ev.taskStream) && (!bestCallout || pt.x > bestCallout.x)) {
           bestCallout = pt;
         }
       }
 
-      // Draw concise Karen diagonal callout leader line clear of upwards green bar
-      if (bestCallout && laneStep >= 36 && !compact) {
+      if (bestCallout && laneStep >= 38 && !compact) {
         this._drawCalloutLeader(
           ctx,
           pal,
@@ -587,26 +746,25 @@ export class KarenStreamCanvas {
         );
       }
 
-      // Paused gate indicator at LIVE edge
+      // Live / Historical / Paused edge marker
       if (stream.paused) {
         ctx.strokeStyle = pal.amber;
         ctx.lineWidth = 1.6;
         ctx.beginPath();
-        ctx.moveTo(trackRight - 5, centerY - 9);
-        ctx.lineTo(trackRight - 5, centerY + 9);
-        ctx.moveTo(trackRight + 1, centerY - 9);
-        ctx.lineTo(trackRight + 1, centerY + 9);
+        ctx.moveTo(trackRight - 5, centerY - 8);
+        ctx.lineTo(trackRight - 5, centerY + 8);
+        ctx.moveTo(trackRight + 1, centerY - 8);
+        ctx.lineTo(trackRight + 1, centerY + 8);
         ctx.stroke();
       } else {
-        // Subtle live edge datum dot
-        ctx.fillStyle = status === 'hot' ? pal.emerald : pal.cyan;
+        ctx.fillStyle = !bounds.isLive ? pal.amber : liveStatus === 'hot' ? pal.emerald : pal.cyan;
         ctx.beginPath();
         ctx.arc(trackRight, centerY, 2.2, 0, Math.PI * 2);
         ctx.fill();
       }
 
       // 4. Optional New Event Highlight Effect (STRICTLY OFF BY DEFAULT!)
-      if (this.store.highlightEffectsEnabled && this.store.arrivalRipples.length > 0) {
+      if (bounds.isLive && this.store.highlightEffectsEnabled && this.store.arrivalRipples.length > 0) {
         for (const rip of this.store.arrivalRipples) {
           if (rip.repoId !== stream.repoId) continue;
           const elapsed = nowMs - rip.createdAtMs;
@@ -622,7 +780,6 @@ export class KarenStreamCanvas {
           ctx.arc(trackRight - prog * 18, centerY, radius, 0, Math.PI * 2);
           ctx.stroke();
 
-          // Subtle incoming horizontal optical tracer flash
           ctx.globalAlpha = (1 - prog) * 0.45;
           ctx.lineWidth = 2.2;
           ctx.beginPath();
@@ -634,14 +791,38 @@ export class KarenStreamCanvas {
       }
 
       ctx.restore();
-    });
+    }
 
-    // Trim expired arrival ripples
+    // Subtle hint if current short window (e.g. default 1m) is quiet while older journal history exists
+    if (
+      view.totals.totalEvents === 0 &&
+      (this.store.journalBounds?.totalStreamEvents || 0) > 0 &&
+      !bounds.isAllTime &&
+      !this.store.historyStatus?.loading
+    ) {
+      ctx.save();
+      ctx.fillStyle = pal.calloutBg;
+      const hint = `QUIET IN ${bounds.label.toUpperCase()} · ${this.store.journalBounds.totalStreamEvents.toLocaleString()} HISTORICAL EVENTS — EXPAND TIME RANGE ▾`;
+      ctx.font = '500 10.5px "JetBrains Mono", ui-monospace, monospace';
+      const tw = ctx.measureText(hint).width + 20;
+      const hx = trackLeft + trackWidth / 2 - tw / 2;
+      const hy = padTop + 10;
+      ctx.strokeStyle = pal.sectorLine;
+      ctx.lineWidth = 1;
+      ctx.fillRect(hx, hy, tw, 22);
+      ctx.strokeRect(hx, hy, tw, 22);
+      ctx.fillStyle = pal.cyan;
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(hint, trackLeft + trackWidth / 2, hy + 11);
+      ctx.restore();
+    }
+
     if (this.store.arrivalRipples.length > 0) {
       this.store.arrivalRipples = this.store.arrivalRipples.filter((r) => nowMs - r.createdAtMs <= 1300);
     }
 
-    // 5. Draw vertical pointer hairline if hovering inside stream corridor
+    // 5. Vertical pointer hairline + live wall-clock timestamp tag on ruler
     if (this.pointer.inside && this.pointer.x >= trackLeft && this.pointer.x <= trackRight) {
       ctx.strokeStyle = pal.gridStrong;
       ctx.lineWidth = 1;
@@ -651,39 +832,226 @@ export class KarenStreamCanvas {
       ctx.lineTo(this.pointer.x, h - padBottom);
       ctx.stroke();
       ctx.setLineDash([]);
+
+      const u = (this.pointer.x - trackLeft) / trackWidth;
+      const hoverMs = bounds.startMs + u * spanMs;
+      const stamp = formatReadableTimestamp(hoverMs, spanMs > 12 * 3_600_000 || !bounds.isLive);
+      ctx.font = '600 9.5px "JetBrains Mono", ui-monospace, monospace';
+      const sw = ctx.measureText(stamp).width + 10;
+      const sx = Math.max(trackLeft, Math.min(trackRight - sw, this.pointer.x - sw / 2));
+      const sy = h - padBottom + 3;
+      ctx.fillStyle = pal.calloutBg;
+      ctx.fillRect(sx, sy, sw, 16);
+      ctx.strokeStyle = pal.sectorLine;
+      ctx.lineWidth = 0.9;
+      ctx.strokeRect(sx, sy, sw, 16);
+      ctx.fillStyle = pal.cyan;
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(stamp, sx + sw / 2, sy + 8);
     }
 
     ctx.restore();
   }
 
-  _drawTimelineRuler(ctx, pal, left, right, top, bottom, nowMs) {
-    const width = right - left;
-    const markers = [
-      { label: '-3m', ratio: 1 - 180000 / WINDOW_MS },
-      { label: '-2m', ratio: 1 - 120000 / WINDOW_MS },
-      { label: '-1m', ratio: 1 - 60000 / WINDOW_MS },
-      ...(width >= 320 ? [{ label: '-30s', ratio: 1 - 30000 / WINDOW_MS }] : []),
-      { label: 'LIVE', ratio: 1 }
-    ];
+  _drawSubtaskLane(ctx, pal, opt) {
+    const {
+      row,
+      stream,
+      bounds,
+      spanMs,
+      laneTop,
+      laneBottom,
+      centerY,
+      laneStep,
+      labelX,
+      trackLeft,
+      trackRight,
+      trackWidth,
+      dimAlpha,
+      compact,
+      activeHover,
+      activeLock
+    } = opt;
+    const task = row.task;
+    const active = isTaskActive(task.status);
+    const failed = task.status === 'failed' || task.status === 'crashed';
 
-    ctx.font = '500 10.5px "JetBrains Mono", ui-monospace, monospace';
+    this.hitLanes.push({
+      yTop: laneTop,
+      yBottom: laneBottom,
+      repoId: stream.repoId,
+      taskStreamId: task.id,
+      labelRight: trackLeft - 8
+    });
+
+    ctx.save();
+    ctx.globalAlpha = dimAlpha * 0.92;
+
+    // Indented optical tree-connector bracket descending from parent stream
+    const indentPx = Math.min(3, task.depth || 0) * (compact ? 6 : 10);
+    const treeX = labelX + 5 + indentPx;
+    ctx.strokeStyle = pal.treeLine;
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.moveTo(treeX, laneTop);
+    ctx.lineTo(treeX, row.isLastSub ? centerY : laneBottom);
+    ctx.moveTo(treeX, centerY);
+    ctx.lineTo(treeX + 7, centerY);
+    ctx.stroke();
+
+    // Status beacon dot
+    const dotX = treeX + 11;
+    const dotCol = failed ? pal.coral : active ? pal.emerald : pal.cyan;
+    ctx.fillStyle = dotCol;
+    ctx.beginPath();
+    ctx.arc(dotX, centerY, active ? 2.6 : 2.1, 0, Math.PI * 2);
+    ctx.fill();
+    if (active && bounds.isLive) {
+      const pulseR = 3.2 + ((Math.sin(this.phase * 4 + row.sIdx) + 1) * 0.5) * 2.4;
+      ctx.strokeStyle = pal.emerald;
+      ctx.globalAlpha = dimAlpha * 0.45;
+      ctx.beginPath();
+      ctx.arc(dotX, centerY, pulseR, 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.globalAlpha = dimAlpha * 0.92;
+    }
+
+    // Concise label: [SUB|PROC] title · %/dur
+    const tag = taskKindShort(task.kind);
+    const suffix =
+      active && typeof task.progressPct === 'number'
+        ? ` ${Math.round(task.progressPct)}%`
+        : task.durationMs
+          ? ` ${formatDurationMs(task.durationMs)}`
+          : '';
+    const moreTag = row.hiddenMore > 0 ? ` +${row.hiddenMore}` : '';
+    const textStart = dotX + 6;
+    const availPx = Math.max(40, trackLeft - textStart - 8);
+    const rawTitle = task.title || task.command || task.agentName || task.id;
+    const maxChars = Math.max(8, Math.floor(availPx / 6.1) - tag.length - suffix.length - moreTag.length - 1);
+    const clipped =
+      rawTitle.length > maxChars ? `${rawTitle.slice(0, Math.max(3, maxChars - 1))}…` : rawTitle;
+
+    ctx.font = '500 9.5px "JetBrains Mono", ui-monospace, monospace';
+    ctx.textAlign = 'left';
+    ctx.textBaseline = 'middle';
+    ctx.fillStyle = failed ? pal.coral : active ? pal.emerald : pal.cyan;
+    ctx.fillText(tag, textStart, centerY);
+    const tagW = ctx.measureText(`${tag} `).width;
+    ctx.fillStyle = pal.textMuted;
+    ctx.fillText(`${clipped}${suffix}${moreTag}`, textStart + tagW, centerY);
+
+    // Fine optical sub-conduit rail spanning task's active lifespan inside window
+    const taskStartRaw = Date.parse(task.startedAt || '');
+    const taskEndRaw = active ? bounds.endMs : Date.parse(task.endedAt || task.updatedAt || '');
+    const u1 = Number.isFinite(taskStartRaw)
+      ? Math.max(0, Math.min(0.99, (taskStartRaw - bounds.startMs) / spanMs))
+      : 0;
+    const u2 = Number.isFinite(taskEndRaw)
+      ? Math.max(u1 + 0.015, Math.min(1, (taskEndRaw - bounds.startMs) / spanMs))
+      : 1;
+    const railX1 = trackLeft + u1 * trackWidth;
+    const railX2 = trackLeft + u2 * trackWidth;
+
+    // Faint baseline track
+    ctx.strokeStyle = pal.gridLine;
+    ctx.lineWidth = 0.8;
+    ctx.setLineDash([2, 4]);
+    ctx.beginPath();
+    ctx.moveTo(trackLeft, centerY);
+    ctx.lineTo(trackRight, centerY);
+    ctx.stroke();
+    ctx.setLineDash([]);
+
+    // Active lifespan span bar
+    ctx.strokeStyle = failed ? pal.subConduitError : active ? pal.subConduitActive : pal.subConduit;
+    ctx.lineWidth = active ? 1.5 : 1.1;
+    ctx.beginPath();
+    ctx.moveTo(railX1, centerY);
+    ctx.lineTo(railX2, centerY);
+    ctx.stroke();
+
+    // Plot this task's events along the sub-conduit
+    const taskEvents = (stream.windowEvents || []).filter((ev) => ev.taskStream?.id === task.id);
+    const maxBarH = Math.min(11, Math.max(5, laneStep * 0.36));
+    const plotted = this._buildPlottedPoints(
+      taskEvents,
+      bounds,
+      trackLeft,
+      trackWidth,
+      () => centerY,
+      maxBarH,
+      pal
+    );
+
+    for (const pt of plotted) {
+      const isLocked =
+        activeLock &&
+        activeLock.repoId === stream.repoId &&
+        activeLock.event?.bridgeSeq === pt.ev.bridgeSeq;
+      const isHovered =
+        activeHover &&
+        activeHover.repoId === stream.repoId &&
+        activeHover.event?.bridgeSeq === pt.ev.bridgeSeq;
+      const r = Math.min(3.6, pt.r);
+      const barW = isHovered || isLocked ? 3 : 2;
+      if (pt.sizeH > 0) {
+        ctx.fillStyle = pal.sizeBar;
+        ctx.fillRect(pt.x - barW / 2, pt.y - r - pt.sizeH, barW, pt.sizeH);
+      }
+      if (pt.latH > 0) {
+        ctx.fillStyle = pal.latBar;
+        ctx.fillRect(pt.x - barW / 2, pt.y + r, barW, pt.latH);
+      }
+      this._drawEventGlyph(ctx, pt.x, pt.y, pt.ev.category, pt.color, r, isHovered || isLocked);
+      this.hitPoints.push({
+        x: pt.x,
+        y: pt.y,
+        yMin: pt.y - r - pt.sizeH - 3,
+        yMax: pt.y + r + pt.latH + 3,
+        r: r + 4,
+        repoId: stream.repoId,
+        taskStreamId: task.id,
+        event: pt.ev,
+        stream
+      });
+      if (isHovered || isLocked) {
+        this._drawTargetReticle(ctx, pt.x, pt.y, r + 5, isLocked ? pal.amber : pal.reticle);
+      }
+    }
+
+    ctx.restore();
+  }
+
+  _drawTimelineRuler(ctx, pal, left, right, top, bottom, nowMs, bounds) {
+    const width = right - left;
+    const markers = buildTimelineRulerTicks(bounds, width);
+
+    ctx.font = '500 10px "JetBrains Mono", ui-monospace, monospace';
     ctx.textBaseline = 'top';
 
     for (const mk of markers) {
       const x = left + mk.ratio * width;
-      ctx.strokeStyle = mk.label === 'LIVE' ? pal.gridStrong : pal.gridLine;
-      ctx.lineWidth = mk.label === 'LIVE' ? 1.25 : 1;
+      ctx.strokeStyle = mk.isEdge ? pal.gridStrong : pal.gridLine;
+      ctx.lineWidth = mk.isEdge ? 1.25 : 1;
       ctx.beginPath();
       ctx.moveTo(x, top);
       ctx.lineTo(x, bottom);
       ctx.stroke();
 
-      ctx.fillStyle = mk.label === 'LIVE' ? pal.emerald : pal.textMuted;
-      ctx.textAlign = mk.label === 'LIVE' ? 'right' : 'center';
-      ctx.fillText(mk.label, mk.label === 'LIVE' ? x : x, bottom + 7);
+      ctx.fillStyle = mk.isEdge
+        ? mk.isLive
+          ? pal.emerald
+          : pal.amber
+        : mk.label.startsWith('GENESIS')
+          ? pal.cyan
+          : pal.textMuted;
+      ctx.textAlign = mk.isEdge ? 'right' : mk.ratio <= 0.02 ? 'left' : 'center';
+      ctx.fillText(mk.label, x, bottom + 7);
     }
 
-    // Top optical baseline hairline
+    // Top & bottom optical baseline hairlines
     ctx.strokeStyle = pal.gridLine;
     ctx.lineWidth = 1;
     ctx.beginPath();
@@ -693,11 +1061,15 @@ export class KarenStreamCanvas {
     ctx.lineTo(right, bottom);
     ctx.stroke();
 
-    // Subtle moving clock tick on top rail
-    const secFrac = (nowMs % 10000) / 10000;
-    const tickX = right - secFrac * (width / 21);
-    ctx.fillStyle = pal.cyan;
-    ctx.fillRect(tickX - 1, top - 3, 2, 6);
+    if (bounds.isLive) {
+      const secFrac = (nowMs % 10_000) / 10_000;
+      const tickX = right - secFrac * Math.min(48, width / 12);
+      ctx.fillStyle = pal.cyan;
+      ctx.fillRect(tickX - 1, top - 3, 2, 6);
+    } else {
+      ctx.fillStyle = pal.amber;
+      ctx.fillRect(right - 2, top - 3, 2, 6);
+    }
   }
 
   _drawEventGlyph(ctx, x, y, category, color, r, emphasized) {
@@ -709,7 +1081,6 @@ export class KarenStreamCanvas {
     ctx.lineWidth = emphasized ? 1.8 : 1.3;
 
     if (category === 'authority') {
-      // Filled diamond ◆
       ctx.beginPath();
       ctx.moveTo(0, -size * 1.15);
       ctx.lineTo(size * 1.15, 0);
@@ -718,7 +1089,6 @@ export class KarenStreamCanvas {
       ctx.closePath();
       ctx.fill();
     } else if (category === 'memory') {
-      // 4-point star ✦
       ctx.beginPath();
       for (let i = 0; i < 8; i++) {
         const ang = (i * Math.PI) / 4;
@@ -731,7 +1101,6 @@ export class KarenStreamCanvas {
       ctx.closePath();
       ctx.fill();
     } else if (category === 'crew') {
-      // Hexagon ⬡
       ctx.beginPath();
       for (let i = 0; i < 6; i++) {
         const ang = (i * Math.PI) / 3 - Math.PI / 6;
@@ -746,7 +1115,6 @@ export class KarenStreamCanvas {
       ctx.arc(0, 0, size * 0.35, 0, Math.PI * 2);
       ctx.fill();
     } else if (category === 'kpi') {
-      // Concentric target ring ◎
       ctx.beginPath();
       ctx.arc(0, 0, size * 1.05, 0, Math.PI * 2);
       ctx.stroke();
@@ -754,7 +1122,6 @@ export class KarenStreamCanvas {
       ctx.arc(0, 0, size * 0.42, 0, Math.PI * 2);
       ctx.fill();
     } else if (category === 'issues' || category === 'execution') {
-      // Alert triangle ▲
       ctx.beginPath();
       ctx.moveTo(0, -size * 1.1);
       ctx.lineTo(size * 1.05, size * 0.9);
@@ -762,10 +1129,8 @@ export class KarenStreamCanvas {
       ctx.closePath();
       ctx.fill();
     } else if (category === 'filesystem') {
-      // Precision square ▪
       ctx.fillRect(-size * 0.72, -size * 0.72, size * 1.44, size * 1.44);
     } else if (category === 'chat') {
-      // Hollow diamond ◇
       ctx.beginPath();
       ctx.moveTo(0, -size);
       ctx.lineTo(size, 0);
@@ -774,7 +1139,6 @@ export class KarenStreamCanvas {
       ctx.closePath();
       ctx.stroke();
     } else {
-      // Crisp circle ●
       ctx.beginPath();
       ctx.arc(0, 0, size * 0.85, 0, Math.PI * 2);
       ctx.fill();
@@ -788,21 +1152,16 @@ export class KarenStreamCanvas {
     ctx.save();
     ctx.strokeStyle = color;
     ctx.lineWidth = 1.4;
-    // 4 Karen corner brackets
     ctx.beginPath();
-    // TL
     ctx.moveTo(x - r, y - r + c);
     ctx.lineTo(x - r, y - r);
     ctx.lineTo(x - r + c, y - r);
-    // TR
     ctx.moveTo(x + r - c, y - r);
     ctx.lineTo(x + r, y - r);
     ctx.lineTo(x + r, y - r + c);
-    // BR
     ctx.moveTo(x + r, y + r - c);
     ctx.lineTo(x + r, y + r);
     ctx.lineTo(x + r - c, y + r);
-    // BL
     ctx.moveTo(x - r + c, y + r);
     ctx.lineTo(x - r, y + r);
     ctx.lineTo(x - r, y + r - c);
@@ -821,7 +1180,6 @@ export class KarenStreamCanvas {
     const labelX = goLeft ? elbowX - textW : elbowX;
     const box = { x1: labelX - 2, x2: labelX + textW + 2, y1: elbowY - 11, y2: elbowY + 3 };
 
-    // Avoid overlapping previously placed callouts
     for (const other of placed) {
       if (box.x1 < other.x2 && box.x2 > other.x1 && box.y1 < other.y2 && box.y2 > other.y1) {
         ctx.restore();
