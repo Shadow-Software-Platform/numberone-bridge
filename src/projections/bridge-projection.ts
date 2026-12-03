@@ -13,6 +13,7 @@ import {
   GroupRole,
   GrowthBucket,
   IngestedStreamEventView,
+  JournalBounds,
   NumberOneActor,
   NumberOneEventType,
   PrincipalRecord,
@@ -22,18 +23,51 @@ import {
   RepoStreamSummaryView,
   RollupMetrics,
   STREAM_EVENT_CATEGORIES,
+  StreamAgentMeta,
+  StreamEnrichmentMeta,
   StreamEventCategory,
   StreamMetrics,
+  StreamTaskMeta,
   TenantRecord,
   TenantRole
 } from '../core/types.js';
 import { canReadGroup, canReadRepo, canReadTenant, evaluateRepoAuthority, RbacReadState } from '../domain/rbac.js';
 
 const MAX_RECENT_EVENTS_PER_REPO = 80;
+const MAX_AGENTS_PER_REPO = 100;
+const MAX_TASK_STREAMS_PER_REPO = 150;
 const MAX_INGESTED_IDS_SNAPSHOT = 50_000;
 const BUCKET_WINDOW_MS = 10_000; // 10s buckets for responsive realtime growth sparklines
 const BUCKET_COUNT = 24; // 4-minute rolling sparkline window
 const SLIDING_SAMPLE_MAX_AGE_MS = 5 * 60_000; // 5 minutes for 1m/5m velocity
+
+function isTerminalAgentStatus(status: string): boolean {
+  return status === 'completed' || status === 'failed' || status === 'crashed' || status === 'stopped';
+}
+
+function isTerminalTaskStatus(status: string): boolean {
+  return status === 'completed' || status === 'failed' || status === 'crashed' || status === 'cancelled';
+}
+
+function trimBoundedMap<T extends { status: string; updatedAt: string }>(
+  map: Record<string, T>,
+  maxEntries: number,
+  isTerminal: (status: string) => boolean
+): void {
+  const keys = Object.keys(map);
+  if (keys.length <= maxEntries) return;
+  const excess = keys.length - maxEntries;
+  const ranked = keys
+    .map((k) => ({ key: k, rec: map[k]! }))
+    .sort((a, b) => {
+      const termDiff = Number(isTerminal(b.rec.status)) - Number(isTerminal(a.rec.status));
+      if (termDiff !== 0) return termDiff;
+      return a.rec.updatedAt.localeCompare(b.rec.updatedAt);
+    });
+  for (let i = 0; i < excess; i++) {
+    delete map[ranked[i]!.key];
+  }
+}
 
 interface SlidingSample {
   tsMs: number;
@@ -93,6 +127,10 @@ export function createEmptyStreamMetrics(): StreamMetrics {
     openIssuesCount: 0,
     crashesCount: 0,
     partySessionsCount: 0,
+    activeAgentsCount: 0,
+    activeTasksCount: 0,
+    totalTasksCount: 0,
+    subprocessesCount: 0,
     officerKpis: {
       engineering: null,
       security: null,
@@ -180,6 +218,10 @@ function computeRollup(streams: RepoStreamSummaryView[], nowMs: number): RollupM
   let directivesCount = 0;
   let openIssuesCount = 0;
   let crashesCount = 0;
+  let activeAgentsCount = 0;
+  let activeTasksCount = 0;
+  let totalTasksCount = 0;
+  let subprocessesCount = 0;
   let lastActivityAt: string | null = null;
 
   for (const s of streams) {
@@ -197,6 +239,10 @@ function computeRollup(streams: RepoStreamSummaryView[], nowMs: number): RollupM
     directivesCount += m.directivesCount;
     openIssuesCount += m.openIssuesCount;
     crashesCount += m.crashesCount;
+    activeAgentsCount += m.activeAgentsCount ?? 0;
+    activeTasksCount += m.activeTasksCount ?? 0;
+    totalTasksCount += m.totalTasksCount ?? 0;
+    subprocessesCount += m.subprocessesCount ?? 0;
 
     for (const cat of STREAM_EVENT_CATEGORIES) {
       categoryTotals[cat] += m.eventCountsByCategory[cat] ?? 0;
@@ -229,6 +275,10 @@ function computeRollup(streams: RepoStreamSummaryView[], nowMs: number): RollupM
     directivesCount,
     openIssuesCount,
     crashesCount,
+    activeAgentsCount,
+    activeTasksCount,
+    totalTasksCount,
+    subprocessesCount,
     topHarnesses,
     categoryTotals,
     growthSeries: mergeGrowthSeries(streams, nowMs),
@@ -316,6 +366,13 @@ export class BridgeProjection implements RbacReadState {
     }
 
     for (const repo of Object.values(this.repos)) {
+      if (!repo.agents) repo.agents = {};
+      if (!repo.taskStreams) repo.taskStreams = {};
+      repo.metrics.activeAgentsCount = repo.metrics.activeAgentsCount ?? 0;
+      repo.metrics.activeTasksCount = repo.metrics.activeTasksCount ?? 0;
+      repo.metrics.totalTasksCount = repo.metrics.totalTasksCount ?? 0;
+      repo.metrics.subprocessesCount = repo.metrics.subprocessesCount ?? 0;
+
       const tracking = this.getOrCreateTracking(repo.repoId);
       for (const sourceId of repo.ingestedSourceEventIds) {
         tracking.ingestedIds.add(sourceId);
@@ -547,7 +604,9 @@ export class BridgeProjection implements RbacReadState {
           updatedAt: event.timestamp,
           ingestedSourceEventIds: [],
           metrics: createEmptyStreamMetrics(),
-          recentEvents: []
+          recentEvents: [],
+          agents: {},
+          taskStreams: {}
         };
         this.getOrCreateTracking(repoId);
         break;
@@ -562,6 +621,20 @@ export class BridgeProjection implements RbacReadState {
         if (typeof p.remoteUrl === 'string') r.remoteUrl = p.remoteUrl;
         if (typeof p.defaultBranch === 'string') r.defaultBranch = p.defaultBranch;
         if (Array.isArray(p.tags)) r.tags = p.tags.map(String);
+        r.updatedAt = event.timestamp;
+        break;
+      }
+
+      case 'repo.moved': {
+        const repoId = String(event.repoId ?? p.repoId ?? '');
+        const targetGroupId = String(p.targetGroupId ?? event.groupId ?? '');
+        const r = this.repos[repoId];
+        const targetGroup = this.groups[targetGroupId];
+        if (!r || !targetGroup || targetGroup.tenantId !== r.tenantId) return;
+        r.groupId = targetGroupId;
+        for (const ev of r.recentEvents) {
+          ev.groupId = targetGroupId;
+        }
         r.updatedAt = event.timestamp;
         break;
       }
@@ -642,28 +715,25 @@ export class BridgeProjection implements RbacReadState {
       tracking.ingestedIds.add(sourceEventId);
     }
 
-    const sourceSeq = Number(p.sourceSeq ?? repo.metrics.lastSourceSeq + 1);
-    const sourceTimestamp = String(p.sourceTimestamp ?? event.timestamp);
-    const eventType = String(p.sourceType ?? 'workspace.snapshot') as NumberOneEventType;
-    const category = String(p.category ?? 'workspace') as StreamEventCategory;
-    const actor = (p.sourceActor as NumberOneActor | undefined) ?? {
-      kind: 'numberone',
-      id: event.actorId
-    };
-    const harness = String(p.harness ?? 'cli');
-    const sessionId = String(p.sessionId ?? 'default');
-    const summary = String(p.summary ?? '');
-    const tags = Array.isArray(p.tags) ? p.tags.map(String) : [];
-    const affectedPaths = Array.isArray(p.affectedPaths) ? p.affectedPaths.map(String) : [];
-    const payloadBytes = Number(p.payloadBytes ?? 0);
-    const blobCount = Number(p.blobCount ?? 0);
-    const blobBytes = Number(p.blobBytes ?? 0);
-    const totalBytes = payloadBytes + blobBytes;
-    const sourceHash = String(p.sourceHash ?? GENESIS_HASH);
-    const sourcePrevHash = String(p.sourcePrevHash ?? GENESIS_HASH);
-    const chainVerified = Boolean(p.chainVerified);
-    const chainStatus = (p.chainStatus as ChainIntegrityStatus | undefined) ??
-      (chainVerified ? 'verified' : 'gap_detected');
+    const view = this.buildStreamEventViewFromBridgeEvent(event, repo);
+    if (!view) return;
+    if (view.sourceSeq <= 0) {
+      view.sourceSeq = repo.metrics.lastSourceSeq + 1;
+    }
+
+    const {
+      sourceSeq,
+      type: eventType,
+      category,
+      actor,
+      harness,
+      sessionId,
+      payloadBytes,
+      blobBytes,
+      totalBytes,
+      sourceHash,
+      chainStatus
+    } = view;
 
     const m = repo.metrics;
     m.totalEvents += 1;
@@ -764,6 +834,54 @@ export class BridgeProjection implements RbacReadState {
       }
     }
 
+    this.applyAgentAndTaskStreamProjection(repo, view);
+
+    repo.recentEvents.push(view);
+    if (repo.recentEvents.length > MAX_RECENT_EVENTS_PER_REPO) {
+      repo.recentEvents.splice(0, repo.recentEvents.length - MAX_RECENT_EVENTS_PER_REPO);
+    }
+    repo.updatedAt = event.timestamp;
+  }
+
+  /**
+   * Reconstructs an `IngestedStreamEventView` from any persisted `stream.event.ingested` BridgeEvent,
+   * always reflecting the repo's current tenant/group/owner placement and full subtask/subprocess & promptTrace metadata.
+   */
+  public buildStreamEventViewFromBridgeEvent(
+    event: BridgeEvent,
+    repoOverride?: RepoStreamRecord
+  ): IngestedStreamEventView | null {
+    if (event.type !== 'stream.event.ingested') return null;
+    const repoId = String(event.repoId ?? event.payload.repoId ?? '');
+    const repo = repoOverride ?? this.repos[repoId];
+    if (!repo) return null;
+
+    const p = event.payload;
+    const sourceEventId = String(p.sourceEventId ?? '');
+    const sourceSeq = Number(p.sourceSeq ?? 0);
+    const sourceTimestamp = String(p.sourceTimestamp ?? event.timestamp);
+    const eventType = String(p.sourceType ?? 'workspace.snapshot') as NumberOneEventType;
+    const category = String(p.category ?? 'workspace') as StreamEventCategory;
+    const actor = (p.sourceActor as NumberOneActor | undefined) ?? {
+      kind: 'numberone',
+      id: event.actorId
+    };
+    const harness = String(p.harness ?? 'cli');
+    const sessionId = String(p.sessionId ?? 'default');
+    const summary = String(p.summary ?? '');
+    const tags = Array.isArray(p.tags) ? p.tags.map(String) : [];
+    const affectedPaths = Array.isArray(p.affectedPaths) ? p.affectedPaths.map(String) : [];
+    const payloadBytes = Number(p.payloadBytes ?? 0);
+    const blobCount = Number(p.blobCount ?? 0);
+    const blobBytes = Number(p.blobBytes ?? 0);
+    const totalBytes = payloadBytes + blobBytes;
+    const sourceHash = String(p.sourceHash ?? GENESIS_HASH);
+    const sourcePrevHash = String(p.sourcePrevHash ?? GENESIS_HASH);
+    const chainVerified = Boolean(p.chainVerified);
+    const chainStatus =
+      (p.chainStatus as ChainIntegrityStatus | undefined) ??
+      (chainVerified ? 'verified' : 'gap_detected');
+
     let promptTrace: PromptTraceView | undefined;
     if (p.promptTrace && typeof p.promptTrace === 'object' && !Array.isArray(p.promptTrace)) {
       const rawPt = p.promptTrace as Record<string, unknown>;
@@ -779,7 +897,33 @@ export class BridgeProjection implements RbacReadState {
       }
     }
 
-    const view: IngestedStreamEventView = {
+    const agent =
+      p.agent && typeof p.agent === 'object' && !Array.isArray(p.agent)
+        ? (p.agent as StreamAgentMeta)
+        : undefined;
+    const taskStream =
+      p.taskStream && typeof p.taskStream === 'object' && !Array.isArray(p.taskStream)
+        ? (p.taskStream as StreamTaskMeta)
+        : undefined;
+    const enrichment =
+      p.enrichment && typeof p.enrichment === 'object' && !Array.isArray(p.enrichment)
+        ? (p.enrichment as StreamEnrichmentMeta)
+        : undefined;
+    const command = typeof p.command === 'string' ? p.command : taskStream?.command ?? agent?.command;
+    const pid =
+      typeof p.pid === 'number' && Number.isFinite(p.pid) && p.pid > 0
+        ? Math.round(p.pid)
+        : taskStream?.pid ?? agent?.pid;
+    const exitCode =
+      typeof p.exitCode === 'number' || p.exitCode === null
+        ? (p.exitCode as number | null)
+        : taskStream?.exitCode ?? agent?.exitCode;
+    const durationMs =
+      typeof p.durationMs === 'number' && Number.isFinite(p.durationMs)
+        ? Math.max(0, Math.round(p.durationMs))
+        : taskStream?.durationMs;
+
+    return {
       bridgeSeq: event.globalSeq,
       bridgeEventId: event.id,
       ingestedAt: event.timestamp,
@@ -795,6 +939,8 @@ export class BridgeProjection implements RbacReadState {
       actor,
       harness,
       sessionId,
+      ...(event.correlationId ? { correlationId: event.correlationId } : {}),
+      ...(event.causationId ? { causationId: event.causationId } : {}),
       summary,
       tags,
       affectedPaths,
@@ -806,14 +952,175 @@ export class BridgeProjection implements RbacReadState {
       sourcePrevHash,
       chainVerified,
       chainStatus,
-      ...(promptTrace ? { promptTrace } : {})
+      ...(promptTrace ? { promptTrace } : {}),
+      ...(agent ? { agent } : {}),
+      ...(taskStream ? { taskStream } : {}),
+      ...(enrichment ? { enrichment } : {}),
+      ...(command ? { command } : {}),
+      ...(pid !== undefined ? { pid } : {}),
+      ...(exitCode !== undefined ? { exitCode } : {}),
+      ...(durationMs !== undefined ? { durationMs } : {})
     };
+  }
 
-    repo.recentEvents.push(view);
-    if (repo.recentEvents.length > MAX_RECENT_EVENTS_PER_REPO) {
-      repo.recentEvents.splice(0, repo.recentEvents.length - MAX_RECENT_EVENTS_PER_REPO);
+  private applyAgentAndTaskStreamProjection(
+    repo: RepoStreamRecord,
+    view: IngestedStreamEventView
+  ): void {
+    if (!view.agent && !view.taskStream) return;
+    if (!repo.agents) repo.agents = {};
+    if (!repo.taskStreams) repo.taskStreams = {};
+
+    const agentMeta = view.agent;
+    const taskMeta = view.taskStream;
+
+    if (agentMeta && isSafeRecordKey(agentMeta.id)) {
+      const existing = Object.prototype.hasOwnProperty.call(repo.agents, agentMeta.id)
+        ? repo.agents[agentMeta.id]
+        : undefined;
+      const nextStatus = agentMeta.status;
+      const terminal = isTerminalAgentStatus(nextStatus);
+      const nextParentAgentId = agentMeta.parentAgentId ?? existing?.parentAgentId;
+      const nextRootAgentId =
+        agentMeta.rootAgentId ?? existing?.rootAgentId ?? nextParentAgentId ?? agentMeta.id;
+      const nextTaskStreamId = agentMeta.taskStreamId ?? taskMeta?.id ?? existing?.taskStreamId;
+      const nextParentTaskStreamId =
+        agentMeta.parentTaskStreamId ?? taskMeta?.parentTaskStreamId ?? existing?.parentTaskStreamId;
+      const pid = agentMeta.pid ?? view.pid ?? existing?.pid;
+      const command = agentMeta.command ?? view.command ?? existing?.command;
+      const cwd = agentMeta.cwd ?? existing?.cwd;
+      const exitCode =
+        agentMeta.exitCode !== undefined
+          ? agentMeta.exitCode
+          : view.exitCode !== undefined
+            ? view.exitCode
+            : existing?.exitCode;
+      const signal = agentMeta.signal !== undefined ? agentMeta.signal : existing?.signal;
+
+      repo.agents[agentMeta.id] = {
+        id: agentMeta.id,
+        name: agentMeta.name || existing?.name || agentMeta.id,
+        role: agentMeta.role || existing?.role || 'subprocess',
+        kind: agentMeta.kind || existing?.kind || 'subprocess',
+        harness: agentMeta.harness ?? existing?.harness ?? view.harness,
+        status: nextStatus,
+        ...(nextParentAgentId ? { parentAgentId: nextParentAgentId } : {}),
+        rootAgentId: nextRootAgentId,
+        sessionId: existing?.sessionId ?? view.sessionId,
+        ...(nextTaskStreamId ? { taskStreamId: nextTaskStreamId } : {}),
+        ...(nextParentTaskStreamId ? { parentTaskStreamId: nextParentTaskStreamId } : {}),
+        ...(pid !== undefined ? { pid } : {}),
+        ...(command ? { command } : {}),
+        ...(cwd ? { cwd } : {}),
+        ...(view.enrichment?.digest || existing?.enrichmentDigest
+          ? { enrichmentDigest: view.enrichment?.digest ?? existing?.enrichmentDigest }
+          : {}),
+        startedAt: existing?.startedAt ?? view.ingestedAt,
+        updatedAt: view.ingestedAt,
+        ...(terminal ? { endedAt: view.ingestedAt } : existing?.endedAt ? { endedAt: existing.endedAt } : {}),
+        ...(exitCode !== undefined ? { exitCode } : {}),
+        ...(signal !== undefined ? { signal } : {}),
+        eventCount: (existing?.eventCount ?? 0) + 1,
+        lastSeq: Math.max(existing?.lastSeq ?? 0, view.sourceSeq),
+        lastSummary: view.summary.slice(0, 240)
+      };
+      trimBoundedMap(repo.agents, MAX_AGENTS_PER_REPO, isTerminalAgentStatus);
     }
-    repo.updatedAt = event.timestamp;
+
+    if (taskMeta && isSafeRecordKey(taskMeta.id)) {
+      const existing = Object.prototype.hasOwnProperty.call(repo.taskStreams, taskMeta.id)
+        ? repo.taskStreams[taskMeta.id]
+        : undefined;
+      const nextStatus = taskMeta.status;
+      const terminal = isTerminalTaskStatus(nextStatus);
+      const parentTaskStreamId =
+        taskMeta.parentTaskStreamId ?? agentMeta?.parentTaskStreamId ?? existing?.parentTaskStreamId;
+      const parentAgentId =
+        taskMeta.parentAgentId ?? agentMeta?.parentAgentId ?? existing?.parentAgentId;
+      const rootTaskStreamId =
+        taskMeta.rootTaskStreamId ??
+        existing?.rootTaskStreamId ??
+        (parentTaskStreamId && repo.taskStreams[parentTaskStreamId]?.rootTaskStreamId) ??
+        parentTaskStreamId ??
+        taskMeta.id;
+      const parentDepth =
+        parentTaskStreamId && Object.prototype.hasOwnProperty.call(repo.taskStreams, parentTaskStreamId)
+          ? (repo.taskStreams[parentTaskStreamId]?.depth ?? 0) + 1
+          : parentTaskStreamId
+            ? 1
+            : existing?.depth ?? 0;
+      const depth = Math.min(8, parentDepth);
+      const progressPct =
+        taskMeta.progressPct !== undefined
+          ? taskMeta.progressPct
+          : nextStatus === 'completed'
+            ? 100
+            : existing?.progressPct;
+      const pid = taskMeta.pid ?? view.pid ?? existing?.pid;
+      const command = taskMeta.command ?? view.command ?? existing?.command;
+      const cwd = taskMeta.cwd ?? existing?.cwd;
+      const durationMs = taskMeta.durationMs ?? view.durationMs ?? existing?.durationMs;
+      const exitCode =
+        taskMeta.exitCode !== undefined
+          ? taskMeta.exitCode
+          : view.exitCode !== undefined
+            ? view.exitCode
+            : existing?.exitCode;
+      const signal = taskMeta.signal !== undefined ? taskMeta.signal : existing?.signal;
+
+      repo.taskStreams[taskMeta.id] = {
+        id: taskMeta.id,
+        title: taskMeta.title || existing?.title || view.summary.slice(0, 180),
+        kind: taskMeta.kind || existing?.kind || 'subprocess',
+        phase: taskMeta.phase || existing?.phase || 'progress',
+        status: nextStatus,
+        agentId: taskMeta.agentId ?? agentMeta?.id ?? existing?.agentId ?? view.actor.id,
+        agentName:
+          taskMeta.agentName ?? agentMeta?.name ?? existing?.agentName ?? view.actor.name ?? view.actor.id,
+        ...(taskMeta.agentRole ?? agentMeta?.role ?? existing?.agentRole
+          ? { agentRole: taskMeta.agentRole ?? agentMeta?.role ?? existing?.agentRole }
+          : {}),
+        ...(parentTaskStreamId ? { parentTaskStreamId } : {}),
+        ...(parentAgentId ? { parentAgentId } : {}),
+        rootTaskStreamId,
+        depth,
+        harness: taskMeta.harness ?? existing?.harness ?? view.harness,
+        sessionId: existing?.sessionId ?? view.sessionId,
+        ...(command ? { command } : {}),
+        ...(cwd ? { cwd } : {}),
+        ...(pid !== undefined ? { pid } : {}),
+        ...(view.enrichment || existing?.enrichment
+          ? { enrichment: view.enrichment ?? existing?.enrichment }
+          : {}),
+        startedAt: existing?.startedAt ?? view.ingestedAt,
+        updatedAt: view.ingestedAt,
+        ...(terminal ? { endedAt: view.ingestedAt } : existing?.endedAt ? { endedAt: existing.endedAt } : {}),
+        ...(durationMs !== undefined ? { durationMs } : {}),
+        ...(exitCode !== undefined ? { exitCode } : {}),
+        ...(signal !== undefined ? { signal } : {}),
+        ...(progressPct !== undefined ? { progressPct } : {}),
+        ...(taskMeta.errorSignature ?? existing?.errorSignature
+          ? { errorSignature: taskMeta.errorSignature ?? existing?.errorSignature }
+          : {}),
+        lastSummary: view.summary.slice(0, 240),
+        ...(taskMeta.excerpt ?? existing?.lastExcerpt
+          ? { lastExcerpt: taskMeta.excerpt ?? existing?.lastExcerpt }
+          : {}),
+        eventCount: (existing?.eventCount ?? 0) + 1,
+        firstSeq: existing?.firstSeq ?? view.sourceSeq,
+        lastSeq: Math.max(existing?.lastSeq ?? 0, view.sourceSeq)
+      };
+      trimBoundedMap(repo.taskStreams, MAX_TASK_STREAMS_PER_REPO, isTerminalTaskStatus);
+    }
+
+    const agentsList = Object.values(repo.agents);
+    const tasksList = Object.values(repo.taskStreams);
+    repo.metrics.activeAgentsCount = agentsList.filter((a) => !isTerminalAgentStatus(a.status)).length;
+    repo.metrics.activeTasksCount = tasksList.filter((t) => !isTerminalTaskStatus(t.status)).length;
+    repo.metrics.totalTasksCount = tasksList.length;
+    repo.metrics.subprocessesCount = tasksList.filter(
+      (t) => t.kind === 'subprocess' || t.kind === 'command'
+    ).length;
   }
 
   /**
@@ -878,6 +1185,22 @@ export class BridgeProjection implements RbacReadState {
     const tenant = this.tenants[repo.tenantId];
     const group = this.groups[repo.groupId];
 
+    const agents = Object.values(repo.agents ?? {})
+      .sort((a, b) => {
+        const activeDiff = Number(isTerminalAgentStatus(a.status)) - Number(isTerminalAgentStatus(b.status));
+        if (activeDiff !== 0) return activeDiff;
+        return b.updatedAt.localeCompare(a.updatedAt);
+      })
+      .slice(0, 60);
+
+    const taskStreams = Object.values(repo.taskStreams ?? {})
+      .sort((a, b) => {
+        const activeDiff = Number(isTerminalTaskStatus(a.status)) - Number(isTerminalTaskStatus(b.status));
+        if (activeDiff !== 0) return activeDiff;
+        return b.updatedAt.localeCompare(a.updatedAt);
+      })
+      .slice(0, 80);
+
     return {
       repoId: repo.repoId,
       tenantId: repo.tenantId,
@@ -899,7 +1222,9 @@ export class BridgeProjection implements RbacReadState {
       members: { ...repo.members },
       effectiveAuthority: authority,
       metrics: this.computeLiveMetrics(repoId, nowMs),
-      recentEvents: repo.recentEvents.slice(-25)
+      recentEvents: repo.recentEvents.slice(-25),
+      agents,
+      taskStreams
     };
   }
 
@@ -1119,6 +1444,41 @@ export class BridgeProjection implements RbacReadState {
       if (view) out.push(view);
     }
     return out.sort((a, b) => a.name.localeCompare(b.name));
+  }
+
+  /**
+   * Computes O(#repos) RBAC-scoped earliest and latest activity timestamps across visible streams
+   * so Splunk-style "All time (Beginning of time)" views know the exact authorized journal horizon
+   * without scanning disk or leaking timestamps across tenants.
+   */
+  public getVisibleJournalBounds(
+    actor: AuthenticatedPrincipal,
+    filters: { tenantId?: string; groupId?: string; ownerId?: string; repoId?: string } = {}
+  ): JournalBounds {
+    let earliest: string | null = null;
+    let latest: string | null = null;
+    let totalStreamEvents = 0;
+
+    for (const r of Object.values(this.repos)) {
+      if (r.status === 'archived') continue;
+      if (filters.tenantId && r.tenantId !== filters.tenantId) continue;
+      if (filters.groupId && r.groupId !== filters.groupId) continue;
+      if (filters.ownerId && r.ownerId !== filters.ownerId) continue;
+      if (filters.repoId && r.repoId !== filters.repoId) continue;
+      if (!canReadRepo(this, actor, r.repoId)) continue;
+
+      totalStreamEvents += r.metrics.totalEvents;
+      const first = r.metrics.firstActivityAt;
+      const last = r.metrics.lastActivityAt;
+      if (first && (!earliest || first < earliest)) earliest = first;
+      if (last && (!latest || last > latest)) latest = last;
+    }
+
+    return {
+      earliestEventAt: earliest,
+      latestEventAt: latest,
+      totalStreamEvents
+    };
   }
 
   private getOrCreateTracking(repoId: string): InternalRepoTracking {

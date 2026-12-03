@@ -3,11 +3,12 @@ import { performance } from 'node:perf_hooks';
 import {
   AuthenticatedPrincipal,
   BridgeEvent,
+  IngestedStreamEventView,
   JournalIntegrityReport,
   SseFilter
 } from '../core/types.js';
 import { generateUlid } from '../core/ulid.js';
-import { canReadBridgeEvent } from '../domain/rbac.js';
+import { canReadBridgeEvent, canReadGroup, canReadRepo } from '../domain/rbac.js';
 import { BridgeProjection } from '../projections/bridge-projection.js';
 import { AsyncEventStore } from '../store/async-event-store.js';
 
@@ -214,6 +215,142 @@ export class SseHub {
     } else {
       this.sendSnapshotToClient(client, 'snapshot');
     }
+
+    if (filter.historyMode === 'window' && !client.closed) {
+      await this.streamHistoryWindowToClient(client);
+    }
+  }
+
+  /**
+   * Streams historical authorized events across [sinceMs, untilMs] (including beginning of time when
+   * sinceMs=0) over the existing SSE connection in non-blocking chunks with zero REST read polling.
+   */
+  private async streamHistoryWindowToClient(client: SseClient): Promise<void> {
+    const sinceMs =
+      typeof client.filter.sinceMs === 'number' && Number.isFinite(client.filter.sinceMs)
+        ? Math.max(0, client.filter.sinceMs)
+        : 0;
+    const untilMs =
+      typeof client.filter.untilMs === 'number' && Number.isFinite(client.filter.untilMs)
+        ? client.filter.untilMs
+        : undefined;
+    const maxEvents = Math.max(100, Math.min(20_000, client.filter.maxHistoryEvents ?? 5_000));
+    const chunkSize = 250;
+
+    let batch: IngestedStreamEventView[] = [];
+    const auditBuffer: Array<{
+      globalSeq: number;
+      id: string;
+      timestamp: string;
+      type: string;
+      actorId: string;
+      tenantId?: string;
+      groupId?: string;
+      repoId?: string;
+      ownerId?: string;
+      hash: string;
+    }> = [];
+    let chunkIndex = 0;
+    let deliveredCount = 0;
+    let totalMatched = 0;
+    let truncated = false;
+    let earliestMatchedAt: string | null = null;
+    let latestMatchedAt: string | null = null;
+
+    const flushBatch = async (): Promise<void> => {
+      if (batch.length === 0 || client.closed) return;
+      const events = batch;
+      batch = [];
+      chunkIndex += 1;
+      this.enqueueFrame(
+        client,
+        formatSseFrame('history.batch', {
+          chunkIndex,
+          sinceMs,
+          untilMs: untilMs ?? null,
+          events
+        })
+      );
+      // Yield back to event loop so ingestion and other SSE clients stay non-blocking
+      await new Promise<void>((resolve) => setImmediate(resolve));
+    };
+
+    for await (const ev of this.store.streamEvents(1)) {
+      if (client.closed) return;
+
+      const tsMs = Date.parse(ev.timestamp);
+      if (Number.isFinite(tsMs)) {
+        if (tsMs < sinceMs) continue;
+        if (untilMs !== undefined && tsMs > untilMs) continue;
+      }
+
+      if (ev.type === 'stream.event.ingested' && ev.repoId) {
+        const repo = this.projection.repos[ev.repoId];
+        if (!repo || repo.status === 'archived') continue;
+        if (client.filter.repoId && repo.repoId !== client.filter.repoId) continue;
+        if (client.filter.groupId && repo.groupId !== client.filter.groupId) continue;
+        if (client.filter.tenantId && repo.tenantId !== client.filter.tenantId) continue;
+        if (client.filter.ownerId && repo.ownerId !== client.filter.ownerId) continue;
+        if (!canReadRepo(this.projection, client.actor, repo.repoId)) continue;
+
+        const view = this.projection.buildStreamEventViewFromBridgeEvent(ev, repo);
+        if (!view) continue;
+
+        totalMatched += 1;
+        if (!earliestMatchedAt || ev.timestamp < earliestMatchedAt) earliestMatchedAt = ev.timestamp;
+        if (!latestMatchedAt || ev.timestamp > latestMatchedAt) latestMatchedAt = ev.timestamp;
+
+        if (deliveredCount < maxEvents) {
+          batch.push(view);
+          deliveredCount += 1;
+          if (batch.length >= chunkSize) {
+            await flushBatch();
+          }
+        } else {
+          truncated = true;
+        }
+      }
+
+      if (
+        canReadBridgeEvent(this.projection, client.actor, ev) &&
+        this.matchesScopeFilter(ev, client.filter)
+      ) {
+        auditBuffer.push({
+          globalSeq: ev.globalSeq,
+          id: ev.id,
+          timestamp: ev.timestamp,
+          type: ev.type,
+          actorId: ev.actorId,
+          tenantId: ev.tenantId,
+          groupId: ev.groupId,
+          repoId: ev.repoId,
+          ownerId: ev.ownerId,
+          hash: ev.hash
+        });
+        if (auditBuffer.length > 120) {
+          auditBuffer.shift();
+        }
+      }
+    }
+
+    if (client.closed) return;
+    await flushBatch();
+
+    if (client.closed) return;
+    this.enqueueFrame(
+      client,
+      formatSseFrame('history.complete', {
+        sinceMs,
+        untilMs: untilMs ?? null,
+        deliveredCount,
+        totalMatched,
+        truncated,
+        earliestEventAt: earliestMatchedAt,
+        latestEventAt: latestMatchedAt,
+        auditEvents: auditBuffer,
+        journalBounds: this.projection.getVisibleJournalBounds(client.actor, client.filter)
+      })
+    );
   }
 
   /**
@@ -258,6 +395,18 @@ export class SseHub {
       return;
     }
 
+    // If a repo moved out of a category the client could read into one they cannot read, emit resync
+    if (event.type === 'repo.moved') {
+      const prevGroupId =
+        typeof event.payload.previousGroupId === 'string' ? event.payload.previousGroupId : '';
+      const canReadNow = event.repoId ? canReadRepo(this.projection, client.actor, event.repoId) : false;
+      const couldReadBefore = prevGroupId ? canReadGroup(this.projection, client.actor, prevGroupId) : false;
+      if (!canReadNow && couldReadBefore) {
+        this.sendSnapshotToClient(client, 'resync');
+        return;
+      }
+    }
+
     if (!canReadBridgeEvent(this.projection, client.actor, event)) return;
     if (!this.matchesScopeFilter(event, client.filter)) return;
 
@@ -268,6 +417,12 @@ export class SseHub {
         streamView.recentEvents.find((e) => e.bridgeSeq === event.globalSeq) ??
         streamView.recentEvents[streamView.recentEvents.length - 1] ??
         null;
+      const activeAgent = latestEvent?.agent?.id
+        ? (streamView.agents.find((a) => a.id === latestEvent.agent!.id) ?? null)
+        : null;
+      const activeTaskStream = latestEvent?.taskStream?.id
+        ? (streamView.taskStreams.find((t) => t.id === latestEvent.taskStream!.id) ?? null)
+        : null;
 
       const payload = {
         bridgeSeq: event.globalSeq,
@@ -284,6 +439,8 @@ export class SseHub {
         ownerId: streamView.ownerId,
         ownerDisplayName: streamView.ownerDisplayName,
         streamEvent: latestEvent,
+        activeAgent,
+        activeTaskStream,
         metrics: streamView.metrics
       };
 
@@ -352,6 +509,7 @@ export class SseHub {
       bridgeHash: this.projection.lastHash,
       actor: client.actor,
       aggregated,
+      journalBounds: this.projection.getVisibleJournalBounds(client.actor, client.filter),
       tenants: this.projection.listVisibleTenants(client.actor),
       groups: this.projection.listVisibleGroups(client.actor, client.filter.tenantId),
       principals: visiblePrincipals,

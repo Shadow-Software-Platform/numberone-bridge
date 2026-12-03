@@ -229,6 +229,7 @@ export const BRIDGE_EVENT_TYPES = [
   'group.role.revoked',
   'repo.registered',
   'repo.updated',
+  'repo.moved',
   'repo.ownership.transferred',
   'repo.archived',
   'repo.role.granted',
@@ -310,6 +311,152 @@ export interface PromptTraceView {
   latencyMs?: number;
 }
 
+export type StreamAgentKind = 'harness' | 'subagent' | 'chat' | 'subprocess' | 'worker' | 'officer';
+
+export type StreamAgentStatus =
+  | 'starting'
+  | 'running'
+  | 'idle'
+  | 'completed'
+  | 'failed'
+  | 'crashed'
+  | 'stopped';
+
+export type StreamTaskKind = 'subprocess' | 'subagent' | 'chat' | 'command' | 'workflow';
+
+export type StreamTaskStatus =
+  | 'queued'
+  | 'running'
+  | 'blocked'
+  | 'completed'
+  | 'failed'
+  | 'crashed'
+  | 'cancelled';
+
+export type StreamTaskPhase =
+  | 'spawn'
+  | 'enrich'
+  | 'progress'
+  | 'output'
+  | 'chat'
+  | 'complete'
+  | 'fail'
+  | 'crash';
+
+export interface StreamEnrichmentMeta {
+  applied: boolean;
+  sourceSeq: number;
+  digest: string;
+  lessonsCount?: number;
+  directivesCount?: number;
+  decisionsCount?: number;
+  activeAgentsCount?: number;
+  activeTaskStreamsCount?: number;
+}
+
+export interface StreamAgentMeta {
+  id: string;
+  name: string;
+  role: string;
+  kind: StreamAgentKind;
+  harness?: string;
+  status: StreamAgentStatus;
+  parentAgentId?: string;
+  rootAgentId?: string;
+  taskStreamId?: string;
+  parentTaskStreamId?: string;
+  pid?: number;
+  command?: string;
+  cwd?: string;
+  exitCode?: number | null;
+  signal?: string | null;
+}
+
+export interface StreamTaskMeta {
+  id: string;
+  title: string;
+  kind: StreamTaskKind;
+  phase: StreamTaskPhase;
+  status: StreamTaskStatus;
+  agentId?: string;
+  agentName?: string;
+  agentRole?: string;
+  parentTaskStreamId?: string;
+  parentAgentId?: string;
+  rootTaskStreamId?: string;
+  harness?: string;
+  command?: string;
+  cwd?: string;
+  pid?: number;
+  durationMs?: number;
+  exitCode?: number | null;
+  signal?: string | null;
+  progressPct?: number;
+  streamChannel?: 'stdout' | 'stderr' | 'status' | 'chat';
+  excerpt?: string;
+  errorSignature?: string;
+}
+
+export interface ProjectedAgentRecord {
+  id: string;
+  name: string;
+  role: string;
+  kind: StreamAgentKind;
+  harness: string;
+  status: StreamAgentStatus;
+  parentAgentId?: string;
+  rootAgentId: string;
+  sessionId: string;
+  taskStreamId?: string;
+  parentTaskStreamId?: string;
+  pid?: number;
+  command?: string;
+  cwd?: string;
+  enrichmentDigest?: string;
+  startedAt: string;
+  updatedAt: string;
+  endedAt?: string;
+  exitCode?: number | null;
+  signal?: string | null;
+  eventCount: number;
+  lastSeq: number;
+  lastSummary: string;
+}
+
+export interface ProjectedTaskStreamRecord {
+  id: string;
+  title: string;
+  kind: StreamTaskKind;
+  phase: StreamTaskPhase;
+  status: StreamTaskStatus;
+  agentId: string;
+  agentName: string;
+  agentRole?: string;
+  parentTaskStreamId?: string;
+  parentAgentId?: string;
+  rootTaskStreamId: string;
+  depth: number;
+  harness: string;
+  sessionId: string;
+  command?: string;
+  cwd?: string;
+  pid?: number;
+  enrichment?: StreamEnrichmentMeta;
+  startedAt: string;
+  updatedAt: string;
+  endedAt?: string;
+  durationMs?: number;
+  exitCode?: number | null;
+  signal?: string | null;
+  progressPct?: number;
+  errorSignature?: string;
+  lastSummary: string;
+  lastExcerpt?: string;
+  eventCount: number;
+  firstSeq: number;
+  lastSeq: number;
+}
+
 export interface IngestedStreamEventView {
   bridgeSeq: number;
   bridgeEventId: string;
@@ -326,6 +473,8 @@ export interface IngestedStreamEventView {
   actor: NumberOneActor;
   harness: string;
   sessionId: string;
+  correlationId?: string;
+  causationId?: string;
   summary: string;
   tags: string[];
   affectedPaths: string[];
@@ -338,6 +487,13 @@ export interface IngestedStreamEventView {
   chainVerified: boolean;
   chainStatus: ChainIntegrityStatus;
   promptTrace?: PromptTraceView;
+  agent?: StreamAgentMeta;
+  taskStream?: StreamTaskMeta;
+  enrichment?: StreamEnrichmentMeta;
+  command?: string;
+  pid?: number;
+  exitCode?: number | null;
+  durationMs?: number;
 }
 
 export interface OfficerKpiSnapshot {
@@ -374,6 +530,10 @@ export interface StreamMetrics {
   openIssuesCount: number;
   crashesCount: number;
   partySessionsCount: number;
+  activeAgentsCount: number;
+  activeTasksCount: number;
+  totalTasksCount: number;
+  subprocessesCount: number;
   officerKpis: OfficerKpiSnapshot;
   firstActivityAt: string | null;
   lastActivityAt: string | null;
@@ -444,6 +604,8 @@ export interface RepoStreamRecord {
   ingestedSourceEventIds: string[];
   metrics: StreamMetrics;
   recentEvents: IngestedStreamEventView[];
+  agents?: Record<string, ProjectedAgentRecord>;
+  taskStreams?: Record<string, ProjectedTaskStreamRecord>;
 }
 
 export type AggregationGroupBy = 'tenant' | 'group' | 'owner';
@@ -461,6 +623,10 @@ export interface RollupMetrics {
   directivesCount: number;
   openIssuesCount: number;
   crashesCount: number;
+  activeAgentsCount: number;
+  activeTasksCount: number;
+  totalTasksCount: number;
+  subprocessesCount: number;
   topHarnesses: Array<{ harness: string; count: number }>;
   categoryTotals: Record<StreamEventCategory, number>;
   growthSeries: GrowthBucket[];
@@ -489,6 +655,8 @@ export interface RepoStreamSummaryView {
   effectiveAuthority: EffectiveRepoAuthority;
   metrics: StreamMetrics;
   recentEvents: IngestedStreamEventView[];
+  agents: ProjectedAgentRecord[];
+  taskStreams: ProjectedTaskStreamRecord[];
 }
 
 export interface EffectiveRepoAuthority {
@@ -542,10 +710,20 @@ export interface AuthenticatedPrincipal {
   authMethod: 'admin_token' | 'api_token' | 'dev_header';
 }
 
+export interface JournalBounds {
+  earliestEventAt: string | null;
+  latestEventAt: string | null;
+  totalStreamEvents: number;
+}
+
 export interface SseFilter {
   tenantId?: string;
   groupId?: string;
   ownerId?: string;
   repoId?: string;
   groupBy: AggregationGroupBy;
+  historyMode?: 'recent' | 'window';
+  sinceMs?: number;
+  untilMs?: number;
+  maxHistoryEvents?: number;
 }

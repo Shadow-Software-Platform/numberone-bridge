@@ -15,19 +15,25 @@ All `/api/v1/*` endpoints except `/api/v1/health*` (and `/api/v1/metrics` when `
 ### Query Parameters
 - `groupBy`: `tenant` (default) | `group` | `owner`
 - `tenantId`: optional filter to a single Tenant
-- `groupId`: optional filter to a single Group
+- `groupId`: optional filter to a single Category (Group)
 - `ownerId`: optional filter to a single Owner
 - `repoId`: optional filter to a single Repo Stream
 - `lastEventId`: optional cursor (alternative to `Last-Event-ID` HTTP header)
+- `historyMode`: `recent` (default) | `window` — when `window`, asynchronously streams RBAC-filtered historical `stream.event.ingested` events across the requested time range over SSE (zero REST read-polling)
+- `since`: optional epoch milliseconds or ISO-8601 timestamp lower bound for `historyMode=window` (`0` = Beginning of time)
+- `until`: optional epoch milliseconds or ISO-8601 timestamp upper bound for `historyMode=window` (omit for live)
+- `maxHistoryEvents`: optional upper bound on streamed historical events (`1..20000`, default `5000`)
 
 ### Event Types
 
 | SSE `event:` Name | Payload Shape | Description |
 |---|---|---|
-| `snapshot` | `{ bridgeSeq, bridgeHash, actor, aggregated, tenants, groups, principals, recentAuditEvents, server }` | Initial hydrated authorized view (including visible principals, in-memory audit trail, and runtime metadata including `viewerName`, `platform`, `version`, `listenPort`) delivered immediately on connect. |
-| `stream.growth` | `{ bridgeSeq, bridgeEventId, bridgeHash, actorId, timestamp, repoId, repoName, tenantId, tenantName, groupId, groupName, ownerId, ownerDisplayName, streamEvent, metrics }` | Emitted in real time whenever a Number One event is ingested into an authorized stream. |
-| `topology.changed` | `{ bridgeSeq, bridgeEventId, bridgeHash, timestamp, type, actorId, tenantId?, groupId?, repoId?, ownerId?, payload, snapshot }` | Emitted on Tenant/Group/Repo/RBAC mutations with an updated authorized snapshot. |
-| `resync` | Same as `snapshot` | Emitted when a slow consumer overflows its backpressure queue (on drain) or when the connected principal's own permissions change. |
+| `snapshot` | `{ bridgeSeq, bridgeHash, actor, aggregated, tenants, groups, principals, recentAuditEvents, journalBounds, server }` | Initial hydrated authorized view (including visible principals, in-memory audit trail, `journalBounds: { earliestEventAt, latestEventAt, totalStreamEvents }`, projected `agents[]`/`taskStreams[]` per stream, and runtime metadata) delivered immediately on connect. |
+| `history.batch` | `{ batchIndex, events, sinceMs, untilMs }` | Chunked (non-blocking, RBAC-isolated) historical `IngestedStreamEventView[]` frames streamed after `snapshot` when `historyMode=window`. |
+| `history.complete` | `{ sinceMs, untilMs, deliveredCount, totalMatched, truncated, journalBounds, auditEvents }` | Signals completion of historical journal replay for the active time range, including window-matched audit entries and updated `journalBounds`. |
+| `stream.growth` | `{ bridgeSeq, bridgeEventId, bridgeHash, actorId, timestamp, repoId, repoName, tenantId, tenantName, groupId, groupName, ownerId, ownerDisplayName, streamEvent, metrics, activeAgent?, activeTaskStream? }` | Emitted in real time whenever a Number One event is ingested into an authorized stream, including structured `agent`, `taskStream`, and `enrichment` lineage when present. |
+| `topology.changed` | `{ bridgeSeq, bridgeEventId, bridgeHash, timestamp, type, actorId, tenantId?, groupId?, repoId?, ownerId?, payload, snapshot }` | Emitted on Tenant/Category (Group)/Repo (`repo.moved` included)/RBAC mutations with an updated authorized snapshot. |
+| `resync` | Same as `snapshot` | Emitted when a slow consumer overflows its backpressure queue (on drain), when the connected principal's permissions change, or when a stream moves out of the principal's authorized category. |
 | `runtime.status` | `{ ts, bridgeSeq, bridgeHash, simulatorAvailable, simulatorRunning, activeClients, totalFramesSent, totalDroppedFrames, writeQueueDepth, eventLoopLagMs }` | Emitted immediately when runtime feed controls (such as demo simulator start/stop) change state. |
 | `integrity.verified` | `JournalIntegrityReport` | Emitted to the requesting principal and System Admins when cryptographic SHA-256 chain verification finishes. |
 | `heartbeat` | `{ ts, bridgeSeq, bridgeHash, activeClients, totalFramesSent, totalDroppedFrames, writeQueueDepth, simulatorRunning, eventLoopLagMs }` | Keep-alive telemetry emitted every `BRIDGE_SSE_HEARTBEAT_MS` (default `15000`, `5000` in `--demo`). |
@@ -47,7 +53,7 @@ All `/api/v1/*` endpoints except `/api/v1/health*` (and `/api/v1/metrics` when `
 
 ### Multi-Dimensional Aggregations
 - `GET /api/v1/aggregations?groupBy=tenant|group|owner&tenantId=&groupId=&ownerId=&repoId=&search=`
-  Returns `AggregatedView` with `totals` and `buckets[]` (for `groupBy=tenant`, each bucket also includes nested `subgroups[]`).
+  Returns `AggregatedView` with `totals` (including `activeAgentsCount`, `activeTasksCount`, `totalTasksCount`, `subprocessesCount`) and `buckets[]` (for `groupBy=tenant`, each bucket also includes nested `subgroups[]`). Each stream summary includes bounded `agents[]` and parent-child `taskStreams[]` lineage.
 
 ### Tenants
 - `GET /api/v1/tenants`
@@ -58,22 +64,23 @@ All `/api/v1/*` endpoints except `/api/v1/health*` (and `/api/v1/metrics` when `
 - `PUT /api/v1/tenants/:tenantId/members/:principalId` — `{ role: "owner" | "member" }`
 - `DELETE /api/v1/tenants/:tenantId/members/:principalId`
 
-### Groups (within a Tenant)
+### Categories / Groups (within a Tenant)
 - `GET /api/v1/tenants/:tenantId/groups`
 - `POST /api/v1/tenants/:tenantId/groups` — `{ slug, name, description?, ownerId? }`
 - `GET /api/v1/groups`
 - `GET /api/v1/groups/:groupId`
 - `PATCH /api/v1/groups/:groupId` — `{ name?, description? }`
-- `DELETE /api/v1/groups/:groupId` — Archives group (`group.archived`)
+- `DELETE /api/v1/groups/:groupId` — Archives empty category/group (`group.archived`); returns `409 GROUP_NOT_EMPTY` if active streams remain (move streams first via `POST /api/v1/repos/:repoId/move`)
 - `PUT /api/v1/groups/:groupId/members/:principalId` — `{ role: "group_owner" | "collaborator" | "reader" }`
 - `DELETE /api/v1/groups/:groupId/members/:principalId`
 
-### Repositories & Number One Streams (within a Group)
+### Repositories & Number One Streams (within a Category / Group)
 - `GET /api/v1/repos`
 - `GET /api/v1/groups/:groupId/repos`
 - `POST /api/v1/groups/:groupId/repos` — `{ slug, name, description?, ownerId?, remoteUrl?, workspaceId?, defaultBranch?, tags? }`
 - `GET /api/v1/repos/:repoId`
 - `PATCH /api/v1/repos/:repoId`
+- `POST /api/v1/repos/:repoId/move` — `{ targetGroupId }` — Event-sourced same-tenant category reassignment (`repo.moved`); requires manage permission on the repo and register permission in `targetGroupId`
 - `DELETE /api/v1/repos/:repoId` — Archives repo (`repo.archived`)
 - `POST /api/v1/repos/:repoId/transfer-ownership` — `{ newOwnerId, previousOwnerRole?: "owner" | "reader" | "none" }`
 - `PUT /api/v1/repos/:repoId/members/:principalId` — `{ role: "owner" | "reader" }`
@@ -82,10 +89,10 @@ All `/api/v1/*` endpoints except `/api/v1/health*` (and `/api/v1/metrics` when `
 ### Stream Ingestion & Query
 - `POST /api/v1/repos/:repoId/streams/events` (`202 Accepted`)
   Accepts either:
-  - A canonical `@shadow-software-platform/numberone` v1 `StreamEvent` (including `chat.turn` prompt traces carrying `{ promptId, input, inference, output, model?, latencyMs? }` in `payload`)
+  - A canonical `@shadow-software-platform/numberone` v1 `StreamEvent` (preserving bounded `payload.agent`, `payload.taskStream`, `payload.enrichment`, `command`, `pid`, `exitCode`, `durationMs` for live subtask/subprocess lineage projection, as well as `chat.turn` prompt traces carrying `{ promptId, input, inference, output, model?, latencyMs? }` in `payload`)
   - A batch `{ events: StreamEvent[] }` (up to 500 per request; idempotent by `sourceEventId`)
-  - A lightweight `{ type, summary?, input?, inference?, thinking?, output?, model?, latencyMs?, promptId?, harness?, actor?, tags?, affectedPaths?, payload? }` event
-  - Extracted `promptTrace` (`{ promptId?, input?, inference?, output?, model?, latencyMs? }`) is secret-redacted, persisted in the Bridge journal, projected onto `IngestedStreamEventView.promptTrace`, fanned out over SSE `snapshot`/`stream.growth`, and rendered in the `bridge-main-viewer` Stream Inspector.
+  - A lightweight `{ type, summary?, input?, inference?, thinking?, output?, model?, latencyMs?, promptId?, harness?, actor?, tags?, affectedPaths?, causationId?, correlationId?, payload? }` event
+  - Extracted `promptTrace` (`{ promptId?, input?, inference?, output?, model?, latencyMs? }`) is secret-redacted, persisted in the Bridge journal, projected onto `IngestedStreamEventView.promptTrace`, fanned out over SSE `snapshot`/`stream.growth`/`history.batch`, and rendered in the `bridge-main-viewer` Stream Inspector.
 - `GET /api/v1/repos/:repoId/streams/events?sinceSeq=&type=&harness=&limit=`
 
 ### Audit Journal & Cryptographic Integrity

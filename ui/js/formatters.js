@@ -128,7 +128,18 @@ const GLYPH_PATHS = {
   fx: '<circle cx="8" cy="8" r="2"/><path d="M8 2v2M8 12v2M2 8h2M12 8h2M3.8 3.8l1.4 1.4M10.8 10.8l1.4 1.4M12.2 3.8l-1.4 1.4M5.2 10.8l-1.4 1.4"/>',
   pin: '<path d="M5.5 2.5h5l-.8 4.2 2.3 2v1.3H8.7V14L8 14.5 7.3 14v-4H4V8.7l2.3-2-.8-4.2z"/>',
   burst: '<path d="M2.5 8h3M10.5 8h3M8 2.5v3M8 10.5v3"/><circle cx="8" cy="8" r="1.8"/>',
-  close: '<path d="M4 4l8 8M12 4l-8 8"/>'
+  close: '<path d="M4 4l8 8M12 4l-8 8"/>',
+  plus: '<path d="M8 3.2v9.6M3.2 8h9.6"/>',
+  edit: '<path d="M11.3 2.7l2 2-7.6 7.6-2.7.7.7-2.7 7.6-7.6z"/>',
+  trash: '<path d="M3 4.5h10M6 4.5V3.2a.7.7 0 0 1 .7-.7h2.6a.7.7 0 0 1 .7.7v1.3M4.5 4.5l.6 8.3a1 1 0 0 0 1 .9h3.8a1 1 0 0 0 1-.9l.6-8.3"/>',
+  move: '<path d="M3 5.5h8.5M9 3l2.5 2.5L9 8M13 10.5H4.5M7 8l-2.5 2.5L7 13"/>',
+  check: '<path d="M3.2 8.4l3 3.1 6.6-6.8"/>',
+  tag: '<path d="M2.5 8.2V3.5a1 1 0 0 1 1-1h4.7l5.3 5.3a1 1 0 0 1 0 1.4l-3.9 3.9a1 1 0 0 1-1.4 0L2.5 8.2z"/><circle cx="5.7" cy="5.7" r="0.9" fill="currentColor" stroke="none"/>',
+  clock: '<circle cx="8" cy="8" r="5.6"/><path d="M8 4.6V8l2.5 1.6"/>',
+  history: '<path d="M2.8 8a5.2 5.2 0 1 0 1.5-3.7L2.5 6"/><path d="M2.5 2.8V6h3.2M8 5.2V8l2.1 1.3"/>',
+  reset: '<path d="M3.2 8a4.8 4.8 0 1 1 1.3 3.3"/><path d="M3.2 5.2V8H6"/>',
+  terminal: '<rect x="2" y="3" width="12" height="10" rx="1.4"/><path d="M4.6 6.2L6.8 8l-2.2 1.8M8.2 9.8h3"/>',
+  subtask: '<circle cx="4" cy="3.8" r="1.4"/><circle cx="11.5" cy="6.8" r="1.4"/><circle cx="11.5" cy="12.2" r="1.4"/><path d="M4 5.2v5.4c0 1 .6 1.6 1.6 1.6h4.5M4 6.8h6.1"/>'
 };
 
 export function svgGlyph(name, cls = 'glyph') {
@@ -336,6 +347,11 @@ export function shortHash(hash, len = 10) {
 
 export function shortEventLabel(ev) {
   if (!ev) return '';
+  if (ev.taskStream) {
+    if (ev.taskStream.kind === 'subagent') return 'SUB';
+    if (ev.taskStream.kind === 'subprocess' || ev.taskStream.kind === 'command') return 'PROC';
+    if (ev.taskStream.kind === 'workflow') return 'FLOW';
+  }
   const t = ev.type || '';
   if (t === 'directive.issued') return 'DIR';
   if (t === 'lesson.captured') return 'LSN';
@@ -345,9 +361,57 @@ export function shortEventLabel(ev) {
   if (t === 'issue.opened') return 'ISS+';
   if (t === 'issue.resolved') return 'ISS✓';
   if (t === 'exec.crashed') return 'ERR';
+  if (t === 'exec.started') return 'PROC';
   if (t === 'git.commit') return 'GIT';
   if (t === 'fs.modified') return 'FS';
   if (t === 'chat.turn' || t === 'chat.thinking') return 'AI';
   if (t === 'sync.pushed') return 'SYN';
   return CATEGORY_SHORT[ev.category] || 'EV';
+}
+
+/**
+ * Linear-time O(n) normalizer producing Bridge SlugSchema-compatible category slugs
+ * (`^[a-z0-9][a-z0-9._-]*[a-z0-9]$`, length 2..64).
+ */
+export function slugifyCategoryName(raw) {
+  const lower = String(raw || '').toLowerCase();
+  let out = '';
+  let lastWasDash = false;
+  for (let i = 0; i < lower.length && out.length < 64; i++) {
+    const code = lower.charCodeAt(i);
+    const isAlphaNum = (code >= 97 && code <= 122) || (code >= 48 && code <= 57);
+    const isSep = code === 45 || code === 95 || code === 46;
+    if (isAlphaNum) {
+      out += lower[i];
+      lastWasDash = false;
+    } else if ((isSep || code === 32 || code === 47) && out.length > 0 && !lastWasDash) {
+      out += '-';
+      lastWasDash = true;
+    }
+  }
+  let end = out.length;
+  while (end > 0) {
+    const c = out.charCodeAt(end - 1);
+    if ((c >= 97 && c <= 122) || (c >= 48 && c <= 57)) break;
+    end -= 1;
+  }
+  return out.slice(0, end);
+}
+
+export function formatDurationMs(ms) {
+  const n = Number(ms);
+  if (!Number.isFinite(n) || n < 0) return '';
+  if (n < 1000) return `${Math.round(n)}ms`;
+  if (n < 60_000) return `${(n / 1000).toFixed(1)}s`;
+  const mins = Math.floor(n / 60_000);
+  const secs = Math.round((n % 60_000) / 1000);
+  return `${mins}m${secs > 0 ? `${secs}s` : ''}`;
+}
+
+export function taskKindGlyphName(kind) {
+  if (kind === 'subagent') return 'hex';
+  if (kind === 'subprocess' || kind === 'command') return 'terminal';
+  if (kind === 'workflow') return 'layers';
+  if (kind === 'chat') return 'spark';
+  return 'subtask';
 }

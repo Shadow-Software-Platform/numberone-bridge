@@ -406,7 +406,7 @@ async function main(): Promise<void> {
     const fromEnd = boolFlag(flags, 'from-end', 'ANTIGRAVITY_FROM_END');
     const once = boolFlag(flags, 'once');
 
-    let defaultUsername = 'user';
+    let defaultUsername: string;
     try {
       defaultUsername = os.userInfo().username || 'user';
     } catch {

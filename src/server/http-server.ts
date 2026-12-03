@@ -87,6 +87,18 @@ function parseOptionalInt(raw: string | null): number | undefined {
   return Number.isSafeInteger(n) ? n : undefined;
 }
 
+function parseOptionalTimestampMs(raw: string | null): number | undefined {
+  if (raw === null) return undefined;
+  const trimmed = raw.trim();
+  if (!trimmed) return undefined;
+  if (/^\d{1,15}$/.test(trimmed)) {
+    const num = Number(trimmed);
+    return Number.isFinite(num) && num >= 0 ? num : undefined;
+  }
+  const parsed = Date.parse(trimmed);
+  return Number.isFinite(parsed) && parsed >= 0 ? parsed : undefined;
+}
+
 async function readJsonBody(req: IncomingMessage, maxBytes: number): Promise<unknown> {
   const chunks: Buffer[] = [];
   let total = 0;
@@ -465,6 +477,15 @@ export class BridgeHttpServer {
         status: ok ? 'ready' : this.draining ? 'draining' : 'starting',
         service: 'numberone-bridge',
         viewer: VIEWER_PRODUCT_NAME,
+        version: this.version,
+        pid: process.pid,
+        startedAt: new Date(this.startedAtMs).toISOString(),
+        capabilities: {
+          repoMove: true,
+          categoryManagement: true,
+          sseHistoryWindow: true,
+          subtasks: true
+        },
         journalLastSeq: this.engine.store.getHead().lastSeq,
         now: new Date().toISOString()
       });
@@ -478,12 +499,20 @@ export class BridgeHttpServer {
         service: 'numberone-bridge',
         viewer: VIEWER_PRODUCT_NAME,
         version: this.version,
+        pid: process.pid,
+        startedAt: new Date(this.startedAtMs).toISOString(),
         platform: this.platform,
         defaultPort: DEFAULT_BRIDGE_PORT,
         listenPort: this.boundAddress?.port ?? this.port,
         basePath: this.basePath || '/',
         uptimeSeconds: Math.max(0, Math.round((Date.now() - this.startedAtMs) / 100) / 10),
         architecture: 'event-sourced-non-blocking',
+        capabilities: {
+          repoMove: true,
+          categoryManagement: true,
+          sseHistoryWindow: true,
+          subtasks: true
+        },
         journal: {
           lastSeq: head.lastSeq,
           lastHash: head.lastHash,
@@ -522,6 +551,12 @@ export class BridgeHttpServer {
         url.searchParams.get('lastEventId') ??
         undefined;
 
+      const historyModeRaw = url.searchParams.get('historyMode');
+      const historyMode = historyModeRaw === 'window' ? 'window' : undefined;
+      const sinceMs = parseOptionalTimestampMs(url.searchParams.get('since'));
+      const untilMs = parseOptionalTimestampMs(url.searchParams.get('until'));
+      const maxHistoryEvents = parseOptionalInt(url.searchParams.get('maxHistoryEvents'));
+
       await this.engine.sseHub.handleConnection(
         req,
         res,
@@ -531,7 +566,11 @@ export class BridgeHttpServer {
           tenantId: url.searchParams.get('tenantId') ?? undefined,
           groupId: url.searchParams.get('groupId') ?? undefined,
           ownerId: url.searchParams.get('ownerId') ?? undefined,
-          repoId: url.searchParams.get('repoId') ?? undefined
+          repoId: url.searchParams.get('repoId') ?? undefined,
+          ...(historyMode ? { historyMode } : {}),
+          ...(sinceMs !== undefined ? { sinceMs } : {}),
+          ...(untilMs !== undefined ? { untilMs } : {}),
+          ...(maxHistoryEvents !== undefined ? { maxHistoryEvents } : {})
         },
         lastEventId
       );
@@ -846,6 +885,13 @@ export class BridgeHttpServer {
           sendJson(res, 200, result);
           return;
         }
+      }
+
+      if (segments[4] === 'move' && segments.length === 5 && method === 'POST') {
+        const body = await readJsonBody(req, this.maxBodyBytes);
+        const result = await this.engine.moveRepo(actor, repoId, body);
+        sendJson(res, 200, result);
+        return;
       }
 
       if (segments[4] === 'transfer-ownership' && segments.length === 5 && method === 'POST') {

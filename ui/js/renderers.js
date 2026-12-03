@@ -8,26 +8,104 @@ import {
   escapeHtml,
   formatBytes,
   formatClockTime,
+  formatDurationMs,
   formatRelativeTime,
   renderCompactRoleGlyphsHtml,
   renderUsageBarHtml,
   shortEventLabel,
   shortHarnessCode,
   shortHash,
-  svgGlyph
+  slugifyCategoryName,
+  svgGlyph,
+  taskKindGlyphName
 } from './formatters.js';
 import { computeActivityStatus, computeEventLatencyMs } from './stream-store.js';
+import { formatReadableTimestamp } from './time-range.js';
 
 const $ = (id) => document.getElementById(id);
+
+function isTaskActive(status) {
+  return status !== 'completed' && status !== 'failed' && status !== 'crashed' && status !== 'cancelled';
+}
+
+function taskKindShortLabel(kind) {
+  if (kind === 'subagent') return 'SUB';
+  if (kind === 'subprocess' || kind === 'command') return 'PROC';
+  if (kind === 'workflow') return 'FLOW';
+  if (kind === 'chat') return 'CHAT';
+  return 'TASK';
+}
+
+function formatTaskTreeHtml(tasks, selectedTaskId = '') {
+  if (!tasks || !Array.isArray(tasks.flat) || tasks.flat.length === 0) return '';
+  return tasks.flat
+    .map((t) => {
+      const active = isTaskActive(t.status);
+      const failed = t.status === 'failed' || t.status === 'crashed';
+      const statusCls = failed ? 'is-failed' : active ? 'is-running' : 'is-done';
+      const selectedCls = selectedTaskId && selectedTaskId === t.id ? ' is-selected' : '';
+      const depth = Math.min(4, t.depth || 0);
+      const kindGlyph = svgGlyph(taskKindGlyphName(t.kind), 'glyph glyph-2xs');
+      const kindTag = taskKindShortLabel(t.kind);
+      const dur = t.durationMs > 0 ? formatDurationMs(t.durationMs) : '';
+      const pct =
+        active && typeof t.progressPct === 'number'
+          ? Math.max(0, Math.min(100, Math.round(t.progressPct)))
+          : null;
+      const exitLabel =
+        t.exitCode !== undefined && t.exitCode !== null
+          ? `<span class="task-exit${t.exitCode === 0 ? ' is-ok' : ' is-err'}">exit ${t.exitCode}</span>`
+          : '';
+      const pidLabel = t.pid ? `<span class="task-meta-chip">pid:${escapeHtml(t.pid)}</span>` : '';
+      const durLabel = dur ? `<span class="task-meta-chip">${escapeHtml(dur)}</span>` : '';
+      const sorLabel = t.enrichment?.applied
+        ? `<span class="task-sor-tag" title="Number One SoR context enriched (${t.enrichment.directivesCount || 0} directives, ${t.enrichment.lessonsCount || 0} lessons, ${t.enrichment.decisionsCount || 0} decisions · ${escapeHtml(shortHash(t.enrichment.digest, 10))})">SoR</span>`
+        : '';
+      const cmdHtml = t.command
+        ? `<code class="task-cmd" title="${escapeHtml(t.command)}">${escapeHtml(t.command)}</code>`
+        : '';
+      const agentStr = t.agentRole ? `${t.agentName} (${t.agentRole})` : t.agentName || '';
+      const progressHtml =
+        pct !== null
+          ? `<span class="task-progress" title="${pct}%"><span class="task-progress-track"><span class="task-progress-fill" style="width:${pct}%"></span></span><span class="task-progress-num">${pct}%</span></span>`
+          : '';
+
+      return `
+        <button
+          type="button"
+          class="task-node ${statusCls}${selectedCls}"
+          style="--task-depth:${depth}"
+          data-task-id="${escapeHtml(t.id)}"
+          title="${escapeHtml(`${t.title}${t.command ? ` — ${t.command}` : ''}${t.lastSummary ? `\n${t.lastSummary}` : ''}`)}"
+        >
+          <span class="task-guide" aria-hidden="true"></span>
+          <span class="task-status-dot ${statusCls}" title="${escapeHtml(t.status)}"></span>
+          <span class="task-kind-tag">${kindGlyph}${kindTag}</span>
+          <span class="task-title">${escapeHtml(t.title || t.id)}</span>
+          ${agentStr ? `<span class="task-agent">${escapeHtml(agentStr)}</span>` : ''}
+          ${cmdHtml}
+          <span class="task-right mono-stat">
+            ${progressHtml}
+            ${sorLabel}
+            ${pidLabel}
+            ${exitLabel}
+            ${durLabel}
+            <span class="task-ev-count">${t.windowEventCount || t.eventCount || 0}ev</span>
+          </span>
+        </button>
+      `;
+    })
+    .join('');
+}
 
 export class BridgeRenderer {
   constructor(actions) {
     this.actions = actions;
 
     // Keyed DOM caches for non-destructive incremental patching
-    this.streamRowCache = new Map(); // repoId -> { el, refs, lastPulsedSeq, lastSparkSig, lastUsageSig }
-    this.bucketCache = new Map(); // bucketKey -> { el, refs, roleSig }
-    this.subgroupCache = new Map(); // groupId -> { el, refs, roleSig }
+    this.streamRowCache = new Map(); // repoId -> { el, refs, lastPulsedSeq, lastSparkSig, lastUsageSig, lastTaskSig, moveKey }
+    this.bucketCache = new Map(); // bucketKey -> { el, refs, roleSig, editorKey, actionSig }
+    this.subgroupCache = new Map(); // groupId -> { el, refs, roleSig, editorKey, actionSig }
 
     // Wire & Audit incremental DOM tracking
     this.wireRenderedIds = new Set();
@@ -39,14 +117,19 @@ export class BridgeRenderer {
       refs: null,
       renderedEventKeys: new Set(),
       lastFilter: 'all',
+      lastTaskFilter: '',
+      lastWindowSig: '',
       lastRoleSig: '',
-      lastAuthoritySig: ''
+      lastAuthoritySig: '',
+      lastMoveSig: '',
+      lastTasksSig: ''
     };
 
     this.selectorSignatures = new Map();
     this.lastPoiSig = '';
     this.lastCatSig = '';
     this.lastHarnessSig = '';
+    this.lastNoticeId = 0;
   }
 
   resetCaches() {
@@ -70,20 +153,32 @@ export class BridgeRenderer {
       refs: null,
       renderedEventKeys: new Set(),
       lastFilter: 'all',
+      lastTaskFilter: '',
+      lastWindowSig: '',
       lastRoleSig: '',
-      lastAuthoritySig: ''
+      lastAuthoritySig: '',
+      lastMoveSig: '',
+      lastTasksSig: ''
     };
   }
 
   flush(dirty, store, transportMetrics) {
     const nowMs = Date.now();
     const view =
-      dirty.telemetry || dirty.structure || dirty.rollups || dirty.clock || dirty.poi
+      dirty.telemetry || dirty.structure || dirty.rollups || dirty.clock || dirty.poi || dirty.timeRange
         ? store.computeView(nowMs)
         : null;
 
     if (dirty.hudChrome) {
       this.syncHudChrome(store);
+    }
+
+    if (dirty.timeRange || dirty.clock || dirty.telemetry) {
+      this.renderTimeRangeChrome(store, view?.timeWindow || store.getTimeWindowBounds(nowMs));
+    }
+
+    if (dirty.categoryNotice || dirty.structure) {
+      this.renderCategoryChrome(store);
     }
 
     if (dirty.transport || dirty.clock) {
@@ -98,11 +193,11 @@ export class BridgeRenderer {
       this.syncSelectors(store);
     }
 
-    if (view && (dirty.telemetry || dirty.clock)) {
+    if (view && (dirty.telemetry || dirty.clock || dirty.timeRange)) {
       this.renderPeripheralTelemetry(view, store);
     }
 
-    if (view && (dirty.poi || dirty.telemetry || dirty.clock)) {
+    if (view && (dirty.poi || dirty.telemetry || dirty.clock || dirty.timeRange)) {
       this.renderPointOfInterestCallout(view, store, nowMs);
     }
 
@@ -127,23 +222,100 @@ export class BridgeRenderer {
       this.renderWire(store, dirty.wireFullReset);
     }
 
-    if (dirty.audit || dirty.auditFullReset || dirty.clock) {
-      this.renderAuditJournal(store, dirty.auditFullReset, nowMs);
+    if (dirty.audit || dirty.auditFullReset || dirty.clock || dirty.timeRange) {
+      this.renderAuditJournal(store, dirty.auditFullReset || dirty.timeRange, nowMs);
     }
 
     if (dirty.integrity) {
       this.renderIntegrityBanner(store.lastIntegrityReport);
     }
 
-    if (dirty.inspector || dirty.inspectorRebuild || (dirty.clock && store.selectedRepoId)) {
+    if (dirty.inspector || dirty.inspectorRebuild || ((dirty.clock || dirty.timeRange) && store.selectedRepoId)) {
       this.syncInspector(store, dirty.inspectorRebuild, nowMs);
+    }
+  }
+
+  // ---- Splunk-Style Time Range Chrome ----
+
+  renderTimeRangeChrome(store, bounds) {
+    const btn = $('time-range-btn');
+    const lbl = $('time-range-label');
+    const tok = $('time-range-token');
+    const dot = $('time-range-dot');
+    const resetBtn = $('time-range-reset-btn');
+    const preview = $('time-range-preview');
+    const journalMeta = $('time-range-journal-meta');
+    const hudWin = $('hud-window-badge');
+
+    const loading = Boolean(store.historyStatus?.loading);
+    if (lbl && lbl.textContent !== bounds.label) lbl.textContent = bounds.label;
+    const tokenText = loading ? 'SYNC…' : bounds.token;
+    if (tok && tok.textContent !== tokenText) tok.textContent = tokenText;
+    if (dot) {
+      dot.className = `time-mode-dot ${loading ? 'is-loading' : bounds.isLive ? 'is-live' : 'is-history'}`;
+    }
+    if (btn) {
+      btn.classList.toggle('is-custom', !bounds.isDefault);
+      btn.classList.toggle('is-loading', loading);
+    }
+    if (resetBtn) {
+      resetBtn.hidden = Boolean(bounds.isDefault);
+    }
+    if (hudWin) {
+      const wText = bounds.shortLabel || bounds.token;
+      if (hudWin.textContent !== wText) hudWin.textContent = wText;
+      hudWin.classList.toggle('is-history', !bounds.isLive);
+      hudWin.classList.toggle('is-alltime', Boolean(bounds.isAllTime));
+    }
+
+    if (preview) {
+      let desc = bounds.rangeDescription;
+      if (loading) desc += ' · Streaming history over SSE…';
+      else if (store.historyStatus?.truncated) {
+        desc += ` · Capped at ${(store.historyStatus.deliveredCount || 0).toLocaleString()} ev`;
+      }
+      if (preview.textContent !== desc) preview.textContent = desc;
+    }
+
+    if (journalMeta) {
+      const jb = store.getEffectiveJournalBounds();
+      const gText = jb.earliestEventAt
+        ? `Genesis: ${formatReadableTimestamp(Date.parse(jb.earliestEventAt))} · ${(jb.totalStreamEvents || 0).toLocaleString()} ev`
+        : 'Genesis: —';
+      if (journalMeta.textContent !== gText) journalMeta.textContent = gText;
+    }
+
+    document.querySelectorAll('.tr-preset-item[data-preset-id]').forEach((item) => {
+      item.classList.toggle('is-selected', item.dataset.presetId === bounds.presetId);
+    });
+  }
+
+  renderCategoryChrome(store) {
+    const addBtn = $('dash-add-category-btn');
+    if (addBtn) {
+      const owned = store.getOwnedTenants();
+      addBtn.hidden = owned.length === 0;
+    }
+
+    const toast = $('category-toast');
+    if (!toast) return;
+    const notice = store.categoryNotice;
+    if (!notice) {
+      toast.hidden = true;
+      return;
+    }
+    if (notice.id !== this.lastNoticeId || toast.hidden) {
+      this.lastNoticeId = notice.id;
+      toast.hidden = false;
+      toast.className = `category-toast mono-stat ${notice.isError ? 'err' : 'ok'}`;
+      toast.textContent = notice.message;
+      toast.title = notice.message;
     }
   }
 
   // ---- HUD Chrome: FX Toggle (default OFF), Collapsible Tenant Dashboard, Utility Blade ----
 
   syncHudChrome(store) {
-    // FX Highlight Effect Toggle (default OFF)
     const fxBtn = $('fx-toggle-btn');
     if (fxBtn) {
       fxBtn.setAttribute('aria-pressed', String(store.highlightEffectsEnabled));
@@ -152,7 +324,6 @@ export class BridgeRenderer {
       if (lbl) lbl.textContent = store.highlightEffectsEnabled ? 'FX ON' : 'FX OFF';
     }
 
-    // Collapsible Lower-Half Tenant Dashboard (smooth CSS flex-basis + opacity glide)
     const shell = $('app-viewport');
     const dashBody = $('tenant-dashboard-body');
     const dashBtn = $('dashboard-collapse-btn');
@@ -163,7 +334,6 @@ export class BridgeRenderer {
     }
     if (dashBtn) dashBtn.setAttribute('aria-expanded', String(!store.dashboardCollapsed));
 
-    // On-Demand Right Utility Blade (smooth slide-in/out via .is-open + inert)
     const blade = $('utility-blade');
     const active = store.activeBlade;
     if (blade) {
@@ -237,7 +407,7 @@ export class BridgeRenderer {
     setDiag('diag-target', targetDisplay);
     setDiag(
       'diag-platform',
-      tm.serverVersion ? `${tm.serverPlatform || 'service'} v${tm.serverVersion}` : (tm.serverPlatform || viewerCfg?.platform || 'service')
+      tm.serverVersion ? `${tm.serverPlatform || 'service'} v${tm.serverVersion}` : tm.serverPlatform || viewerCfg?.platform || 'service'
     );
     setDiag('diag-state', tm.state.toUpperCase());
     setDiag('diag-cursor', `#${tm.lastEventId || store.bridgeSeq}`);
@@ -278,8 +448,7 @@ export class BridgeRenderer {
     const pct = t.streamCount > 0 ? Math.round((t.verifiedChainCount / t.streamCount) * 100) : 100;
     const hotRatio = t.streamCount > 0 ? t.hotStreamCount / t.streamCount : 0;
 
-    // Left Wing: Radial Integrity & Hot Ring + Compact Numeric Telemetry
-    const circumference = 2 * Math.PI * 26; // r=26 -> 163.36
+    const circumference = 2 * Math.PI * 26;
     const verifyArc = $('hud-ring-verify');
     const hotArc = $('hud-ring-hot');
     if (verifyArc) {
@@ -303,10 +472,9 @@ export class BridgeRenderer {
     setT('hud-bytes', formatBytes(t.totalBytes));
     setT('hud-bytes-rate', `${formatBytes(t.bytesPerMinute)}/m`);
     setT('hud-latency', `${t.avgLatencyMs || 0}ms`);
-    setT('hud-topology', `${t.tenantCount}T·${t.groupCount}G·${t.ownerCount}O`);
-    setT('dash-scope-meta', `${t.tenantCount}T · ${t.groupCount}G · ${t.streamCount}S`);
+    setT('hud-topology', `${t.tenantCount}T·${t.groupCount}C·${t.ownerCount}O`);
+    setT('dash-scope-meta', `${t.tenantCount}T · ${t.groupCount}C · ${t.streamCount}S`);
 
-    // Left Wing: Active Harnesses micro-bars
     const hEl = $('hud-harnesses-list');
     const hSig = (t.topHarnesses || []).map((x) => `${x.harness}:${x.count}`).join('|');
     if (hEl && hSig !== this.lastHarnessSig) {
@@ -327,14 +495,21 @@ export class BridgeRenderer {
         : `<div class="hud-muted">—</div>`;
     }
 
-    // Right Wing: Intelligence Glyph Row (pure glyphs + numerals)
+    // Right Wing: Intelligence Glyph Row (including Subtasks & Subprocesses)
     setT('hud-intel-lessons', String(t.lessonsCount));
     setT('hud-intel-directives', String(t.directivesCount));
     setT('hud-intel-crew', String(t.partySessionsCount + (t.categoryTotals.crew || 0)));
+    const tasksText =
+      t.activeTasksCount > 0 ? `${t.activeTasksCount}/${t.totalTasksCount}` : String(t.totalTasksCount || 0);
+    setT('hud-intel-tasks', tasksText);
+    const tasksCell = $('hud-intel-tasks')?.closest('.intel-cell');
+    if (tasksCell) {
+      tasksCell.classList.toggle('is-active-tasks', (t.activeTasksCount || 0) > 0);
+      tasksCell.title = `Subtasks & Subprocesses: ${t.activeTasksCount || 0} active / ${t.totalTasksCount || 0} total (${t.subprocessesCount || 0} subprocesses)`;
+    }
     setT('hud-intel-issues', String(t.openIssuesCount));
     setT('hud-intel-crashes', String(t.crashesCount));
 
-    // Right Wing: Spectral Category Bars
     const catEl = $('hud-category-bars');
     const activeCats = CATEGORY_ORDER.map((c) => ({ cat: c, count: t.categoryTotals[c] || 0 }))
       .filter((x) => x.count > 0)
@@ -359,16 +534,14 @@ export class BridgeRenderer {
         : `<div class="hud-muted">—</div>`;
     }
 
-    // Update Wire badge counter on collapsible bar
     const wireBadge = $('blade-wire-badge');
     if (wireBadge) wireBadge.textContent = String(store.wireFrames.length);
   }
 
-  renderPointOfInterestCallout(view, store, nowMs) {
+  renderPointOfInterestCallout(view, store) {
     const panel = $('hud-poi-panel');
     if (!panel) return;
 
-    // Priority: hovered point > locked point > latest event on focused stream > latest global event
     let target = store.hoveredPoint || store.lockedPoint;
     let mode = store.hoveredPoint ? 'TRACK' : store.lockedPoint ? 'LOCK' : 'TIP';
 
@@ -378,7 +551,8 @@ export class BridgeRenderer {
         : view.visibleStreams;
       let newest = null;
       for (const s of candidates) {
-        const last = s.displayEvents?.[s.displayEvents.length - 1];
+        const list = s.windowEvents || [];
+        const last = list[list.length - 1];
         if (last && (!newest || (last.bridgeSeq || 0) > (newest.event.bridgeSeq || 0))) {
           newest = { repoId: s.repoId, event: last };
         }
@@ -387,22 +561,55 @@ export class BridgeRenderer {
     }
 
     if (!target || !target.event) {
-      if (this.lastPoiSig !== 'empty') {
-        this.lastPoiSig = 'empty';
-        panel.innerHTML = `<div class="poi-empty">Hover or click any point on a stream</div>`;
+      const winLbl = view.timeWindow?.label || 'active window';
+      const emptySig = `empty:${winLbl}`;
+      if (this.lastPoiSig !== emptySig) {
+        this.lastPoiSig = emptySig;
+        panel.innerHTML = `<div class="poi-empty">No events in ${escapeHtml(winLbl)}. Hover any stream point or expand Time Range.</div>`;
       }
       return;
     }
 
     const ev = target.event;
     const stream = store.streamsById.get(target.repoId);
-    const sig = `${mode}:${target.repoId}:${ev.bridgeSeq}:${ev.sourceSeq}`;
+    const sig = `${mode}:${target.repoId}:${ev.bridgeSeq}:${ev.sourceSeq}:${ev.taskStream?.id || ''}`;
     if (sig === this.lastPoiSig) return;
     this.lastPoiSig = sig;
 
     const firstPath = ev.affectedPaths?.[0] || '';
     const evSize = ev.totalBytes || ev.payloadBytes || 0;
     const evLat = computeEventLatencyMs(ev);
+
+    // Rich subtask / subprocess lineage callout when present
+    let lineageHtml = '';
+    if (ev.taskStream || ev.agent || ev.command) {
+      const tm = ev.taskStream;
+      const ag = ev.agent;
+      const taskLabel = tm
+        ? `${taskKindShortLabel(tm.kind)} · ${tm.status}${typeof tm.progressPct === 'number' ? ` ${Math.round(tm.progressPct)}%` : ''}`
+        : ag?.kind || 'EXEC';
+      const agentName = ag?.name || tm?.agentName || '';
+      const cmd = tm?.command || ev.command || '';
+      const exitStr =
+        tm?.exitCode !== undefined && tm?.exitCode !== null
+          ? `exit ${tm.exitCode}`
+          : ev.exitCode !== undefined && ev.exitCode !== null
+            ? `exit ${ev.exitCode}`
+            : '';
+      const durStr = formatDurationMs(tm?.durationMs ?? ev.durationMs);
+      lineageHtml = `
+        <div class="poi-lineage mono-stat">
+          <div class="poi-lineage-row">
+            ${svgGlyph(taskKindGlyphName(tm?.kind), 'glyph glyph-2xs')}
+            <span class="poi-lineage-tag">${escapeHtml(taskLabel)}</span>
+            ${agentName ? `<span class="poi-lineage-agent">${escapeHtml(agentName)}</span>` : ''}
+            ${exitStr || durStr ? `<span class="poi-lineage-stat">${escapeHtml([exitStr, durStr].filter(Boolean).join(' · '))}</span>` : ''}
+          </div>
+          ${cmd ? `<code class="poi-lineage-cmd" title="${escapeHtml(cmd)}">${escapeHtml(cmd)}</code>` : ''}
+        </div>
+      `;
+    }
+
     panel.innerHTML = `
       <div class="poi-top">
         <span class="poi-mode poi-mode-${mode.toLowerCase()}">${mode}</span>
@@ -412,6 +619,7 @@ export class BridgeRenderer {
       </div>
       <div class="poi-stream">${escapeHtml(stream?.name || target.repoId)} <span class="poi-sub">· ${escapeHtml(ev.harness)} · <span class="poi-size" title="Event size (upwards green bar)">↑${formatBytes(evSize)}</span> <span class="poi-lat" title="Ingest latency (downwards red bar)">↓${evLat}ms</span></span></div>
       <div class="poi-summary" title="${escapeHtml(ev.summary)}">${escapeHtml(ev.summary)}</div>
+      ${lineageHtml}
       <div class="poi-foot">
         <span class="mono-stat">${escapeHtml(shortHash(ev.sourceHash, 10))}${firstPath ? ` · ${escapeHtml(firstPath)}` : ''}</span>
         <div class="poi-actions">
@@ -421,11 +629,13 @@ export class BridgeRenderer {
       </div>
     `;
 
-    $('poi-inspect-btn')?.addEventListener('click', () => this.actions.onInspectStream(target.repoId));
+    $('poi-inspect-btn')?.addEventListener('click', () =>
+      this.actions.onInspectStream(target.repoId, ev.taskStream?.id || '')
+    );
     $('poi-unlock-btn')?.addEventListener('click', () => this.actions.onUnlockPoint());
   }
 
-  // ---- Lower-Half Collapsible Tenant Dashboard (Minimal Text, More Glyphs, Flat Hairline Matrix) ----
+  // ---- Lower-Half Collapsible Tenant Dashboard + Category Maintenance Glyphs + Subtask Trees ----
 
   reconcileTenantDashboard(view, store, nowMs) {
     const container = $('buckets-container');
@@ -458,16 +668,18 @@ export class BridgeRenderer {
         this.bucketCache.set(bucket.key, bRec);
       }
       const collapsed = store.collapsedBuckets.has(bucket.key);
-      this._patchBucketHeader(bRec, bucket, collapsed);
+      this._patchBucketHeader(bRec, bucket, collapsed, store);
       bRec.el.classList.toggle('is-collapsed', collapsed);
       bRec.refs.bodyWrap.setAttribute('aria-hidden', String(collapsed));
       bRec.refs.bodyWrap.inert = collapsed;
 
-      // Always keep inner DOM synced cleanly so accordion expand/collapse animates smoothly
+      // Render non-clobbering inline category create/edit/archive editor in bucket slot when active
+      this._syncBucketEditorSlot(bRec, bucket, store);
+
       if (view.groupBy === 'tenant' && Array.isArray(bucket.subgroups)) {
-        this._reconcileSubgroups(bRec.refs.body, bucket.subgroups, store, nowMs);
+        this._reconcileSubgroups(bRec.refs.content, bucket.subgroups, store, nowMs);
       } else {
-        this._reconcileFlatBucket(bRec.refs.body, bucket, store, nowMs);
+        this._reconcileFlatBucket(bRec.refs.content, bucket, store, nowMs);
       }
 
       const currentAtIdx = container.children[bIdx];
@@ -485,41 +697,52 @@ export class BridgeRenderer {
       <header class="sector-head">
         <button type="button" class="sector-toggle" aria-expanded="true" data-ref="toggleBtn">
           <span class="sector-chev" data-ref="chev">${svgGlyph('chevronDown', 'glyph glyph-xs')}</span>
+          <span class="sector-kind-glyph" data-ref="kindGlyph" hidden>${svgGlyph('tag', 'glyph glyph-xs')}</span>
           <h2 class="sector-title" data-ref="title"></h2>
         </button>
+        <span class="cat-glyph-actions" data-ref="catActions"></span>
         <div class="sector-roles" data-ref="roles"></div>
         <div class="sector-metrics mono-stat">
           <span class="glyph-stat" title="Streams">${svgGlyph('layers', 'glyph glyph-xs')}<span data-ref="rStreams">0</span></span>
-          <span class="glyph-stat" title="Total events">${svgGlyph('spark', 'glyph glyph-xs')}<span data-ref="rEvents">0</span></span>
+          <span class="glyph-stat" title="Window events">${svgGlyph('spark', 'glyph glyph-xs')}<span data-ref="rEvents">0</span></span>
           <span class="glyph-stat" title="Events per minute">${svgGlyph('bolt', 'glyph glyph-xs')}<span data-ref="rVel">0/m</span></span>
           <span class="glyph-stat" title="Footprint" data-ref="rBytes">0 B</span>
         </div>
       </header>
       <div class="sector-body-wrap" data-ref="bodyWrap" aria-hidden="false">
-        <div class="sector-body-inner" data-ref="body"></div>
+        <div class="sector-body-inner" data-ref="body">
+          <div class="cat-editor-slot" data-ref="editorSlot"></div>
+          <div class="sector-content" data-ref="content"></div>
+        </div>
       </div>
     `;
 
     const refs = {
       toggleBtn: sec.querySelector('[data-ref="toggleBtn"]'),
       chev: sec.querySelector('[data-ref="chev"]'),
+      kindGlyph: sec.querySelector('[data-ref="kindGlyph"]'),
       title: sec.querySelector('[data-ref="title"]'),
+      catActions: sec.querySelector('[data-ref="catActions"]'),
       roles: sec.querySelector('[data-ref="roles"]'),
       rStreams: sec.querySelector('[data-ref="rStreams"]'),
       rEvents: sec.querySelector('[data-ref="rEvents"]'),
       rVel: sec.querySelector('[data-ref="rVel"]'),
       rBytes: sec.querySelector('[data-ref="rBytes"]'),
       bodyWrap: sec.querySelector('[data-ref="bodyWrap"]'),
-      body: sec.querySelector('[data-ref="body"]')
+      body: sec.querySelector('[data-ref="body"]'),
+      editorSlot: sec.querySelector('[data-ref="editorSlot"]'),
+      content: sec.querySelector('[data-ref="content"]')
     };
 
     refs.toggleBtn.addEventListener('click', () => this.actions.onToggleBucketCollapse(bucket.key));
-    return { el: sec, refs, roleSig: '' };
+    return { el: sec, refs, roleSig: '', actionSig: '', editorKey: '' };
   }
 
-  _patchBucketHeader(bRec, bucket, collapsed) {
+  _patchBucketHeader(bRec, bucket, collapsed, store) {
     const r = bucket.rollup;
     bRec.refs.title.textContent = bucket.label;
+    bRec.refs.title.title = bucket.description || bucket.subtitle || bucket.label;
+    bRec.refs.kindGlyph.hidden = bucket.groupBy !== 'group';
     bRec.refs.rStreams.textContent = String(r.streamCount);
     bRec.refs.rEvents.textContent = r.totalEvents.toLocaleString();
     bRec.refs.rVel.textContent = `${r.eventsPerMinute}/m`;
@@ -531,6 +754,252 @@ export class BridgeRenderer {
       bRec.roleSig = roleSig;
       bRec.refs.roles.innerHTML = renderCompactRoleGlyphsHtml(bucket.roles);
     }
+
+    // Category maintenance glyphs on Tenant header (+) or Category/Group header (✎ / 🗑)
+    if (store) {
+      let desiredActionSig = 'none';
+      if (bucket.groupBy === 'tenant' && store.canCreateCategory(bucket.tenantId)) {
+        const isOpen =
+          store.categoryAction?.mode === 'create' && store.categoryAction.tenantId === bucket.tenantId;
+        desiredActionSig = `tenant-add:${bucket.tenantId}:${isOpen}`;
+      } else if (bucket.groupBy === 'group' && store.canManageCategory(bucket.groupId)) {
+        const isEdit =
+          store.categoryAction?.mode === 'edit' && store.categoryAction.groupId === bucket.groupId;
+        const isArch =
+          store.categoryAction?.mode === 'archive' && store.categoryAction.groupId === bucket.groupId;
+        desiredActionSig = `group-ops:${bucket.groupId}:${isEdit}:${isArch}`;
+      }
+
+      if (desiredActionSig !== bRec.actionSig) {
+        bRec.actionSig = desiredActionSig;
+        bRec.refs.catActions.innerHTML = '';
+        if (desiredActionSig.startsWith('tenant-add:')) {
+          const isOpen =
+            store.categoryAction?.mode === 'create' && store.categoryAction.tenantId === bucket.tenantId;
+          const addBtn = document.createElement('button');
+          addBtn.type = 'button';
+          addBtn.className = `icon-btn cat-glyph-btn${isOpen ? ' is-active' : ''}`;
+          addBtn.title = `Add category to ${bucket.label}`;
+          addBtn.setAttribute('aria-label', `Add category to ${bucket.label}`);
+          addBtn.innerHTML = svgGlyph('plus', 'glyph glyph-xs');
+          addBtn.addEventListener('click', (e) => {
+            e.stopPropagation();
+            if (store.collapsedBuckets.has(bucket.key)) {
+              store.toggleBucketCollapse(bucket.key);
+            }
+            store.setCategoryAction({ mode: 'create', tenantId: bucket.tenantId });
+          });
+          bRec.refs.catActions.appendChild(addBtn);
+        } else if (desiredActionSig.startsWith('group-ops:')) {
+          this._appendCategoryGlyphButtons(bRec.refs.catActions, bucket.groupId, bucket.label, bucket.key, store);
+        }
+      }
+    }
+  }
+
+  _appendCategoryGlyphButtons(container, groupId, name, bucketKeyToExpand, store) {
+    const isEdit = store.categoryAction?.mode === 'edit' && store.categoryAction.groupId === groupId;
+    const isArch = store.categoryAction?.mode === 'archive' && store.categoryAction.groupId === groupId;
+
+    const editBtn = document.createElement('button');
+    editBtn.type = 'button';
+    editBtn.className = `icon-btn cat-glyph-btn${isEdit ? ' is-active' : ''}`;
+    editBtn.title = `Rename or edit category "${name}"`;
+    editBtn.setAttribute('aria-label', `Edit category ${name}`);
+    editBtn.innerHTML = svgGlyph('edit', 'glyph glyph-xs');
+    editBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      if (bucketKeyToExpand && store.collapsedBuckets.has(bucketKeyToExpand)) {
+        store.toggleBucketCollapse(bucketKeyToExpand);
+      }
+      store.setCategoryAction({ mode: 'edit', groupId });
+    });
+
+    const archBtn = document.createElement('button');
+    archBtn.type = 'button';
+    archBtn.className = `icon-btn cat-glyph-btn cat-glyph-danger${isArch ? ' is-active' : ''}`;
+    archBtn.title = `Archive category "${name}"`;
+    archBtn.setAttribute('aria-label', `Archive category ${name}`);
+    archBtn.innerHTML = svgGlyph('trash', 'glyph glyph-xs');
+    archBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      if (bucketKeyToExpand && store.collapsedBuckets.has(bucketKeyToExpand)) {
+        store.toggleBucketCollapse(bucketKeyToExpand);
+      }
+      store.setCategoryAction({ mode: 'archive', groupId });
+    });
+
+    container.appendChild(editBtn);
+    container.appendChild(archBtn);
+  }
+
+  _archiveStateKey(groupId, store) {
+    const group = store.groupsById.get(groupId);
+    const activeCount = Array.from(store.streamsById.values()).filter((s) => s.groupId === groupId).length;
+    const siblingIds = group
+      ? store
+          .getSiblingCategories(group.tenantId, groupId)
+          .filter((g) => store.canRegisterInCategory(g.groupId))
+          .map((g) => g.groupId)
+          .join(',')
+      : '';
+    return `archive:${groupId}:${activeCount}:${siblingIds}`;
+  }
+
+  _syncBucketEditorSlot(bRec, bucket, store) {
+    const act = store.categoryAction;
+    let nextKey = '';
+    if (bucket.groupBy === 'tenant' && act?.mode === 'create' && act.tenantId === bucket.tenantId) {
+      nextKey = `create:${bucket.tenantId}`;
+    } else if (bucket.groupBy === 'group' && act?.mode === 'edit' && act.groupId === bucket.groupId) {
+      nextKey = `edit:${bucket.groupId}`;
+    } else if (bucket.groupBy === 'group' && act?.mode === 'archive' && act.groupId === bucket.groupId) {
+      nextKey = this._archiveStateKey(bucket.groupId, store);
+    }
+
+    if (nextKey === bRec.editorKey) return;
+    bRec.editorKey = nextKey;
+    bRec.refs.editorSlot.innerHTML = '';
+
+    if (nextKey.startsWith('create:')) {
+      bRec.refs.editorSlot.appendChild(this._buildCreateCategoryForm(bucket.tenantId, bucket.label, store));
+    } else if (nextKey.startsWith('edit:')) {
+      bRec.refs.editorSlot.appendChild(this._buildEditCategoryForm(bucket.groupId, store));
+    } else if (nextKey.startsWith('archive:')) {
+      bRec.refs.editorSlot.appendChild(this._buildArchiveCategoryBar(bucket.groupId, store));
+    }
+  }
+
+  _buildCreateCategoryForm(tenantId, tenantLabel, store) {
+    const form = document.createElement('form');
+    form.className = 'cat-inline-form';
+    form.innerHTML = `
+      <span class="cat-inline-badge mono-stat">${svgGlyph('tag', 'glyph glyph-xs')}NEW CATEGORY</span>
+      <input name="name" class="text-input text-xs cat-input-name" placeholder="Category name (e.g. Platform Core)" required maxlength="80" autocomplete="off" />
+      <input name="slug" class="text-input text-xs mono-stat cat-input-slug" placeholder="auto-slug" maxlength="64" autocomplete="off" />
+      <input name="description" class="text-input text-xs cat-input-desc" placeholder="Description (optional)" maxlength="160" autocomplete="off" />
+      <div class="cat-inline-btns">
+        <button type="submit" class="icon-btn cat-confirm-btn" title="Create category in ${escapeHtml(tenantLabel)}" aria-label="Confirm create category">${svgGlyph('check', 'glyph glyph-xs')}</button>
+        <button type="button" class="icon-btn cat-cancel-btn" title="Cancel" aria-label="Cancel">${svgGlyph('close', 'glyph glyph-xs')}</button>
+      </div>
+    `;
+    const nameIn = form.querySelector('[name="name"]');
+    const slugIn = form.querySelector('[name="slug"]');
+    let slugTouched = false;
+    slugIn.addEventListener('input', () => {
+      slugTouched = slugIn.value.trim().length > 0;
+    });
+    nameIn.addEventListener('input', () => {
+      if (!slugTouched) slugIn.value = slugifyCategoryName(nameIn.value);
+    });
+    form.querySelector('.cat-cancel-btn').addEventListener('click', () => store.setCategoryAction(null));
+    form.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const name = nameIn.value.trim();
+      const slug = slugifyCategoryName(slugIn.value.trim() || name);
+      const description = form.querySelector('[name="description"]').value.trim();
+      if (!name || slug.length < 2) {
+        store.showCategoryNotice('Category name must produce a slug of at least 2 characters.', true);
+        return;
+      }
+      const btn = form.querySelector('.cat-confirm-btn');
+      btn.disabled = true;
+      const res = await this.actions.onCreateCategory(tenantId, { name, slug, description });
+      btn.disabled = false;
+      if (res?.ok) store.setCategoryAction(null);
+    });
+    queueMicrotask(() => nameIn.focus());
+    return form;
+  }
+
+  _buildEditCategoryForm(groupId, store) {
+    const group = store.groupsById.get(groupId);
+    const form = document.createElement('form');
+    form.className = 'cat-inline-form';
+    form.innerHTML = `
+      <span class="cat-inline-badge mono-stat">${svgGlyph('edit', 'glyph glyph-xs')}EDIT</span>
+      <input name="name" class="text-input text-xs cat-input-name" value="${escapeHtml(group?.name || '')}" placeholder="Category name" required maxlength="80" autocomplete="off" />
+      <input name="description" class="text-input text-xs cat-input-desc" value="${escapeHtml(group?.description || '')}" placeholder="Description (optional)" maxlength="160" autocomplete="off" />
+      <div class="cat-inline-btns">
+        <button type="submit" class="icon-btn cat-confirm-btn" title="Save changes" aria-label="Save category changes">${svgGlyph('check', 'glyph glyph-xs')}</button>
+        <button type="button" class="icon-btn cat-cancel-btn" title="Cancel" aria-label="Cancel">${svgGlyph('close', 'glyph glyph-xs')}</button>
+      </div>
+    `;
+    const nameIn = form.querySelector('[name="name"]');
+    form.querySelector('.cat-cancel-btn').addEventListener('click', () => store.setCategoryAction(null));
+    form.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const name = nameIn.value.trim();
+      const description = form.querySelector('[name="description"]').value.trim();
+      if (!name) return;
+      const btn = form.querySelector('.cat-confirm-btn');
+      btn.disabled = true;
+      const res = await this.actions.onUpdateCategory(groupId, { name, description });
+      btn.disabled = false;
+      if (res?.ok) store.setCategoryAction(null);
+    });
+    queueMicrotask(() => {
+      nameIn.focus();
+      nameIn.select();
+    });
+    return form;
+  }
+
+  _buildArchiveCategoryBar(groupId, store) {
+    const group = store.groupsById.get(groupId);
+    const activeStreams = Array.from(store.streamsById.values()).filter((s) => s.groupId === groupId);
+    const eligibleTargets = group
+      ? store.getSiblingCategories(group.tenantId, groupId).filter((g) => store.canRegisterInCategory(g.groupId))
+      : [];
+
+    const bar = document.createElement('form');
+    bar.className = 'cat-inline-form cat-archive-confirm';
+
+    if (activeStreams.length === 0) {
+      bar.innerHTML = `
+        <span class="cat-inline-badge cat-badge-danger mono-stat">${svgGlyph('trash', 'glyph glyph-xs')}ARCHIVE</span>
+        <span class="cat-confirm-text">Archive empty category <strong>${escapeHtml(group?.name || groupId)}</strong>?</span>
+        <div class="cat-inline-btns">
+          <button type="submit" class="icon-btn cat-confirm-danger" title="Confirm archive" aria-label="Confirm archive category">${svgGlyph('check', 'glyph glyph-xs')}</button>
+          <button type="button" class="icon-btn cat-cancel-btn" title="Cancel" aria-label="Cancel">${svgGlyph('close', 'glyph glyph-xs')}</button>
+        </div>
+      `;
+    } else if (eligibleTargets.length > 0) {
+      const opts = eligibleTargets
+        .map((g) => `<option value="${escapeHtml(g.groupId)}">${escapeHtml(g.name)}</option>`)
+        .join('');
+      bar.innerHTML = `
+        <span class="cat-inline-badge cat-badge-danger mono-stat">${svgGlyph('trash', 'glyph glyph-xs')}ARCHIVE</span>
+        <span class="cat-confirm-text">Move <strong>${activeStreams.length}</strong> stream${activeStreams.length === 1 ? '' : 's'} →</span>
+        <select name="reassignGroupId" class="select-input select-xs">${opts}</select>
+        <span class="cat-confirm-text">&amp; archive</span>
+        <div class="cat-inline-btns">
+          <button type="submit" class="icon-btn cat-confirm-danger" title="Move streams and archive category" aria-label="Confirm move and archive">${svgGlyph('check', 'glyph glyph-xs')}</button>
+          <button type="button" class="icon-btn cat-cancel-btn" title="Cancel" aria-label="Cancel">${svgGlyph('close', 'glyph glyph-xs')}</button>
+        </div>
+      `;
+    } else {
+      bar.innerHTML = `
+        <span class="cat-inline-badge cat-badge-danger mono-stat">${svgGlyph('alert', 'glyph glyph-xs')}BLOCKED</span>
+        <span class="cat-confirm-text">Create another category in this tenant first to reassign ${activeStreams.length} active stream(s).</span>
+        <div class="cat-inline-btns">
+          <button type="button" class="icon-btn cat-cancel-btn" title="Close" aria-label="Close">${svgGlyph('close', 'glyph glyph-xs')}</button>
+        </div>
+      `;
+    }
+
+    bar.querySelector('.cat-cancel-btn')?.addEventListener('click', () => store.setCategoryAction(null));
+    bar.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      if (activeStreams.length > 0 && eligibleTargets.length === 0) return;
+      const targetId = bar.querySelector('[name="reassignGroupId"]')?.value || '';
+      const btn = bar.querySelector('.cat-confirm-danger');
+      if (btn) btn.disabled = true;
+      const res = await this.actions.onArchiveCategory(groupId, targetId);
+      if (btn) btn.disabled = false;
+      if (res?.ok) store.setCategoryAction(null);
+    });
+    return bar;
   }
 
   _reconcileSubgroups(body, subgroups, store, nowMs) {
@@ -551,32 +1020,66 @@ export class BridgeRenderer {
         div.dataset.groupId = sg.groupId;
         div.innerHTML = `
           <div class="group-band-head">
+            <span class="group-tag-glyph">${svgGlyph('tag', 'glyph glyph-2xs')}</span>
             <span class="group-name" data-ref="name"></span>
+            <span class="cat-glyph-actions" data-ref="catActions"></span>
             <div class="group-roles" data-ref="roles"></div>
             <span class="group-stats mono-stat" data-ref="rollup"></span>
           </div>
+          <div class="cat-editor-slot" data-ref="editorSlot"></div>
           <div class="matrix-rows" data-ref="rows"></div>
         `;
         sgRec = {
           el: div,
           refs: {
             name: div.querySelector('[data-ref="name"]'),
+            catActions: div.querySelector('[data-ref="catActions"]'),
             roles: div.querySelector('[data-ref="roles"]'),
             rollup: div.querySelector('[data-ref="rollup"]'),
+            editorSlot: div.querySelector('[data-ref="editorSlot"]'),
             rows: div.querySelector('[data-ref="rows"]')
           },
-          roleSig: ''
+          roleSig: '',
+          actionSig: '',
+          editorKey: ''
         };
         this.subgroupCache.set(sg.groupId, sgRec);
       }
 
       sgRec.refs.name.textContent = sg.name;
+      sgRec.refs.name.title = sg.description || `${sg.name} (${sg.slug})`;
       sgRec.refs.rollup.textContent = `${sg.rollup.totalEvents} · ${sg.rollup.eventsPerMinute}/m · ${formatBytes(sg.rollup.totalBytes)}`;
       const rSig = JSON.stringify(sg.members || {});
       if (rSig !== sgRec.roleSig) {
         sgRec.roleSig = rSig;
         sgRec.refs.roles.innerHTML = renderCompactRoleGlyphsHtml(sg.members);
       }
+
+      // Category edit/archive glyphs on each Category band header
+      const canManage = store.canManageCategory(sg.groupId);
+      const isEdit = store.categoryAction?.mode === 'edit' && store.categoryAction.groupId === sg.groupId;
+      const isArch = store.categoryAction?.mode === 'archive' && store.categoryAction.groupId === sg.groupId;
+      const aSig = canManage ? `${sg.groupId}:${isEdit}:${isArch}` : 'none';
+      if (aSig !== sgRec.actionSig) {
+        sgRec.actionSig = aSig;
+        sgRec.refs.catActions.innerHTML = '';
+        if (canManage) {
+          this._appendCategoryGlyphButtons(sgRec.refs.catActions, sg.groupId, sg.name, null, store);
+        }
+      }
+
+      // Non-clobbering inline category editor inside subgroup band
+      const eKey = isEdit ? `edit:${sg.groupId}` : isArch ? this._archiveStateKey(sg.groupId, store) : '';
+      if (eKey !== sgRec.editorKey) {
+        sgRec.editorKey = eKey;
+        sgRec.refs.editorSlot.innerHTML = '';
+        if (isEdit) {
+          sgRec.refs.editorSlot.appendChild(this._buildEditCategoryForm(sg.groupId, store));
+        } else if (isArch) {
+          sgRec.refs.editorSlot.appendChild(this._buildArchiveCategoryBar(sg.groupId, store));
+        }
+      }
+
       this._reconcileMatrixRows(sgRec.refs.rows, sg.streams, store, nowMs);
       if (body.children[idx] !== sgRec.el) {
         body.insertBefore(sgRec.el, body.children[idx] || null);
@@ -595,7 +1098,7 @@ export class BridgeRenderer {
   _reconcileMatrixRows(listEl, streams, store, nowMs) {
     if (streams.length === 0) {
       if (!listEl.querySelector('.dash-empty-inline')) {
-        listEl.innerHTML = `<div class="dash-empty-inline">—</div>`;
+        listEl.innerHTML = `<div class="dash-empty-inline">No streams in category</div>`;
       }
       return;
     }
@@ -621,40 +1124,46 @@ export class BridgeRenderer {
   }
 
   _createStreamMatrixRow(stream) {
-    const row = document.createElement('div');
-    row.className = 'matrix-row';
-    row.dataset.repoId = stream.repoId;
-    row.innerHTML = `
-      <div class="mcol-id">
-        <span class="beacon-dot" data-ref="beacon"></span>
-        <button type="button" class="stream-link" data-ref="nameBtn"></button>
-        <span class="inline-meta" data-ref="ownerMeta" title="Stream Owner"></span>
-        <span class="inline-meta mono-stat" data-ref="branchMeta" title="Branch"></span>
-        <span class="inline-age mono-stat" data-ref="ageMeta"></span>
-      </div>
+    const wrap = document.createElement('div');
+    wrap.className = 'stream-entry';
+    wrap.dataset.repoId = stream.repoId;
+    wrap.innerHTML = `
+      <div class="matrix-row" data-ref="rowEl">
+        <div class="mcol-id">
+          <span class="beacon-dot" data-ref="beacon"></span>
+          <button type="button" class="stream-link" data-ref="nameBtn"></button>
+          <span class="inline-meta" data-ref="ownerMeta" title="Stream Owner"></span>
+          <span class="inline-meta mono-stat" data-ref="branchMeta" title="Branch"></span>
+          <span class="inline-age mono-stat" data-ref="ageMeta"></span>
+        </div>
 
-      <div class="mcol-pulse">
-        <div class="mini-spark" data-ref="spark"></div>
-        <span class="mono-stat mcol-num" data-ref="velNum"></span>
-      </div>
+        <div class="mcol-pulse">
+          <div class="mini-spark" data-ref="spark"></div>
+          <span class="mono-stat mcol-num" data-ref="velNum"></span>
+        </div>
 
-      <div class="mcol-spec">
-        <div data-ref="usage"></div>
-        <div class="harness-inline mono-stat" data-ref="harnesses"></div>
-      </div>
+        <div class="mcol-spec">
+          <div data-ref="usage"></div>
+          <div class="harness-inline mono-stat" data-ref="harnesses"></div>
+        </div>
 
-      <div class="mcol-intel mono-stat" data-ref="intel"></div>
+        <div class="mcol-intel mono-stat" data-ref="intel"></div>
 
-      <div class="mcol-act">
-        <span class="chain-glyph" data-ref="chainGlyph"></span>
-        <button type="button" class="icon-btn" data-ref="pauseBtn" title="Freeze stream locally (non-blocking)"></button>
-        <button type="button" class="icon-btn" data-ref="focusBtn" title="Lock target on Karen stream canvas">${svgGlyph('target', 'glyph glyph-xs')}</button>
-        <button type="button" class="icon-btn" data-ref="inspectBtn" title="Inspect stream details">${svgGlyph('inspect', 'glyph glyph-xs')}</button>
+        <div class="mcol-act">
+          <span class="chain-glyph" data-ref="chainGlyph"></span>
+          <button type="button" class="icon-btn" data-ref="moveBtn" hidden title="Move stream to another category">${svgGlyph('move', 'glyph glyph-xs')}</button>
+          <button type="button" class="icon-btn" data-ref="pauseBtn" title="Freeze stream locally (non-blocking)"></button>
+          <button type="button" class="icon-btn" data-ref="focusBtn" title="Lock target on Karen stream canvas">${svgGlyph('target', 'glyph glyph-xs')}</button>
+          <button type="button" class="icon-btn" data-ref="inspectBtn" title="Inspect stream details">${svgGlyph('inspect', 'glyph glyph-xs')}</button>
+        </div>
       </div>
+      <div class="row-move-slot" data-ref="moveSlot"></div>
+      <div class="task-tree-wrap" data-ref="taskTree" hidden></div>
     `;
 
-    const q = (k) => row.querySelector(`[data-ref="${k}"]`);
+    const q = (k) => wrap.querySelector(`[data-ref="${k}"]`);
     const refs = {
+      rowEl: q('rowEl'),
       beacon: q('beacon'),
       nameBtn: q('nameBtn'),
       ownerMeta: q('ownerMeta'),
@@ -666,32 +1175,64 @@ export class BridgeRenderer {
       harnesses: q('harnesses'),
       intel: q('intel'),
       chainGlyph: q('chainGlyph'),
+      moveBtn: q('moveBtn'),
       pauseBtn: q('pauseBtn'),
       focusBtn: q('focusBtn'),
-      inspectBtn: q('inspectBtn')
+      inspectBtn: q('inspectBtn'),
+      moveSlot: q('moveSlot'),
+      taskTree: q('taskTree')
     };
 
     refs.nameBtn.addEventListener('click', () => this.actions.onInspectStream(stream.repoId));
     refs.inspectBtn.addEventListener('click', () => this.actions.onInspectStream(stream.repoId));
     refs.pauseBtn.addEventListener('click', () => this.actions.onToggleStreamPause(stream.repoId));
     refs.focusBtn.addEventListener('click', () => this.actions.onFocusStream(stream.repoId));
-    row.addEventListener('mouseenter', () => this.actions.onHoverStream?.(stream.repoId));
-    row.addEventListener('mouseleave', () => this.actions.onHoverStream?.(null));
+    refs.moveBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      this.actions.onOpenMoveStream?.(stream.repoId);
+    });
+    refs.rowEl.addEventListener('mouseenter', () => this.actions.onHoverStream?.(stream.repoId));
+    refs.rowEl.addEventListener('mouseleave', () => this.actions.onHoverStream?.(null));
 
-    return { el: row, refs, lastPulsedSeq: 0, lastSparkSig: '', lastUsageSig: '' };
+    refs.intel.addEventListener('click', (e) => {
+      const btn = e.target.closest('[data-toggle-tasks]');
+      if (!btn) return;
+      e.stopPropagation();
+      this.actions.onToggleStreamTasks?.(stream.repoId, btn.dataset.expanded === 'true');
+    });
+
+    refs.taskTree.addEventListener('click', (e) => {
+      const node = e.target.closest('[data-task-id]');
+      if (!node) return;
+      e.stopPropagation();
+      this.actions.onInspectStream(stream.repoId, node.dataset.taskId || '');
+    });
+
+    return {
+      el: wrap,
+      refs,
+      lastPulsedSeq: 0,
+      lastSparkSig: '',
+      lastUsageSig: '',
+      lastTaskSig: '',
+      moveKey: ''
+    };
   }
 
-  _patchStreamMatrixRow(rec, stream, store, nowMs) {
-    const m = stream.displayMetrics;
-    const status = computeActivityStatus(m.lastActivityAt, nowMs);
+  _patchStreamMatrixRow(rec, rawStream, store, nowMs) {
+    const stream = rawStream.windowMetrics
+      ? rawStream
+      : { ...rawStream, ...store.getStreamWindowSnapshot(rawStream, nowMs) };
+    const m = stream.windowMetrics || stream.displayMetrics;
+    const liveStatus = computeActivityStatus(stream.displayMetrics?.lastActivityAt, nowMs);
     const r = rec.refs;
 
-    rec.el.classList.toggle('is-paused', stream.paused);
-    rec.el.classList.toggle('is-focused', store.focusedRepoId === stream.repoId);
-    rec.el.classList.toggle('is-hovered', store.hoveredRepoId === stream.repoId);
+    r.rowEl.classList.toggle('is-paused', stream.paused);
+    r.rowEl.classList.toggle('is-focused', store.focusedRepoId === stream.repoId);
+    r.rowEl.classList.toggle('is-hovered', store.hoveredRepoId === stream.repoId);
 
-    r.beacon.className = `beacon-dot status-${stream.paused ? 'paused' : status}`;
-    r.beacon.title = stream.paused ? `Paused (+${stream.pausedBuffer.length} buffered)` : status;
+    r.beacon.className = `beacon-dot status-${stream.paused ? 'paused' : liveStatus}`;
+    r.beacon.title = stream.paused ? `Paused (+${stream.pausedBuffer.length} buffered)` : liveStatus;
     r.nameBtn.textContent = stream.name;
     r.nameBtn.title = `${stream.tenantName} / ${stream.groupName} · ${stream.effectiveAuthority?.highestRoleLabel || 'Reader'}`;
 
@@ -700,10 +1241,10 @@ export class BridgeRenderer {
     r.branchMeta.innerHTML = `${svgGlyph('branch', 'glyph glyph-2xs')}${escapeHtml(stream.defaultBranch || 'main')}`;
     r.ageMeta.textContent = stream.paused
       ? `+${stream.pausedBuffer.length}`
-      : formatRelativeTime(m.lastActivityAt, nowMs);
+      : formatRelativeTime(stream.displayMetrics?.lastActivityAt, nowMs);
     r.ageMeta.classList.toggle('is-buffered', stream.paused && stream.pausedBuffer.length > 0);
 
-    // Bi-directional vertical bars: green UP = event size, red DOWN = latency
+    // Bi-directional vertical bars synchronized to active Splunk History window
     const alignedBars = store.getAlignedTelemetryBars(stream, nowMs);
     const sparkSig = alignedBars.map((b) => `${b.sizeBytes}:${b.latencyMs}`).join(',');
     if (sparkSig !== rec.lastSparkSig) {
@@ -711,10 +1252,9 @@ export class BridgeRenderer {
       r.spark.innerHTML = buildBiDirectionalBarSvg(alignedBars, 24);
       r.spark.title = 'Upwards green bars: event size (bytes) · Downwards red bars: ingest latency (ms)';
     }
-    const avgLat = store.getStreamAvgLatencyMs(stream);
+    const avgLat = store.getStreamAvgLatencyMs(stream, nowMs);
     r.velNum.textContent = `${m.eventsPerMinute}/m · ${formatBytes(m.totalBytes)} · ${avgLat}ms`;
 
-    // Category spectrum bar + ultra-compact harness telemetry (no pills!)
     const harnesses = Object.entries(m.harnesses || {})
       .sort((a, b) => b[1].count - a[1].count)
       .slice(0, 3);
@@ -727,13 +1267,21 @@ export class BridgeRenderer {
         : '—';
       r.harnesses.title = harnesses.length
         ? harnesses.map(([h, i]) => `${h}: ${i.count}`).join(' · ')
-        : 'No harness telemetry yet';
+        : 'No harness telemetry in active window';
     }
 
-    // Minimal glyph intelligence counters (no verbose labels, no pills!)
+    // Minimal glyph intelligence counters + interactive Subtasks & Subprocesses toggle glyph
+    const tasks = stream.windowTasks || { flat: [], activeCount: 0, totalCount: 0, subprocessCount: 0 };
+    const tasksExpanded = store.isStreamTasksExpanded(stream.repoId, tasks.activeCount > 0);
     const bestKpi =
       m.officerKpis?.security ?? m.officerKpis?.engineering ?? m.officerKpis?.bridge ?? null;
+    const taskToggleHtml =
+      tasks.totalCount > 0
+        ? `<button type="button" class="ig-btn ig-tasks${tasks.activeCount > 0 ? ' is-running' : ''}${tasksExpanded ? ' is-expanded' : ''}" data-toggle-tasks="1" data-expanded="${tasksExpanded}" title="Toggle ${tasks.totalCount} subtask(s) & subprocess(es) (${tasks.activeCount} active)">${svgGlyph('subtask', 'glyph glyph-2xs')}<span>${tasks.activeCount > 0 ? `${tasks.activeCount}/${tasks.totalCount}` : tasks.totalCount}</span></button>`
+        : '';
+
     const intelHtml = `
+      ${taskToggleHtml}
       <span class="ig" title="Lessons captured (${m.lessonsCount})">${svgGlyph('spark', 'glyph glyph-2xs')}${m.lessonsCount}</span>
       <span class="ig" title="Directives issued (${m.directivesCount})">${svgGlyph('diamond', 'glyph glyph-2xs')}${m.directivesCount}</span>
       <span class="ig${m.openIssuesCount > 0 ? ' ig-warn' : ''}" title="Open issues (${m.openIssuesCount})">${svgGlyph('alert', 'glyph glyph-2xs')}${m.openIssuesCount}</span>
@@ -750,25 +1298,79 @@ export class BridgeRenderer {
     r.chainGlyph.title = chainStatusLabel(m.chainIntegrity);
     r.chainGlyph.innerHTML = svgGlyph(chainOk ? 'shieldCheck' : 'alert', 'glyph glyph-xs');
 
-    // Icon-only actions
+    // Move-category glyph (⇄) gated by RBAC
+    const moveTargets = store.getMoveTargetCategories(stream);
+    const isMoving =
+      store.categoryAction?.mode === 'move-stream' && store.categoryAction.repoId === stream.repoId;
+    r.moveBtn.hidden = moveTargets.length === 0;
+    r.moveBtn.classList.toggle('is-active', isMoving);
+
+    // Non-clobbering inline stream category move strip
+    const nextMoveKey = isMoving ? `move:${stream.repoId}:${moveTargets.map((g) => g.groupId).join(',')}` : '';
+    if (nextMoveKey !== rec.moveKey) {
+      rec.moveKey = nextMoveKey;
+      r.moveSlot.innerHTML = '';
+      if (isMoving && moveTargets.length > 0) {
+        const form = document.createElement('form');
+        form.className = 'cat-inline-form move-cat-bar';
+        const opts = moveTargets
+          .map((g) => `<option value="${escapeHtml(g.groupId)}">${escapeHtml(g.name)}</option>`)
+          .join('');
+        form.innerHTML = `
+          <span class="cat-inline-badge mono-stat">${svgGlyph('move', 'glyph glyph-xs')}MOVE</span>
+          <span class="cat-confirm-text">Move <code>${escapeHtml(stream.name)}</code> to</span>
+          <select name="targetGroupId" class="select-input select-xs">${opts}</select>
+          <div class="cat-inline-btns">
+            <button type="submit" class="icon-btn cat-confirm-btn" title="Move stream" aria-label="Confirm move stream">${svgGlyph('check', 'glyph glyph-xs')}</button>
+            <button type="button" class="icon-btn cat-cancel-btn" title="Cancel" aria-label="Cancel">${svgGlyph('close', 'glyph glyph-xs')}</button>
+          </div>
+        `;
+        form.querySelector('.cat-cancel-btn').addEventListener('click', () => store.setCategoryAction(null));
+        form.addEventListener('submit', async (e) => {
+          e.preventDefault();
+          const targetGroupId = form.querySelector('[name="targetGroupId"]').value;
+          const btn = form.querySelector('.cat-confirm-btn');
+          btn.disabled = true;
+          const res = await this.actions.onMoveStreamCategory(stream.repoId, targetGroupId);
+          btn.disabled = false;
+          if (res?.ok) store.setCategoryAction(null);
+        });
+        r.moveSlot.appendChild(form);
+      }
+    }
+
+    // Subtasks & Subprocesses expandable hairline tree
+    const showTree = tasks.totalCount > 0 && tasksExpanded;
+    r.taskTree.hidden = !showTree;
+    if (showTree) {
+      const taskSig = tasks.flat
+        .map((t) => `${t.id}:${t.status}:${t.progressPct ?? ''}:${t.windowEventCount}:${t.exitCode ?? ''}:${t.durationMs ?? ''}`)
+        .join('|');
+      if (taskSig !== rec.lastTaskSig) {
+        rec.lastTaskSig = taskSig;
+        r.taskTree.innerHTML = formatTaskTreeHtml(tasks);
+      }
+    } else if (rec.lastTaskSig) {
+      rec.lastTaskSig = '';
+      r.taskTree.innerHTML = '';
+    }
+
     r.pauseBtn.innerHTML = svgGlyph(stream.paused ? 'play' : 'pause', 'glyph glyph-xs');
     r.pauseBtn.classList.toggle('is-active', stream.paused);
     r.pauseBtn.title = stream.paused
       ? `Resume stream (${stream.pausedBuffer.length} buffered)`
       : 'Freeze stream locally (non-blocking)';
-
     r.focusBtn.classList.toggle('is-active', store.focusedRepoId === stream.repoId);
 
-    // Highlight arrival pulse ONLY when FX toggle is ON (default OFF!)
     if (
       store.highlightEffectsEnabled &&
       !stream.paused &&
       stream.lastArrivalSeq > rec.lastPulsedSeq &&
       rec.lastPulsedSeq !== 0
     ) {
-      rec.el.classList.remove('pulse-hit');
-      void rec.el.offsetWidth;
-      rec.el.classList.add('pulse-hit');
+      r.rowEl.classList.remove('pulse-hit');
+      void r.rowEl.offsetWidth;
+      r.rowEl.classList.add('pulse-hit');
     }
     rec.lastPulsedSeq = stream.lastArrivalSeq;
   }
@@ -778,7 +1380,7 @@ export class BridgeRenderer {
       const bRec = this.bucketCache.get(bucket.key);
       if (bRec) {
         const collapsed = bRec.el.classList.contains('is-collapsed');
-        this._patchBucketHeader(bRec, bucket, collapsed);
+        this._patchBucketHeader(bRec, bucket, collapsed, null);
       }
       if (Array.isArray(bucket.subgroups)) {
         for (const sg of bucket.subgroups) {
@@ -809,7 +1411,7 @@ export class BridgeRenderer {
     }
   }
 
-  // ---- On-Demand Utility Blade: Live SSE Wire & Live Audit Journal ----
+  // ---- On-Demand Utility Blade: Live SSE Wire & Window-Scoped Audit Journal ----
 
   renderWire(store, fullReset) {
     const pauseBtn = $('wire-pause-btn');
@@ -875,8 +1477,9 @@ export class BridgeRenderer {
   renderAuditJournal(store, fullReset, nowMs) {
     const list = $('audit-event-list');
     const countMeta = $('audit-count-meta');
+    const visibleAudit = store.getWindowAuditEvents(nowMs);
     if (countMeta) {
-      countMeta.textContent = `${store.auditEvents.length} · ${shortHash(store.bridgeHash, 10)}`;
+      countMeta.textContent = `${visibleAudit.length} · ${shortHash(store.bridgeHash, 10)}`;
     }
 
     if (fullReset) {
@@ -884,16 +1487,16 @@ export class BridgeRenderer {
       list.innerHTML = '';
     }
 
-    if (store.auditEvents.length === 0) {
+    if (visibleAudit.length === 0) {
       if (!list.querySelector('.audit-empty')) {
-        list.innerHTML = `<div class="dash-empty audit-empty">Awaiting journal…</div>`;
+        list.innerHTML = `<div class="dash-empty audit-empty">No journal entries in active time range.</div>`;
       }
       return;
     }
     const empty = list.querySelector('.audit-empty');
     if (empty) empty.remove();
 
-    const unseen = store.auditEvents.filter((e) => !this.auditRenderedSeqs.has(e.globalSeq));
+    const unseen = visibleAudit.filter((e) => !this.auditRenderedSeqs.has(e.globalSeq));
     for (let i = unseen.length - 1; i >= 0; i--) {
       const ev = unseen[i];
       this.auditRenderedSeqs.add(ev.globalSeq);
@@ -940,7 +1543,7 @@ export class BridgeRenderer {
       : `ERROR · ${(report.errors || []).join('; ')}`;
   }
 
-  // ---- Non-Blocking Stream Inspector Drawer (Build-Once Shell + Incremental Patching) ----
+  // ---- Non-Blocking Stream Inspector Drawer (Window-Synced + Subtasks & Category Move) ----
 
   syncInspector(store, forceRebuild, nowMs) {
     const backdrop = $('inspector-backdrop');
@@ -1004,7 +1607,11 @@ export class BridgeRenderer {
     body.innerHTML = `
       <div class="inspector-action-bar">
         <span class="mono-stat" data-iref="statusText"></span>
-        <div style="margin-left:auto;display:flex;gap:0.35rem">
+        <div class="inspector-bar-actions">
+          <label class="inspector-move-wrap" data-iref="moveWrap" hidden title="Move stream to another category">
+            ${svgGlyph('move', 'glyph glyph-xs')}
+            <select class="select-input select-xs" data-iref="moveSelect" aria-label="Move stream category"></select>
+          </label>
           <button type="button" class="btn btn-xs btn-ghost" data-iref="pauseBtn">Pause</button>
           <button type="button" class="btn btn-xs btn-ghost" data-iref="focusBtn">Target</button>
         </div>
@@ -1024,9 +1631,17 @@ export class BridgeRenderer {
         <div class="harness-inline mono-stat" data-iref="harnesses"></div>
       </div>
 
+      <div class="inspector-block" data-iref="tasksBlock">
+        <div class="inspector-block-head">
+          <h4>Subtasks &amp; Subprocesses (<span data-iref="tasksCount">0</span>)</h4>
+          <button type="button" class="btn btn-xs btn-ghost" data-iref="clearTaskFilter" hidden>All tasks</button>
+        </div>
+        <div class="inspector-task-tree" data-iref="tasksList"></div>
+      </div>
+
       <div class="inspector-block">
         <div class="inspector-block-head">
-          <h4>Event Tail (<span data-iref="tailCount">0</span>)</h4>
+          <h4>Event Tail (<span data-iref="tailCount">0</span> · <span data-iref="tailWindow">1m</span>)</h4>
           <select class="select-input select-xs" data-iref="catFilter" aria-label="Filter category">${catOptions}</select>
         </div>
         <div class="inspector-tail-list" data-iref="tailList"></div>
@@ -1087,6 +1702,8 @@ export class BridgeRenderer {
     const q = (k) => body.querySelector(`[data-iref="${k}"]`);
     const refs = {
       statusText: q('statusText'),
+      moveWrap: q('moveWrap'),
+      moveSelect: q('moveSelect'),
       pauseBtn: q('pauseBtn'),
       focusBtn: q('focusBtn'),
       totalEvents: q('totalEvents'),
@@ -1098,7 +1715,12 @@ export class BridgeRenderer {
       sparkline: q('sparkline'),
       usageBar: q('usageBar'),
       harnesses: q('harnesses'),
+      tasksBlock: q('tasksBlock'),
+      tasksCount: q('tasksCount'),
+      clearTaskFilter: q('clearTaskFilter'),
+      tasksList: q('tasksList'),
       tailCount: q('tailCount'),
+      tailWindow: q('tailWindow'),
       catFilter: q('catFilter'),
       tailList: q('tailList'),
       roleRoster: q('roleRoster'),
@@ -1110,6 +1732,24 @@ export class BridgeRenderer {
     refs.focusBtn.addEventListener('click', () => this.actions.onFocusStream(stream.repoId));
     refs.catFilter.value = store.inspectorCategoryFilter;
     refs.catFilter.addEventListener('change', (e) => this.actions.onInspectorCategoryChange(e.target.value));
+    refs.clearTaskFilter.addEventListener('click', () => this.actions.onInspectorTaskFilterChange?.(''));
+    refs.tasksList.addEventListener('click', (e) => {
+      const btn = e.target.closest('[data-task-id]');
+      if (!btn) return;
+      this.actions.onInspectorTaskFilterChange?.(btn.dataset.taskId || '');
+    });
+    refs.moveSelect.addEventListener('change', async (e) => {
+      const targetGroupId = e.target.value;
+      const liveStream = store.streamsById.get(stream.repoId);
+      const currentGroupId = liveStream?.groupId || stream.groupId;
+      if (!targetGroupId || targetGroupId === currentGroupId) return;
+      refs.moveSelect.disabled = true;
+      const res = await this.actions.onMoveStreamCategory?.(stream.repoId, targetGroupId);
+      refs.moveSelect.disabled = false;
+      if (!res?.ok) {
+        refs.moveSelect.value = store.streamsById.get(stream.repoId)?.groupId || currentGroupId;
+      }
+    });
 
     const emitForm = body.querySelector('#inspector-emit-form');
     if (emitForm) {
@@ -1171,24 +1811,44 @@ export class BridgeRenderer {
     this.inspectorCache.refs = refs;
     this.inspectorCache.renderedEventKeys.clear();
     this.inspectorCache.lastFilter = store.inspectorCategoryFilter;
+    this.inspectorCache.lastTaskFilter = store.inspectorTaskFilter || '';
+    this.inspectorCache.lastWindowSig = '';
     this.inspectorCache.lastRoleSig = '';
+    this.inspectorCache.lastMoveSig = '';
+    this.inspectorCache.lastTasksSig = '';
   }
 
   _patchInspectorLive(stream, store, nowMs) {
     const refs = this.inspectorCache.refs;
     if (!refs) return;
-    const m = stream.displayMetrics;
-    const status = computeActivityStatus(m.lastActivityAt, nowMs);
+    const snap = store.getStreamWindowSnapshot(stream, nowMs);
+    const m = snap.windowMetrics;
+    const bounds = snap.bounds;
+    const tasks = snap.windowTasks;
+    const status = computeActivityStatus(stream.displayMetrics?.lastActivityAt, nowMs);
 
     $('inspector-breadcrumb').textContent = `${stream.tenantName} / ${stream.groupName} · ${stream.ownerDisplayName}`;
     $('inspector-title').textContent = stream.name;
 
     refs.statusText.textContent = stream.paused
       ? `PAUSED (+${stream.pausedBuffer.length} queued)`
-      : `${status.toUpperCase()} · ${formatRelativeTime(m.lastActivityAt, nowMs)}`;
+      : `${status.toUpperCase()} · ${formatRelativeTime(stream.displayMetrics?.lastActivityAt, nowMs)}`;
     refs.pauseBtn.textContent = stream.paused ? `Resume (+${stream.pausedBuffer.length})` : 'Pause';
     refs.pauseBtn.classList.toggle('is-active', stream.paused);
     refs.focusBtn.classList.toggle('is-active', store.focusedRepoId === stream.repoId);
+
+    // Inline Category mover in Inspector action bar
+    const moveTargets = store.getMoveTargetCategories(stream);
+    refs.moveWrap.hidden = moveTargets.length === 0;
+    const moveSig = `${stream.groupId}|${moveTargets.map((g) => `${g.groupId}:${g.name}`).join(',')}`;
+    if (moveSig !== this.inspectorCache.lastMoveSig) {
+      this.inspectorCache.lastMoveSig = moveSig;
+      refs.moveSelect.innerHTML = [
+        `<option value="${escapeHtml(stream.groupId)}">${escapeHtml(stream.groupName)}</option>`,
+        ...moveTargets.map((g) => `<option value="${escapeHtml(g.groupId)}">→ ${escapeHtml(g.name)}</option>`)
+      ].join('');
+      refs.moveSelect.value = stream.groupId;
+    }
 
     refs.totalEvents.textContent = m.totalEvents.toLocaleString();
     refs.velocity.textContent = `${m.eventsPerMinute}/m`;
@@ -1198,7 +1858,7 @@ export class BridgeRenderer {
     refs.chain.textContent = chainStatusLabel(m.chainIntegrity);
     refs.chain.className = `chain-${m.chainIntegrity}`;
 
-    const alignedBars = store.getAlignedTelemetryBars(stream, nowMs);
+    const alignedBars = store.getAlignedTelemetryBars({ ...stream, windowEvents: snap.windowEvents }, nowMs);
     refs.sparkline.innerHTML = buildBiDirectionalBarSvg(alignedBars, 36);
     refs.usageBar.innerHTML = renderUsageBarHtml(m.eventCountsByCategory);
     const harnesses = Object.entries(m.harnesses || {}).sort((a, b) => b[1].count - a[1].count);
@@ -1212,22 +1872,50 @@ export class BridgeRenderer {
       refs.roleRoster.innerHTML = renderCompactRoleGlyphsHtml(stream.members);
     }
 
+    // Subtasks & Subprocesses tree section inside Inspector
+    const taskFilter = store.inspectorTaskFilter || '';
+    refs.tasksCount.textContent =
+      tasks.activeCount > 0 ? `${tasks.activeCount} active / ${tasks.totalCount}` : String(tasks.totalCount);
+    refs.clearTaskFilter.hidden = !taskFilter;
+    const tasksSig = `${taskFilter}|${tasks.flat.map((t) => `${t.id}:${t.status}:${t.progressPct ?? ''}:${t.windowEventCount}:${t.exitCode ?? ''}`).join(',')}`;
+    if (tasksSig !== this.inspectorCache.lastTasksSig) {
+      this.inspectorCache.lastTasksSig = tasksSig;
+      refs.tasksList.innerHTML =
+        tasks.totalCount > 0
+          ? formatTaskTreeHtml(tasks, taskFilter)
+          : `<div class="muted-note">No subtasks or subprocesses recorded in ${escapeHtml(bounds.label)}.</div>`;
+    }
+
+    // Event Tail synchronized to Splunk time window + category + taskStream filter
     const catFilter = store.inspectorCategoryFilter || 'all';
     if (refs.catFilter.value !== catFilter) refs.catFilter.value = catFilter;
-    if (this.inspectorCache.lastFilter !== catFilter) {
+    refs.tailWindow.textContent = bounds.shortLabel || bounds.label;
+
+    const windowSig = `${bounds.presetId || bounds.token}:${bounds.isLive ? 'L' : bounds.endMs}:${Math.floor(bounds.startMs / 15_000)}`;
+    if (
+      this.inspectorCache.lastFilter !== catFilter ||
+      this.inspectorCache.lastTaskFilter !== taskFilter ||
+      this.inspectorCache.lastWindowSig !== windowSig
+    ) {
       this.inspectorCache.lastFilter = catFilter;
+      this.inspectorCache.lastTaskFilter = taskFilter;
+      this.inspectorCache.lastWindowSig = windowSig;
       this.inspectorCache.renderedEventKeys.clear();
       refs.tailList.innerHTML = '';
     }
 
-    const filtered = (stream.displayEvents || []).filter(
-      (ev) => catFilter === 'all' || ev.category === catFilter
-    );
+    const filtered = snap.windowEvents.filter((ev) => {
+      if (catFilter !== 'all' && ev.category !== catFilter) return false;
+      if (taskFilter && ev.taskStream?.id !== taskFilter && ev.taskStream?.parentTaskStreamId !== taskFilter) {
+        return false;
+      }
+      return true;
+    });
     refs.tailCount.textContent = String(filtered.length);
 
     if (filtered.length === 0) {
       if (!refs.tailList.querySelector('.tail-empty')) {
-        refs.tailList.innerHTML = `<div class="muted-note tail-empty" style="padding:0.75rem">No events.</div>`;
+        refs.tailList.innerHTML = `<div class="muted-note tail-empty" style="padding:0.75rem">No events in ${escapeHtml(bounds.label)}.</div>`;
       }
       return;
     }
@@ -1235,7 +1923,8 @@ export class BridgeRenderer {
     if (empty) empty.remove();
 
     const hadExisting = this.inspectorCache.renderedEventKeys.size > 0;
-    for (const ev of filtered) {
+    const recentSlice = filtered.length > 150 ? filtered.slice(filtered.length - 150) : filtered;
+    for (const ev of recentSlice) {
       const key = `${ev.bridgeSeq}:${ev.sourceSeq}`;
       if (this.inspectorCache.renderedEventKeys.has(key)) continue;
       this.inspectorCache.renderedEventKeys.add(key);
@@ -1254,6 +1943,15 @@ export class BridgeRenderer {
             ${pt.output ? `<div class="prompt-trace-block prompt-trace-output"><div class="prompt-trace-label">Output</div><pre class="prompt-trace-pre">${escapeHtml(pt.output)}</pre></div>` : ''}
           </div>`
         : '';
+      const tm = ev.taskStream;
+      const ag = ev.agent;
+      const cmd = tm?.command || ev.command || '';
+      const pid = tm?.pid || ev.pid;
+      const exitCode = tm?.exitCode !== undefined ? tm.exitCode : ev.exitCode;
+      const dur = formatDurationMs(tm?.durationMs ?? ev.durationMs);
+      const taskChip = tm
+        ? `<span class="tail-task-chip">${escapeHtml(taskKindShortLabel(tm.kind))} · ${escapeHtml(tm.status)}</span>`
+        : '';
 
       det.innerHTML = `
         <summary class="inspector-event-summary">
@@ -1262,18 +1960,27 @@ export class BridgeRenderer {
               <span class="cat-dot cat-${escapeHtml(ev.category || 'workspace')}"></span>
               <span class="wire-type">${escapeHtml(ev.type)}</span>
               ${pt ? '<span class="prompt-trace-pill">PROMPT</span>' : ''}
+              ${taskChip}
             </span>
             <span class="wire-seq">#${ev.sourceSeq} · ${formatBytes(ev.totalBytes)} · ${formatClockTime(ev.ingestedAt)}</span>
           </div>
           <div class="wire-summary">${escapeHtml(ev.summary)}</div>
           <div class="wire-meta">
-            <span>${escapeHtml(ev.harness)} · ${escapeHtml(ev.actor?.id || '?')}</span>
+            <span>${escapeHtml(ev.harness)} · ${escapeHtml(ag?.name || ev.actor?.id || '?')}</span>
             <span class="chain-${escapeHtml(ev.chainStatus)}">${escapeHtml(shortHash(ev.sourceHash, 12))}</span>
           </div>
         </summary>
         <div class="inspector-event-detail">
           <div class="detail-kv"><span>Bridge Seq</span><code>#${ev.bridgeSeq}</code></div>
           <div class="detail-kv"><span>Session</span><code>${escapeHtml(ev.sessionId)}</code></div>
+          ${ag ? `<div class="detail-kv"><span>Agent</span><code>${escapeHtml(`${ag.name} (${ag.kind}${ag.role ? ` · ${ag.role}` : ''}) [${ag.id}]`)}</code></div>` : ''}
+          ${tm ? `<div class="detail-kv"><span>Task Stream</span><code>${escapeHtml(`${tm.title} (${tm.kind}/${tm.phase} · ${tm.status}) [${tm.id}]`)}</code></div>` : ''}
+          ${tm?.parentTaskStreamId ? `<div class="detail-kv"><span>Parent Task</span><code>${escapeHtml(tm.parentTaskStreamId)}</code></div>` : ''}
+          ${typeof tm?.progressPct === 'number' ? `<div class="detail-kv"><span>Progress</span><code>${Math.round(tm.progressPct)}%</code></div>` : ''}
+          ${cmd ? `<div class="detail-kv"><span>Command</span><code>${escapeHtml(cmd)}</code></div>` : ''}
+          ${pid ? `<div class="detail-kv"><span>PID</span><code>${escapeHtml(pid)}</code></div>` : ''}
+          ${exitCode !== undefined && exitCode !== null || dur ? `<div class="detail-kv"><span>Execution</span><code>${escapeHtml([exitCode !== undefined && exitCode !== null ? `exit ${exitCode}` : '', dur].filter(Boolean).join(' · '))}</code></div>` : ''}
+          ${ev.enrichment ? `<div class="detail-kv"><span>SoR Context</span><code>${ev.enrichment.applied ? `Applied (Directives:${ev.enrichment.directivesCount || 0} Lessons:${ev.enrichment.lessonsCount || 0} Decisions:${ev.enrichment.decisionsCount || 0} · ${escapeHtml(shortHash(ev.enrichment.digest, 12))})` : 'Not applied'}</code></div>` : ''}
           <div class="detail-kv"><span>Source Hash</span><code>${escapeHtml(ev.sourceHash)}</code></div>
           <div class="detail-kv"><span>Prev Hash</span><code>${escapeHtml(ev.sourcePrevHash)}</code></div>
           <div class="detail-kv"><span>Chain</span><code class="chain-${escapeHtml(ev.chainStatus)}">${escapeHtml(ev.chainStatus)}</code></div>
@@ -1284,7 +1991,7 @@ export class BridgeRenderer {
       refs.tailList.insertBefore(det, refs.tailList.firstChild);
     }
 
-    while (refs.tailList.children.length > 100) {
+    while (refs.tailList.children.length > 150) {
       const last = refs.tailList.lastElementChild;
       if (last?.dataset.eventKey) this.inspectorCache.renderedEventKeys.delete(last.dataset.eventKey);
       last?.remove();
@@ -1335,8 +2042,8 @@ export class BridgeRenderer {
       return `<option value="${escapeHtml(g.groupId)}">${escapeHtml(tName)} / ${escapeHtml(g.name)}</option>`;
     };
     const allGroupOpts = allActiveGroups.map(fmtG).join('');
-    this._updateSelectIfChanged('cmd-repo-group', `<option value="">Select Group…</option>${allGroupOpts}`);
-    this._updateSelectIfChanged('cmd-role-group', `<option value="">Select Group…</option>${allGroupOpts}`);
+    this._updateSelectIfChanged('cmd-repo-group', `<option value="">Select Category…</option>${allGroupOpts}`);
+    this._updateSelectIfChanged('cmd-role-group', `<option value="">Select Category…</option>${allGroupOpts}`);
 
     const allStreams = Array.from(store.streamsById.values()).sort((a, b) => a.name.localeCompare(b.name));
     const repoOpts = allStreams

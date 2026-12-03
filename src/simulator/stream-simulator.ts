@@ -139,6 +139,154 @@ const TEMPLATES: EventTemplate[] = [
     tags: ['sync', 'github'],
     paths: ['.numberone/sync/ledger.json'],
     buildPayload: (_r, t) => ({ backend: 'github', pushedCount: 3 + (t % 7) })
+  },
+  {
+    type: 'harness.switched',
+    harness: 'claude-code',
+    actorKind: 'ai-agent',
+    summary: (r, t) => `[orchestrator-${r}] Started subagent task stream: Audit & verify ${r} (#${t})`,
+    tags: ['agent', 'task-stream', 'subagent'],
+    paths: ['src/'],
+    buildPayload: (r, t) => {
+      const rootTaskId = `task-${r}-root-${Math.floor(t / 12)}`;
+      return {
+        agent: {
+          id: `agent-${r}-lead`,
+          name: `${r}-lead`,
+          role: 'orchestrator',
+          kind: 'harness',
+          harness: 'claude-code',
+          status: 'running',
+          rootAgentId: `agent-${r}-lead`,
+          taskStreamId: rootTaskId
+        },
+        taskStream: {
+          id: rootTaskId,
+          title: `Orchestrate ${r} verification pipeline`,
+          kind: 'workflow',
+          phase: 'spawn',
+          status: 'running',
+          agentId: `agent-${r}-lead`,
+          agentName: `${r}-lead`,
+          agentRole: 'orchestrator',
+          rootTaskStreamId: rootTaskId,
+          progressPct: 35
+        },
+        enrichment: {
+          applied: true,
+          sourceSeq: t,
+          digest: `sha256-enrich-${String(t).padStart(6, '0')}`,
+          lessonsCount: 4,
+          directivesCount: 2
+        }
+      };
+    }
+  },
+  {
+    type: 'exec.started',
+    harness: 'antigravity',
+    actorKind: 'ai-agent',
+    summary: (r) => `[subagent-sec] Running subtask in ${r}: npm run verify:security`,
+    tags: ['exec', 'agent', 'task-stream', 'subagent'],
+    paths: ['src/domain/rbac.ts'],
+    buildPayload: (r, t) => {
+      const rootTaskId = `task-${r}-root-${Math.floor(t / 12)}`;
+      const childTaskId = `task-${r}-sub-${Math.floor(t / 12)}`;
+      return {
+        command: 'npm run verify:security -- --strict',
+        pid: 14200 + (t % 900),
+        agent: {
+          id: `agent-${r}-sec`,
+          name: 'security-auditor',
+          role: 'security-reviewer',
+          kind: 'subagent',
+          harness: 'antigravity',
+          status: 'running',
+          parentAgentId: `agent-${r}-lead`,
+          rootAgentId: `agent-${r}-lead`,
+          taskStreamId: childTaskId,
+          parentTaskStreamId: rootTaskId,
+          pid: 14200 + (t % 900)
+        },
+        taskStream: {
+          id: childTaskId,
+          title: `Security & RBAC audit (${r})`,
+          kind: 'subagent',
+          phase: 'progress',
+          status: 'running',
+          agentId: `agent-${r}-sec`,
+          agentName: 'security-auditor',
+          agentRole: 'security-reviewer',
+          parentTaskStreamId: rootTaskId,
+          parentAgentId: `agent-${r}-lead`,
+          rootTaskStreamId: rootTaskId,
+          command: 'npm run verify:security -- --strict',
+          pid: 14200 + (t % 900),
+          progressPct: 68,
+          excerpt: 'Scanning RBAC guards and SSE isolation boundaries'
+        },
+        enrichment: {
+          applied: true,
+          sourceSeq: t,
+          digest: `sha256-sub-${String(t).padStart(6, '0')}`,
+          lessonsCount: 4,
+          directivesCount: 2
+        }
+      };
+    }
+  },
+  {
+    type: 'exec.completed',
+    harness: 'cli',
+    actorKind: 'human',
+    summary: (r, t) => `[test-worker] Completed subprocess (${380 + (t % 240)}ms): vitest run ${r}`,
+    tags: ['exec', 'agent', 'task-stream', 'subprocess', 'success'],
+    paths: ['tests/'],
+    buildPayload: (r, t) => {
+      const rootTaskId = `task-${r}-root-${Math.floor(t / 12)}`;
+      const childTaskId = `task-${r}-sub-${Math.floor(t / 12)}`;
+      const procTaskId = `task-${r}-proc-${t % 4}`;
+      const durationMs = 380 + (t % 240);
+      return {
+        command: `npx vitest run --project ${r}`,
+        exitCode: 0,
+        durationMs,
+        pid: 18100 + (t % 900),
+        agent: {
+          id: `subproc-${r}-vitest-${t % 4}`,
+          name: 'vitest-worker',
+          role: 'subprocess',
+          kind: 'subprocess',
+          harness: 'cli',
+          status: 'completed',
+          parentAgentId: `agent-${r}-sec`,
+          rootAgentId: `agent-${r}-lead`,
+          taskStreamId: procTaskId,
+          parentTaskStreamId: childTaskId,
+          pid: 18100 + (t % 900),
+          exitCode: 0
+        },
+        taskStream: {
+          id: procTaskId,
+          title: `Vitest verification (${r})`,
+          kind: 'subprocess',
+          phase: 'complete',
+          status: 'completed',
+          agentId: `subproc-${r}-vitest-${t % 4}`,
+          agentName: 'vitest-worker',
+          agentRole: 'subprocess',
+          parentTaskStreamId: childTaskId,
+          parentAgentId: `agent-${r}-sec`,
+          rootTaskStreamId: rootTaskId,
+          command: `npx vitest run --project ${r}`,
+          pid: 18100 + (t % 900),
+          durationMs,
+          exitCode: 0,
+          progressPct: 100,
+          excerpt: 'All test suites passed with zero regressions'
+        }
+      };
+    }
   }
 ];
 
@@ -290,6 +438,157 @@ export class BridgeStreamSimulator {
     for (const r of initialRepos) {
       await this.emitBurstForRepo(r.repoId, r.name, 4);
     }
+
+    // Seed a deterministic 3-hop Agent -> Subtask -> Subprocess lineage on numberone
+    const baseMs = Date.now();
+    await this.engine.ingestStreamEvents(SYSTEM_ADMIN, repoN1.repoId, {
+      events: [
+        {
+          timestamp: new Date(baseMs - 140).toISOString(),
+          type: 'harness.switched',
+          harness: 'claude-code',
+          actor: { kind: 'ai-agent', id: 'agent-n1-lead', name: 'n1-lead' },
+          sessionId: 'sim-lineage-n1',
+          correlationId: 'task-n1-root',
+          summary: '[n1-lead] Started root workflow: Release readiness & bridge propagation',
+          tags: ['agent', 'task-stream', 'workflow'],
+          affectedPaths: ['src/'],
+          payload: {
+            agent: {
+              id: 'agent-n1-lead',
+              name: 'n1-lead',
+              role: 'orchestrator',
+              kind: 'harness',
+              harness: 'claude-code',
+              status: 'running',
+              rootAgentId: 'agent-n1-lead',
+              taskStreamId: 'task-n1-root'
+            },
+            taskStream: {
+              id: 'task-n1-root',
+              title: 'Release readiness & bridge propagation',
+              kind: 'workflow',
+              phase: 'progress',
+              status: 'running',
+              agentId: 'agent-n1-lead',
+              agentName: 'n1-lead',
+              agentRole: 'orchestrator',
+              rootTaskStreamId: 'task-n1-root',
+              progressPct: 60
+            },
+            enrichment: {
+              applied: true,
+              sourceSeq: 4,
+              digest: 'sha256-seed-enrichment-0001',
+              lessonsCount: 5,
+              directivesCount: 2
+            }
+          }
+        },
+        {
+          timestamp: new Date(baseMs - 95).toISOString(),
+          type: 'exec.started',
+          harness: 'antigravity',
+          actor: { kind: 'ai-agent', id: 'agent-n1-auditor', name: 'bridge-auditor' },
+          sessionId: 'sim-lineage-n1',
+          correlationId: 'task-n1-sub-audit',
+          summary: '[bridge-auditor] Running subtask: Verify SSE history & RBAC invariants',
+          tags: ['exec', 'agent', 'task-stream', 'subagent'],
+          affectedPaths: ['src/sse/sse-hub.ts'],
+          payload: {
+            command: 'n1 spawn --agent bridge-auditor -- npm run test:security',
+            pid: 24108,
+            agent: {
+              id: 'agent-n1-auditor',
+              name: 'bridge-auditor',
+              role: 'security-specialist',
+              kind: 'subagent',
+              harness: 'antigravity',
+              status: 'running',
+              parentAgentId: 'agent-n1-lead',
+              rootAgentId: 'agent-n1-lead',
+              taskStreamId: 'task-n1-sub-audit',
+              parentTaskStreamId: 'task-n1-root',
+              pid: 24108
+            },
+            taskStream: {
+              id: 'task-n1-sub-audit',
+              title: 'Verify SSE history & RBAC invariants',
+              kind: 'subagent',
+              phase: 'progress',
+              status: 'running',
+              agentId: 'agent-n1-auditor',
+              agentName: 'bridge-auditor',
+              agentRole: 'security-specialist',
+              parentTaskStreamId: 'task-n1-root',
+              parentAgentId: 'agent-n1-lead',
+              rootTaskStreamId: 'task-n1-root',
+              command: 'n1 spawn --agent bridge-auditor -- npm run test:security',
+              pid: 24108,
+              progressPct: 75,
+              excerpt: 'Verifying tenant isolation across historical SSE replay'
+            },
+            enrichment: {
+              applied: true,
+              sourceSeq: 5,
+              digest: 'sha256-seed-enrichment-0002',
+              lessonsCount: 5,
+              directivesCount: 2
+            }
+          }
+        },
+        {
+          timestamp: new Date(baseMs - 45).toISOString(),
+          type: 'exec.completed',
+          harness: 'cli',
+          actor: { kind: 'human', id: 'subproc-vitest', name: 'vitest-runner' },
+          sessionId: 'sim-lineage-n1',
+          correlationId: 'task-n1-proc-vitest',
+          summary: '[vitest-runner] Completed subprocess (412ms): npx vitest run',
+          tags: ['exec', 'agent', 'task-stream', 'subprocess', 'success'],
+          affectedPaths: ['tests/'],
+          payload: {
+            command: 'npx vitest run tests/rbac-and-domain.test.ts',
+            pid: 24144,
+            exitCode: 0,
+            durationMs: 412,
+            agent: {
+              id: 'subproc-vitest',
+              name: 'vitest-runner',
+              role: 'subprocess',
+              kind: 'subprocess',
+              harness: 'cli',
+              status: 'completed',
+              parentAgentId: 'agent-n1-auditor',
+              rootAgentId: 'agent-n1-lead',
+              taskStreamId: 'task-n1-proc-vitest',
+              parentTaskStreamId: 'task-n1-sub-audit',
+              pid: 24144,
+              exitCode: 0
+            },
+            taskStream: {
+              id: 'task-n1-proc-vitest',
+              title: 'Run RBAC & domain unit suite',
+              kind: 'subprocess',
+              phase: 'complete',
+              status: 'completed',
+              agentId: 'subproc-vitest',
+              agentName: 'vitest-runner',
+              agentRole: 'subprocess',
+              parentTaskStreamId: 'task-n1-sub-audit',
+              parentAgentId: 'agent-n1-auditor',
+              rootTaskStreamId: 'task-n1-root',
+              command: 'npx vitest run tests/rbac-and-domain.test.ts',
+              pid: 24144,
+              durationMs: 412,
+              exitCode: 0,
+              progressPct: 100,
+              excerpt: 'Passed 12/12 assertions'
+            }
+          }
+        }
+      ]
+    });
 
     return { seeded: true };
   }

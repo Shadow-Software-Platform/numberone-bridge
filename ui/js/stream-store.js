@@ -1,11 +1,16 @@
 import { CATEGORY_ORDER } from './formatters.js';
+import {
+  DEFAULT_TIME_RANGE,
+  needsHistoryHydration,
+  resolveTimeRange
+} from './time-range.js';
 
 const BUCKET_WINDOW_MS = 10_000;
 const BUCKET_COUNT = 24;
-const MAX_EVENTS_PER_STREAM = 150;
-const MAX_PAUSED_BUFFER = 250;
+const MAX_EVENTS_PER_STREAM = 5_000;
+const MAX_PAUSED_BUFFER = 500;
 const MAX_WIRE_FRAMES = 200;
-const MAX_AUDIT_EVENTS = 120;
+const MAX_AUDIT_EVENTS = 160;
 const MAX_ARRIVAL_RIPPLES = 48;
 
 function createEmptyCategoryCounts() {
@@ -23,6 +28,28 @@ export function computeActivityStatus(lastActivityAt, nowMs = Date.now()) {
   if (ageMs <= 5 * 60_000) return 'active';
   if (ageMs <= 60 * 60_000) return 'idle';
   return 'dormant';
+}
+
+export function computeEventLatencyMs(ev) {
+  if (!ev) return 0;
+  if (typeof ev.latencyMs === 'number' && Number.isFinite(ev.latencyMs)) {
+    return Math.max(0, Math.round(ev.latencyMs));
+  }
+  const ing = Date.parse(ev.ingestedAt || '');
+  const src = Date.parse(ev.sourceTimestamp || '');
+  if (Number.isFinite(ing) && Number.isFinite(src)) {
+    return Math.max(0, Math.min(60_000, Math.round(ing - src)));
+  }
+  return 0;
+}
+
+export function getEventTimestampMs(ev) {
+  if (!ev) return Number.NaN;
+  return Date.parse(ev.ingestedAt || ev.sourceTimestamp || '');
+}
+
+function isTerminalTaskStatus(status) {
+  return status === 'completed' || status === 'failed' || status === 'crashed' || status === 'cancelled';
 }
 
 function alignGrowthSeries(series, nowMs) {
@@ -75,7 +102,278 @@ function mergeGrowthSeries(streams, nowMs) {
   return out;
 }
 
-function computeRollup(streams, nowMs) {
+function mergeEventHistory(existing, incoming) {
+  const byKey = new Map();
+  for (const ev of existing || []) {
+    if (!ev) continue;
+    const key = ev.bridgeSeq ? `b:${ev.bridgeSeq}` : `s:${ev.sourceEventId || ev.sourceSeq}`;
+    byKey.set(key, ev);
+  }
+  for (const ev of incoming || []) {
+    if (!ev) continue;
+    const key = ev.bridgeSeq ? `b:${ev.bridgeSeq}` : `s:${ev.sourceEventId || ev.sourceSeq}`;
+    byKey.set(key, ev);
+  }
+  const list = Array.from(byKey.values());
+  list.sort((a, b) => (a.bridgeSeq || 0) - (b.bridgeSeq || 0) || (a.sourceSeq || 0) - (b.sourceSeq || 0));
+  if (list.length > MAX_EVENTS_PER_STREAM) {
+    return list.slice(list.length - MAX_EVENTS_PER_STREAM);
+  }
+  return list;
+}
+
+function mergeProjectedRecords(existing, incoming) {
+  const map = new Map();
+  for (const rec of existing || []) {
+    if (rec && rec.id) map.set(rec.id, rec);
+  }
+  for (const rec of incoming || []) {
+    if (rec && rec.id) map.set(rec.id, rec);
+  }
+  return Array.from(map.values());
+}
+
+/**
+ * Derives the hierarchical parent -> child -> grandchild Subtask & Subprocess tree
+ * for a stream strictly synchronized to the active History time window.
+ */
+function deriveWindowTasks(stream, windowEvents, bounds) {
+  const byId = new Map();
+
+  // 1. Seed from server-projected taskStreams if active during the window (or currently running in live mode)
+  for (const t of stream.displayTaskStreams || []) {
+    if (!t || !t.id) continue;
+    const updMs = Date.parse(t.updatedAt || t.startedAt || '');
+    const startMs = Date.parse(t.startedAt || t.updatedAt || '');
+    const isRunning = !isTerminalTaskStatus(t.status);
+    const overlapsWindow =
+      bounds.isAllTime ||
+      (Number.isFinite(updMs) && updMs >= bounds.startMs && updMs <= bounds.endMs) ||
+      (Number.isFinite(startMs) && startMs >= bounds.startMs && startMs <= bounds.endMs) ||
+      (bounds.isLive && isRunning);
+    if (overlapsWindow) {
+      byId.set(t.id, { ...t, windowEventCount: 0 });
+    }
+  }
+
+  // 2. Fold every event inside the window that carries taskStream / agent metadata
+  for (const ev of windowEvents) {
+    const tm = ev.taskStream;
+    if (!tm || !tm.id) continue;
+    const existing = byId.get(tm.id);
+    const ts = ev.ingestedAt || ev.sourceTimestamp || '';
+    const terminal = isTerminalTaskStatus(tm.status);
+    byId.set(tm.id, {
+      id: tm.id,
+      title: tm.title || existing?.title || ev.summary || tm.id,
+      kind: tm.kind || existing?.kind || 'subprocess',
+      phase: tm.phase || existing?.phase || 'progress',
+      status: tm.status || existing?.status || 'running',
+      agentId: tm.agentId || ev.agent?.id || existing?.agentId || ev.actor?.id || 'agent',
+      agentName: tm.agentName || ev.agent?.name || existing?.agentName || ev.actor?.name || 'agent',
+      agentRole: tm.agentRole || ev.agent?.role || existing?.agentRole || '',
+      parentTaskStreamId: tm.parentTaskStreamId || ev.agent?.parentTaskStreamId || existing?.parentTaskStreamId || null,
+      parentAgentId: tm.parentAgentId || ev.agent?.parentAgentId || existing?.parentAgentId || null,
+      rootTaskStreamId: tm.rootTaskStreamId || existing?.rootTaskStreamId || tm.id,
+      harness: tm.harness || existing?.harness || ev.harness || 'cli',
+      command: tm.command || ev.command || existing?.command || '',
+      pid: tm.pid || ev.pid || existing?.pid || null,
+      durationMs: tm.durationMs ?? ev.durationMs ?? existing?.durationMs ?? null,
+      exitCode: tm.exitCode !== undefined ? tm.exitCode : ev.exitCode !== undefined ? ev.exitCode : existing?.exitCode,
+      signal: tm.signal !== undefined ? tm.signal : existing?.signal,
+      progressPct:
+        tm.progressPct !== undefined
+          ? tm.progressPct
+          : tm.status === 'completed'
+            ? 100
+            : existing?.progressPct,
+      enrichment: ev.enrichment || existing?.enrichment || null,
+      startedAt: existing?.startedAt && existing.startedAt < ts ? existing.startedAt : ts || existing?.startedAt || '',
+      updatedAt: existing?.updatedAt && existing.updatedAt > ts ? existing.updatedAt : ts || existing?.updatedAt || '',
+      endedAt: terminal ? ts : existing?.endedAt || null,
+      lastSummary: ev.summary || existing?.lastSummary || '',
+      lastExcerpt: tm.excerpt || existing?.lastExcerpt || '',
+      errorSignature: tm.errorSignature || existing?.errorSignature || '',
+      eventCount: existing ? Math.max(existing.eventCount || 0, (existing.windowEventCount || 0) + 1) : 1,
+      windowEventCount: (existing?.windowEventCount || 0) + 1,
+      lastSeq: Math.max(existing?.lastSeq || 0, ev.sourceSeq || 0)
+    });
+  }
+
+  const all = Array.from(byId.values());
+  if (all.length === 0) {
+    return {
+      flat: [],
+      roots: [],
+      activeCount: 0,
+      totalCount: 0,
+      subprocessCount: 0
+    };
+  }
+
+  // Build parent -> child adjacency (safely breaking any malformed cycles)
+  const childrenMap = new Map();
+  const roots = [];
+  for (const t of all) {
+    const pid = t.parentTaskStreamId;
+    if (pid && pid !== t.id && byId.has(pid)) {
+      let arr = childrenMap.get(pid);
+      if (!arr) {
+        arr = [];
+        childrenMap.set(pid, arr);
+      }
+      arr.push(t);
+    } else {
+      roots.push(t);
+    }
+  }
+
+  const sortTasks = (arr) =>
+    arr.sort((a, b) => {
+      const actDiff = Number(isTerminalTaskStatus(a.status)) - Number(isTerminalTaskStatus(b.status));
+      if (actDiff !== 0) return actDiff;
+      return String(b.updatedAt || '').localeCompare(String(a.updatedAt || ''));
+    });
+
+  sortTasks(roots);
+  for (const arr of childrenMap.values()) sortTasks(arr);
+
+  const flat = [];
+  const visited = new Set();
+  const walk = (node, depth, isLast) => {
+    if (visited.has(node.id) || depth > 8) return;
+    visited.add(node.id);
+    const kids = childrenMap.get(node.id) || [];
+    const entry = {
+      ...node,
+      depth,
+      isLastChild: isLast,
+      childCount: kids.length
+    };
+    flat.push(entry);
+    kids.forEach((child, idx) => walk(child, depth + 1, idx === kids.length - 1));
+  };
+  roots.forEach((root, idx) => walk(root, 0, idx === roots.length - 1));
+
+  // Catch any cycle orphans
+  for (const t of all) {
+    if (!visited.has(t.id)) walk(t, 0, true);
+  }
+
+  let activeCount = 0;
+  let subprocessCount = 0;
+  for (const t of flat) {
+    if (!isTerminalTaskStatus(t.status)) activeCount++;
+    if (t.kind === 'subprocess' || t.kind === 'command') subprocessCount++;
+  }
+
+  return {
+    flat,
+    roots,
+    activeCount,
+    totalCount: flat.length,
+    subprocessCount
+  };
+}
+
+/**
+ * Computes window-scoped telemetry for a single stream synchronized to the Splunk time range.
+ */
+function computeStreamWindowMetrics(stream, windowEvents, windowTasks, bounds, historyTruncated) {
+  const base = stream.displayMetrics || {};
+  const categoryCounts = createEmptyCategoryCounts();
+  const harnesses = {};
+  const openIssues = new Set();
+  let totalBytes = 0;
+  let latencySum = 0;
+  let latencyCount = 0;
+  let lessonsCount = 0;
+  let decisionsCount = 0;
+  let directivesCount = 0;
+  let crashesCount = 0;
+  let partySessionsCount = 0;
+  let lastActivityAt = null;
+  let lastSourceSeq = base.lastSourceSeq || 0;
+  let chainIntegrity = windowEvents.length > 0 ? 'verified' : base.chainIntegrity || 'empty';
+
+  for (const ev of windowEvents) {
+    const sz = ev.totalBytes || ev.payloadBytes || 0;
+    totalBytes += sz;
+    const lat = computeEventLatencyMs(ev);
+    if (lat > 0) {
+      latencySum += lat;
+      latencyCount++;
+    }
+    if (ev.category && ev.category in categoryCounts) {
+      categoryCounts[ev.category] += 1;
+    }
+    const h = ev.harness || 'cli';
+    if (!harnesses[h]) harnesses[h] = { count: 0, lastSeenAt: ev.ingestedAt || '' };
+    harnesses[h].count += 1;
+    harnesses[h].lastSeenAt = ev.ingestedAt || harnesses[h].lastSeenAt;
+
+    if (ev.type === 'lesson.captured') lessonsCount += 1;
+    if (ev.type === 'decision.recorded') decisionsCount += 1;
+    if (ev.type === 'directive.issued') directivesCount += 1;
+    if (ev.type === 'exec.crashed') crashesCount += 1;
+    if (ev.type === 'crew.assembled') partySessionsCount += 1;
+    if (ev.type === 'issue.opened' || ev.type === 'issue.reopened') {
+      openIssues.add(ev.sourceEventId || String(ev.bridgeSeq));
+    } else if (ev.type === 'issue.resolved') {
+      openIssues.delete(ev.sourceEventId || String(ev.bridgeSeq));
+    }
+
+    if (ev.chainStatus === 'hash_mismatch') chainIntegrity = 'hash_mismatch';
+    else if (ev.chainStatus === 'gap_detected' && chainIntegrity !== 'hash_mismatch') {
+      chainIntegrity = 'gap_detected';
+    }
+
+    const ts = ev.ingestedAt || ev.sourceTimestamp || null;
+    if (ts && (!lastActivityAt || ts > lastActivityAt)) lastActivityAt = ts;
+    if ((ev.sourceSeq || 0) > lastSourceSeq) lastSourceSeq = ev.sourceSeq;
+  }
+
+  // If viewing All Time and server history was capped, preserve exact cumulative server counts
+  if (bounds.isAllTime && historyTruncated && (base.totalEvents || 0) > windowEvents.length) {
+    return {
+      ...base,
+      avgLatencyMs: latencyCount > 0 ? Math.round(latencySum / latencyCount) : 0,
+      activeTasksCount: Math.max(base.activeTasksCount || 0, windowTasks.activeCount),
+      totalTasksCount: Math.max(base.totalTasksCount || 0, windowTasks.totalCount),
+      subprocessesCount: Math.max(base.subprocessesCount || 0, windowTasks.subprocessCount)
+    };
+  }
+
+  const spanMinutes = Math.max(1 / 60, bounds.spanMs / 60_000);
+  const eventsPerMinute = Math.round((windowEvents.length / spanMinutes) * 100) / 100;
+  const bytesPerMinute = Math.round(totalBytes / spanMinutes);
+
+  return {
+    ...base,
+    totalEvents: windowEvents.length,
+    totalBytes,
+    eventsPerMinute,
+    bytesPerMinute,
+    avgLatencyMs: latencyCount > 0 ? Math.round(latencySum / latencyCount) : 0,
+    eventCountsByCategory: categoryCounts,
+    harnesses,
+    lessonsCount,
+    decisionsCount,
+    directivesCount,
+    openIssuesCount: openIssues.size,
+    crashesCount,
+    partySessionsCount,
+    activeTasksCount: windowTasks.activeCount,
+    totalTasksCount: windowTasks.totalCount,
+    subprocessesCount: windowTasks.subprocessCount,
+    lastSourceSeq,
+    lastActivityAt: lastActivityAt || base.lastActivityAt || null,
+    windowLastActivityAt: lastActivityAt,
+    chainIntegrity
+  };
+}
+
+function computeRollup(viewStreams, nowMs) {
   const categoryTotals = createEmptyCategoryCounts();
   const harnessTotals = new Map();
   let hotStreamCount = 0;
@@ -91,13 +389,16 @@ function computeRollup(streams, nowMs) {
   let openIssuesCount = 0;
   let crashesCount = 0;
   let partySessionsCount = 0;
+  let activeTasksCount = 0;
+  let totalTasksCount = 0;
+  let subprocessesCount = 0;
   let lastActivityAt = null;
   let latencySum = 0;
   let latencyCount = 0;
 
-  for (const s of streams) {
-    const m = s.displayMetrics;
-    const status = computeActivityStatus(m.lastActivityAt, nowMs);
+  for (const s of viewStreams) {
+    const m = s.windowMetrics || s.displayMetrics;
+    const status = computeActivityStatus(s.displayMetrics?.lastActivityAt || m.lastActivityAt, nowMs);
     if (status === 'hot') hotStreamCount++;
     if (status === 'hot' || status === 'active') activeStreamCount++;
     totalEvents += m.totalEvents || 0;
@@ -113,8 +414,12 @@ function computeRollup(streams, nowMs) {
     openIssuesCount += m.openIssuesCount || 0;
     crashesCount += m.crashesCount || 0;
     partySessionsCount += m.partySessionsCount || 0;
+    activeTasksCount += m.activeTasksCount || 0;
+    totalTasksCount += m.totalTasksCount || 0;
+    subprocessesCount += m.subprocessesCount || 0;
 
-    for (const ev of (s.displayEvents || []).slice(-16)) {
+    const evList = s.windowEvents || s.displayEvents || [];
+    for (const ev of evList.slice(-32)) {
       const lat = computeEventLatencyMs(ev);
       if (lat > 0) {
         latencySum += lat;
@@ -139,7 +444,7 @@ function computeRollup(streams, nowMs) {
     .map(([harness, count]) => ({ harness, count }));
 
   return {
-    streamCount: streams.length,
+    streamCount: viewStreams.length,
     hotStreamCount,
     activeStreamCount,
     totalEvents,
@@ -154,50 +459,23 @@ function computeRollup(streams, nowMs) {
     openIssuesCount,
     crashesCount,
     partySessionsCount,
+    activeTasksCount,
+    totalTasksCount,
+    subprocessesCount,
     topHarnesses,
     categoryTotals,
-    growthSeries: mergeGrowthSeries(streams, nowMs),
+    growthSeries: mergeGrowthSeries(viewStreams, nowMs),
     lastActivityAt
   };
 }
 
-export function computeEventLatencyMs(ev) {
-  if (!ev) return 0;
-  if (typeof ev.latencyMs === 'number' && Number.isFinite(ev.latencyMs)) {
-    return Math.max(0, Math.round(ev.latencyMs));
-  }
-  const ing = Date.parse(ev.ingestedAt || '');
-  const src = Date.parse(ev.sourceTimestamp || '');
-  if (Number.isFinite(ing) && Number.isFinite(src)) {
-    return Math.max(0, Math.min(60_000, Math.round(ing - src)));
-  }
-  return 0;
-}
-
-function mergeEventHistory(existing, incoming) {
-  const byKey = new Map();
-  for (const ev of existing || []) {
-    const key = ev.bridgeSeq ? `b:${ev.bridgeSeq}` : `s:${ev.sourceEventId || ev.sourceSeq}`;
-    byKey.set(key, ev);
-  }
-  for (const ev of incoming || []) {
-    if (!ev) continue;
-    const key = ev.bridgeSeq ? `b:${ev.bridgeSeq}` : `s:${ev.sourceEventId || ev.sourceSeq}`;
-    byKey.set(key, ev);
-  }
-  const list = Array.from(byKey.values());
-  list.sort((a, b) => (a.bridgeSeq || 0) - (b.bridgeSeq || 0) || (a.sourceSeq || 0) - (b.sourceSeq || 0));
-  if (list.length > MAX_EVENTS_PER_STREAM) {
-    return list.slice(list.length - MAX_EVENTS_PER_STREAM);
-  }
-  return list;
-}
-
 /**
  * Pure client-side reactive CQRS read model & per-stream demultiplexer.
- * Hydrated and updated 100% by SSE frames, with requestAnimationFrame coalescing
- * and Karen HUD stage state (point-of-interest lock, arrival FX toggle default OFF,
- * collapsible Tenant dashboard).
+ *
+ * Hydrated and updated 100% by SSE frames (`snapshot`, `history.batch`, `history.complete`,
+ * `stream.growth`, `topology.changed`), with Splunk-style time range filtering (defaulting to
+ * Last 1 minute up to Beginning of time), glyph-based Category maintenance state, and full
+ * multi-hop Subtask & Subprocess lineage trees.
  */
 export class BridgeStreamStore {
   constructor(onFlush) {
@@ -212,6 +490,31 @@ export class BridgeStreamStore {
     this.lockedPoint = null; // { repoId, event }
     this.activeBlade = null; // null | 'wire' | 'governance' | 'audit'
     this.arrivalRipples = [];
+
+    // Splunk-like History time interval state (default: Last 1 minute rolling real-time)
+    this.timeRange = { ...DEFAULT_TIME_RANGE };
+    this.journalBounds = {
+      earliestEventAt: null,
+      latestEventAt: null,
+      totalStreamEvents: 0
+    };
+    this.historyStatus = {
+      loading: false,
+      hydratedSinceMs: null,
+      hydratedUntilMs: null,
+      deliveredCount: 0,
+      totalMatched: 0,
+      truncated: false
+    };
+
+    // Category maintenance inline glyph editor state & feedback toast
+    this.categoryAction = null; // null | { mode: 'create', tenantId } | { mode: 'edit', groupId } | { mode: 'archive', groupId } | { mode: 'move-stream', repoId }
+    this.categoryNotice = null; // null | { message, isError, id }
+    this._noticeTimer = null;
+
+    // Subtasks & Subprocesses expansion state (repoIds explicitly toggled in dashboard)
+    this.expandedTaskRepos = new Set();
+    this.collapsedTaskRepos = new Set();
 
     // View & filter preferences (100% client-side, 0ms latency, zero SSE reconnects)
     this.groupBy = 'tenant'; // 'tenant' | 'group' | 'owner'
@@ -251,6 +554,7 @@ export class BridgeStreamStore {
     // Active inspector state
     this.selectedRepoId = null;
     this.inspectorCategoryFilter = 'all';
+    this.inspectorTaskFilter = '';
 
     // Render scheduling & client performance metrics
     this.lastFrameRenderMs = 0;
@@ -263,6 +567,8 @@ export class BridgeStreamStore {
     return {
       telemetry: false,
       hudChrome: false,
+      timeRange: false,
+      categoryNotice: false,
       poi: false,
       structure: false,
       rollups: false,
@@ -287,6 +593,8 @@ export class BridgeStreamStore {
       if (!this.hydrated) return;
       this._dirty.clock = true;
       this._dirty.transport = true;
+      this._dirty.telemetry = true;
+      this._dirty.rollups = true;
       this.scheduleFlush();
     }, 1000);
   }
@@ -295,6 +603,10 @@ export class BridgeStreamStore {
     if (this._clockTimer) {
       clearInterval(this._clockTimer);
       this._clockTimer = null;
+    }
+    if (this._noticeTimer) {
+      clearTimeout(this._noticeTimer);
+      this._noticeTimer = null;
     }
     if (this._rafId !== null) {
       if (typeof cancelAnimationFrame === 'function') {
@@ -340,14 +652,26 @@ export class BridgeStreamStore {
     this.auditEvents = [];
     this.arrivalRipples = [];
     this.selectedRepoId = null;
+    this.inspectorTaskFilter = '';
     this.focusedRepoId = null;
     this.hoveredPoint = null;
     this.lockedPoint = null;
+    this.categoryAction = null;
     this.tenantFilter = '';
     this.groupFilter = '';
+    this.journalBounds = { earliestEventAt: null, latestEventAt: null, totalStreamEvents: 0 };
+    this.historyStatus = {
+      loading: false,
+      hydratedSinceMs: null,
+      hydratedUntilMs: null,
+      deliveredCount: 0,
+      totalMatched: 0,
+      truncated: false
+    };
 
     this._dirty.structure = true;
     this._dirty.telemetry = true;
+    this._dirty.timeRange = true;
     this._dirty.poi = true;
     this._dirty.wire = true;
     this._dirty.wireFullReset = true;
@@ -359,12 +683,175 @@ export class BridgeStreamStore {
     this.scheduleFlush();
   }
 
+  // ---- Splunk-like History Time Range API ----
+
+  getEffectiveJournalBounds() {
+    let earliest = this.journalBounds.earliestEventAt;
+    let latest = this.journalBounds.latestEventAt;
+    let total = this.journalBounds.totalStreamEvents || 0;
+
+    if (!earliest) {
+      for (const s of this.streamsById.values()) {
+        const first = s.displayMetrics?.firstActivityAt || s.displayEvents?.[0]?.ingestedAt || null;
+        if (first && (!earliest || first < earliest)) earliest = first;
+        const last = s.displayMetrics?.lastActivityAt || null;
+        if (last && (!latest || last > latest)) latest = last;
+      }
+    }
+    return { earliestEventAt: earliest, latestEventAt: latest, totalStreamEvents: total };
+  }
+
+  getTimeWindowBounds(nowMs = Date.now()) {
+    return resolveTimeRange(this.timeRange, nowMs, this.getEffectiveJournalBounds());
+  }
+
+  getHistoryQueryForCurrentRange(nowMs = Date.now()) {
+    const bounds = this.getTimeWindowBounds(nowMs);
+    return {
+      mode: 'window',
+      sinceMs: bounds.querySinceMs,
+      untilMs: bounds.queryUntilMs,
+      maxHistoryEvents: bounds.isAllTime ? 10_000 : 5_000
+    };
+  }
+
+  setTimeRange(spec, nowMs = Date.now()) {
+    this.timeRange = spec ? { ...spec } : { ...DEFAULT_TIME_RANGE };
+    const bounds = this.getTimeWindowBounds(nowMs);
+    const needsFetch = needsHistoryHydration(bounds, this.historyStatus);
+    if (needsFetch) {
+      this.historyStatus.loading = true;
+    }
+
+    this._dirty.timeRange = true;
+    this._dirty.telemetry = true;
+    this._dirty.structure = true;
+    this._dirty.rollups = true;
+    this._dirty.poi = true;
+    this._dirty.audit = true;
+    this._dirty.auditFullReset = true;
+    if (this.selectedRepoId) {
+      this._dirty.inspector = true;
+    }
+    this.scheduleFlush();
+
+    return {
+      bounds,
+      needsFetch,
+      historyQuery: {
+        mode: 'window',
+        sinceMs: bounds.querySinceMs,
+        untilMs: bounds.queryUntilMs,
+        maxHistoryEvents: bounds.isAllTime ? 10_000 : 5_000
+      }
+    };
+  }
+
+  resetTimeRangeToDefault(nowMs = Date.now()) {
+    return this.setTimeRange({ ...DEFAULT_TIME_RANGE }, nowMs);
+  }
+
+  applyHistoryBatch(payload) {
+    if (!payload || !Array.isArray(payload.events) || payload.events.length === 0) return;
+
+    const byRepo = new Map();
+    for (const ev of payload.events) {
+      if (!ev || !ev.repoId) continue;
+      let list = byRepo.get(ev.repoId);
+      if (!list) {
+        list = [];
+        byRepo.set(ev.repoId, list);
+      }
+      list.push(ev);
+    }
+
+    for (const [repoId, incoming] of byRepo.entries()) {
+      const stream = this.streamsById.get(repoId);
+      if (!stream) continue;
+      stream.liveEvents = mergeEventHistory(stream.liveEvents, incoming);
+      if (!stream.paused) {
+        stream.displayEvents = stream.liveEvents;
+      }
+      this._dirty.dirtyRepoIds.add(repoId);
+    }
+
+    this.historyStatus.deliveredCount += payload.events.length;
+    this._dirty.telemetry = true;
+    this._dirty.rollups = true;
+    this._dirty.structure = true;
+    this._dirty.timeRange = true;
+    if (this.selectedRepoId && byRepo.has(this.selectedRepoId)) {
+      this._dirty.inspector = true;
+    }
+    this.scheduleFlush();
+  }
+
+  applyHistoryComplete(payload) {
+    if (!payload) return;
+    const prevSince = this.historyStatus.hydratedSinceMs;
+    const nextSince =
+      typeof payload.sinceMs === 'number' && Number.isFinite(payload.sinceMs) ? payload.sinceMs : 0;
+    const nextUntil =
+      typeof payload.untilMs === 'number' && Number.isFinite(payload.untilMs) ? payload.untilMs : null;
+
+    this.historyStatus = {
+      loading: false,
+      hydratedSinceMs: prevSince === null ? nextSince : Math.min(prevSince, nextSince),
+      hydratedUntilMs:
+        nextUntil === null || this.historyStatus.hydratedUntilMs === null
+          ? nextUntil === null
+            ? null
+            : nextUntil
+          : Math.max(this.historyStatus.hydratedUntilMs, nextUntil),
+      deliveredCount: payload.deliveredCount ?? this.historyStatus.deliveredCount,
+      totalMatched: payload.totalMatched ?? 0,
+      truncated: Boolean(payload.truncated)
+    };
+
+    if (payload.journalBounds) {
+      this.journalBounds = {
+        earliestEventAt: payload.journalBounds.earliestEventAt ?? this.journalBounds.earliestEventAt,
+        latestEventAt: payload.journalBounds.latestEventAt ?? this.journalBounds.latestEventAt,
+        totalStreamEvents: payload.journalBounds.totalStreamEvents ?? this.journalBounds.totalStreamEvents
+      };
+    }
+
+    if (Array.isArray(payload.auditEvents) && payload.auditEvents.length > 0) {
+      const bySeq = new Map();
+      for (const ev of this.auditEvents) bySeq.set(ev.globalSeq, ev);
+      for (const ev of payload.auditEvents) bySeq.set(ev.globalSeq, ev);
+      this.auditEvents = Array.from(bySeq.values())
+        .sort((a, b) => b.globalSeq - a.globalSeq)
+        .slice(0, MAX_AUDIT_EVENTS);
+      this._dirty.audit = true;
+      this._dirty.auditFullReset = true;
+    }
+
+    this._dirty.timeRange = true;
+    this._dirty.telemetry = true;
+    this._dirty.structure = true;
+    this._dirty.rollups = true;
+    this._dirty.poi = true;
+    if (this.selectedRepoId) this._dirty.inspector = true;
+    this.scheduleFlush();
+  }
+
+  // ---- SSE Frame Hydration ----
+
   applySnapshot(payload, kind = 'snapshot') {
     if (!payload) return;
     this.hydrated = true;
     this.bridgeSeq = payload.bridgeSeq ?? this.bridgeSeq;
     this.bridgeHash = payload.bridgeHash ?? this.bridgeHash;
     if (payload.actor) this.actor = payload.actor;
+
+    if (payload.journalBounds) {
+      this.journalBounds = {
+        earliestEventAt: payload.journalBounds.earliestEventAt ?? null,
+        latestEventAt: payload.journalBounds.latestEventAt ?? null,
+        totalStreamEvents: payload.journalBounds.totalStreamEvents ?? 0
+      };
+    }
 
     if (payload.server) {
       this.server = {
@@ -401,13 +888,19 @@ export class BridgeStreamStore {
     for (const [repoId, incoming] of incomingStreams.entries()) {
       const prev = this.streamsById.get(repoId);
       const mergedEvents = mergeEventHistory(prev?.liveEvents, incoming.recentEvents);
+      const mergedAgents = mergeProjectedRecords(prev?.liveAgents, incoming.agents);
+      const mergedTasks = mergeProjectedRecords(prev?.liveTaskStreams, incoming.taskStreams);
       const paused = prev ? prev.paused : false;
       nextStreams.set(repoId, {
         ...incoming,
         liveMetrics: incoming.metrics,
         liveEvents: mergedEvents,
+        liveAgents: mergedAgents,
+        liveTaskStreams: mergedTasks,
         displayMetrics: paused && prev ? prev.displayMetrics : incoming.metrics,
         displayEvents: paused && prev ? prev.displayEvents : mergedEvents,
+        displayAgents: paused && prev ? prev.displayAgents : mergedAgents,
+        displayTaskStreams: paused && prev ? prev.displayTaskStreams : mergedTasks,
         paused,
         pausedBuffer: paused && prev ? prev.pausedBuffer : [],
         pinned: prev ? prev.pinned : false,
@@ -419,6 +912,16 @@ export class BridgeStreamStore {
 
     if (this.focusedRepoId && !this.streamsById.has(this.focusedRepoId)) {
       this.focusedRepoId = null;
+    }
+
+    // Clear stale category editor if its target entity was archived/removed
+    if (this.categoryAction) {
+      const act = this.categoryAction;
+      if (act.mode === 'create' && !this.tenantsById.has(act.tenantId)) this.categoryAction = null;
+      if ((act.mode === 'edit' || act.mode === 'archive') && this.groupsById.get(act.groupId)?.status !== 'active') {
+        this.categoryAction = null;
+      }
+      if (act.mode === 'move-stream' && !this.streamsById.has(act.repoId)) this.categoryAction = null;
     }
 
     if (Array.isArray(payload.recentAuditEvents)) {
@@ -463,6 +966,7 @@ export class BridgeStreamStore {
 
     this._dirty.structure = true;
     this._dirty.telemetry = true;
+    this._dirty.timeRange = true;
     this._dirty.rollups = true;
     this._dirty.poi = true;
     this._dirty.selectors = true;
@@ -485,10 +989,20 @@ export class BridgeStreamStore {
     const repoId = payload.repoId;
     const stream = this.streamsById.get(repoId);
 
+    // Keep journalBounds fresh on live arrival
+    const evTs = ev?.ingestedAt || payload.timestamp || new Date().toISOString();
+    if (!this.journalBounds.earliestEventAt || evTs < this.journalBounds.earliestEventAt) {
+      this.journalBounds.earliestEventAt = evTs;
+    }
+    if (!this.journalBounds.latestEventAt || evTs > this.journalBounds.latestEventAt) {
+      this.journalBounds.latestEventAt = evTs;
+    }
+    this.journalBounds.totalStreamEvents = (this.journalBounds.totalStreamEvents || 0) + 1;
+
     this._pushWireFrame({
       id: `growth-${payload.bridgeSeq}-${payload.bridgeEventId || ''}`,
       kind: 'growth',
-      title: ev?.type || 'stream.growth',
+      title: ev?.taskStream ? `${ev.type} · ${ev.taskStream.kind}` : ev?.type || 'stream.growth',
       seq: payload.bridgeSeq,
       summary: ev?.summary || 'Stream updated',
       scope: `${payload.tenantName} / ${payload.groupName} / ${payload.repoName || stream?.name || repoId}`,
@@ -515,6 +1029,12 @@ export class BridgeStreamStore {
 
     if (payload.metrics) stream.liveMetrics = payload.metrics;
     if (ev) stream.liveEvents = mergeEventHistory(stream.liveEvents, [ev]);
+    if (payload.activeAgent) {
+      stream.liveAgents = mergeProjectedRecords(stream.liveAgents, [payload.activeAgent]);
+    }
+    if (payload.activeTaskStream) {
+      stream.liveTaskStreams = mergeProjectedRecords(stream.liveTaskStreams, [payload.activeTaskStream]);
+    }
 
     if (stream.paused) {
       stream.pausedBuffer.push(payload);
@@ -524,6 +1044,8 @@ export class BridgeStreamStore {
     } else {
       stream.displayMetrics = stream.liveMetrics;
       stream.displayEvents = stream.liveEvents;
+      stream.displayAgents = stream.liveAgents;
+      stream.displayTaskStreams = stream.liveTaskStreams;
       const now = Date.now();
       stream.lastArrivalMs = now;
       stream.lastArrivalSeq = payload.bridgeSeq || 0;
@@ -638,6 +1160,106 @@ export class BridgeStreamStore {
       timestamp: report.verifiedAt || new Date().toISOString(),
       repoId: null
     });
+    this.scheduleFlush();
+  }
+
+  // ---- RBAC Capability Helpers for Category Maintenance Glyphs ----
+
+  canCreateCategory(tenantId) {
+    if (!this.actor) return false;
+    const tenant = this.tenantsById.get(tenantId);
+    if (!tenant || tenant.status !== 'active') return false;
+    if (this.actor.isSystemAdmin) return true;
+    return tenant.ownerId === this.actor.principalId || tenant.members?.[this.actor.principalId] === 'owner';
+  }
+
+  canManageCategory(groupId) {
+    if (!this.actor) return false;
+    const group = this.groupsById.get(groupId);
+    if (!group || group.status !== 'active') return false;
+    if (this.canCreateCategory(group.tenantId)) return true;
+    return group.members?.[this.actor.principalId] === 'group_owner';
+  }
+
+  canRegisterInCategory(groupId) {
+    if (!this.actor) return false;
+    const group = this.groupsById.get(groupId);
+    if (!group || group.status !== 'active') return false;
+    if (this.canCreateCategory(group.tenantId)) return true;
+    const role = group.members?.[this.actor.principalId];
+    return role === 'group_owner' || role === 'collaborator';
+  }
+
+  getOwnedTenants() {
+    return Array.from(this.tenantsById.values())
+      .filter((t) => t.status === 'active' && this.canCreateCategory(t.tenantId))
+      .sort((a, b) => a.name.localeCompare(b.name));
+  }
+
+  getSiblingCategories(tenantId, excludeGroupId = null) {
+    return Array.from(this.groupsById.values())
+      .filter((g) => g.status === 'active' && g.tenantId === tenantId && g.groupId !== excludeGroupId)
+      .sort((a, b) => a.name.localeCompare(b.name));
+  }
+
+  getMoveTargetCategories(stream) {
+    if (!stream || !stream.effectiveAuthority?.canManageRepo) return [];
+    return this.getSiblingCategories(stream.tenantId, stream.groupId).filter((g) =>
+      this.canRegisterInCategory(g.groupId)
+    );
+  }
+
+  setCategoryAction(action) {
+    const same =
+      action &&
+      this.categoryAction &&
+      action.mode === this.categoryAction.mode &&
+      action.tenantId === this.categoryAction.tenantId &&
+      action.groupId === this.categoryAction.groupId &&
+      action.repoId === this.categoryAction.repoId;
+    this.categoryAction = same ? null : action || null;
+    if (this.categoryAction && this.dashboardCollapsed) {
+      this.dashboardCollapsed = false;
+      this._dirty.hudChrome = true;
+    }
+    this._dirty.structure = true;
+    this.scheduleFlush();
+  }
+
+  showCategoryNotice(message, isError = false) {
+    if (this._noticeTimer) {
+      clearTimeout(this._noticeTimer);
+      this._noticeTimer = null;
+    }
+    this.categoryNotice = { message, isError, id: Date.now() };
+    this._dirty.categoryNotice = true;
+    this.scheduleFlush();
+    this._noticeTimer = setTimeout(() => {
+      this._noticeTimer = null;
+      this.categoryNotice = null;
+      this._dirty.categoryNotice = true;
+      this.scheduleFlush();
+    }, isError ? 5500 : 3200);
+  }
+
+  // ---- Subtasks & Subprocesses UI Expansion ----
+
+  isStreamTasksExpanded(repoId, hasActiveTasks = false) {
+    if (this.expandedTaskRepos.has(repoId)) return true;
+    if (this.collapsedTaskRepos.has(repoId)) return false;
+    return Boolean(hasActiveTasks);
+  }
+
+  toggleStreamTasksExpanded(repoId, currentlyExpanded) {
+    if (currentlyExpanded) {
+      this.expandedTaskRepos.delete(repoId);
+      this.collapsedTaskRepos.add(repoId);
+    } else {
+      this.collapsedTaskRepos.delete(repoId);
+      this.expandedTaskRepos.add(repoId);
+    }
+    this._dirty.dirtyRepoIds.add(repoId);
+    this._dirty.structure = true;
     this.scheduleFlush();
   }
 
@@ -783,6 +1405,8 @@ export class BridgeStreamStore {
     if (!stream.paused) {
       stream.displayMetrics = stream.liveMetrics;
       stream.displayEvents = stream.liveEvents;
+      stream.displayAgents = stream.liveAgents;
+      stream.displayTaskStreams = stream.liveTaskStreams;
       stream.pausedBuffer = [];
       stream.lastArrivalMs = Date.now();
     }
@@ -800,9 +1424,10 @@ export class BridgeStreamStore {
     this.setFocusedRepo(stream.pinned ? repoId : null);
   }
 
-  selectStream(repoId) {
+  selectStream(repoId, taskStreamId = '') {
     this.selectedRepoId = repoId;
     this.inspectorCategoryFilter = 'all';
+    this.inspectorTaskFilter = taskStreamId || '';
     this._dirty.inspector = true;
     this._dirty.inspectorRebuild = true;
     this.scheduleFlush();
@@ -810,6 +1435,7 @@ export class BridgeStreamStore {
 
   closeInspector() {
     this.selectedRepoId = null;
+    this.inspectorTaskFilter = '';
     this._dirty.inspector = true;
     this._dirty.inspectorRebuild = true;
     this.scheduleFlush();
@@ -817,6 +1443,12 @@ export class BridgeStreamStore {
 
   setInspectorCategoryFilter(category) {
     this.inspectorCategoryFilter = category || 'all';
+    this._dirty.inspector = true;
+    this.scheduleFlush();
+  }
+
+  setInspectorTaskFilter(taskStreamId) {
+    this.inspectorTaskFilter = this.inspectorTaskFilter === taskStreamId ? '' : taskStreamId || '';
     this._dirty.inspector = true;
     this.scheduleFlush();
   }
@@ -883,20 +1515,22 @@ export class BridgeStreamStore {
     if (this.sortBy === 'velocity') {
       list.sort(
         (a, b) =>
-          (b.displayMetrics.eventsPerMinute || 0) - (a.displayMetrics.eventsPerMinute || 0) ||
+          ((b.windowMetrics?.eventsPerMinute ?? b.displayMetrics.eventsPerMinute) || 0) -
+            ((a.windowMetrics?.eventsPerMinute ?? a.displayMetrics.eventsPerMinute) || 0) ||
           a.name.localeCompare(b.name)
       );
     } else if (this.sortBy === 'recent') {
       list.sort((a, b) => {
-        const ta = a.displayMetrics.lastActivityAt || '';
-        const tb = b.displayMetrics.lastActivityAt || '';
+        const ta = a.windowMetrics?.lastActivityAt || a.displayMetrics.lastActivityAt || '';
+        const tb = b.windowMetrics?.lastActivityAt || b.displayMetrics.lastActivityAt || '';
         if (ta !== tb) return tb.localeCompare(ta);
         return a.name.localeCompare(b.name);
       });
     } else if (this.sortBy === 'events') {
       list.sort(
         (a, b) =>
-          (b.displayMetrics.totalEvents || 0) - (a.displayMetrics.totalEvents || 0) ||
+          ((b.windowMetrics?.totalEvents ?? b.displayMetrics.totalEvents) || 0) -
+            ((a.windowMetrics?.totalEvents ?? a.displayMetrics.totalEvents) || 0) ||
           a.name.localeCompare(b.name)
       );
     } else {
@@ -905,7 +1539,28 @@ export class BridgeStreamStore {
     return list;
   }
 
+  getStreamWindowSnapshot(stream, nowMs = Date.now()) {
+    const bounds = this.getTimeWindowBounds(nowMs);
+    const events = stream?.displayEvents || [];
+    const windowEvents = bounds.isAllTime && bounds.isLive
+      ? events
+      : events.filter((ev) => {
+          const ts = getEventTimestampMs(ev);
+          return Number.isFinite(ts) && ts >= bounds.startMs && ts <= bounds.endMs;
+        });
+    const windowTasks = deriveWindowTasks(stream, windowEvents, bounds);
+    const windowMetrics = computeStreamWindowMetrics(
+      stream,
+      windowEvents,
+      windowTasks,
+      bounds,
+      this.historyStatus.truncated
+    );
+    return { bounds, windowEvents, windowTasks, windowMetrics };
+  }
+
   computeView(nowMs = Date.now()) {
+    const bounds = this.getTimeWindowBounds(nowMs);
     const needle = this.search.trim().toLowerCase();
     const visibleStreams = [];
 
@@ -918,15 +1573,37 @@ export class BridgeStreamStore {
       if (this.statusFilter === 'active' && status !== 'hot' && status !== 'active') continue;
       if (this.statusFilter === 'idle' && status !== 'idle' && status !== 'dormant') continue;
 
+      const windowEvents =
+        bounds.isAllTime && bounds.isLive
+          ? stream.displayEvents || []
+          : (stream.displayEvents || []).filter((ev) => {
+              const ts = getEventTimestampMs(ev);
+              return Number.isFinite(ts) && ts >= bounds.startMs && ts <= bounds.endMs;
+            });
+      const windowTasks = deriveWindowTasks(stream, windowEvents, bounds);
+      const windowMetrics = computeStreamWindowMetrics(
+        stream,
+        windowEvents,
+        windowTasks,
+        bounds,
+        this.historyStatus.truncated
+      );
+
       if (needle) {
-        const harnesses = Object.keys(stream.displayMetrics.harnesses || {}).join(' ');
-        const latestSummary = stream.displayEvents[stream.displayEvents.length - 1]?.summary || '';
+        const harnesses = Object.keys(windowMetrics.harnesses || {}).join(' ');
+        const latestSummary = windowEvents[windowEvents.length - 1]?.summary || '';
+        const taskText = windowTasks.flat.map((t) => `${t.title} ${t.agentName} ${t.command || ''}`).join(' ');
         const hay =
-          `${stream.name} ${stream.slug} ${stream.tenantName} ${stream.groupName} ${stream.ownerDisplayName} ${stream.ownerId} ${(stream.tags || []).join(' ')} ${harnesses} ${latestSummary}`.toLowerCase();
+          `${stream.name} ${stream.slug} ${stream.tenantName} ${stream.groupName} ${stream.ownerDisplayName} ${stream.ownerId} ${(stream.tags || []).join(' ')} ${harnesses} ${latestSummary} ${taskText}`.toLowerCase();
         if (!hay.includes(needle)) continue;
       }
 
-      visibleStreams.push(stream);
+      visibleStreams.push({
+        ...stream,
+        windowEvents,
+        windowTasks,
+        windowMetrics
+      });
     }
 
     const sortedVisible = this._sortStreams(visibleStreams);
@@ -975,8 +1652,10 @@ export class BridgeStreamStore {
             const gStreams = tenantStreams.filter((s) => s.groupId === gid);
             return {
               groupId: gid,
+              tenantId,
               name: g?.name || gStreams[0]?.groupName || gid,
               slug: g?.slug || gStreams[0]?.groupSlug || gid,
+              description: g?.description || '',
               members: g?.members || {},
               rollup: computeRollup(gStreams, nowMs),
               streams: gStreams
@@ -1023,6 +1702,8 @@ export class BridgeStreamStore {
           groupBy: 'group',
           label: g?.name || gStreams[0]?.groupName || gid,
           subtitle: `${tenant?.name || gStreams[0]?.tenantName || g?.tenantId || ''} / ${g?.slug || gid}`,
+          description: g?.description || '',
+          slug: g?.slug || gid,
           tenantId: g?.tenantId,
           groupId: gid,
           roles: g?.members || {},
@@ -1056,6 +1737,7 @@ export class BridgeStreamStore {
       bridgeSeq: this.bridgeSeq,
       bridgeHash: this.bridgeHash,
       groupBy: this.groupBy,
+      timeWindow: bounds,
       visibleStreams: sortedVisible,
       totals: {
         ...overallRollup,
@@ -1072,27 +1754,29 @@ export class BridgeStreamStore {
   }
 
   /**
-   * Returns 12 rolling 15-second buckets of upwards size (bytes) and downwards latency (ms)
-   * computed directly from SSE-hydrated stream events (with growthSeries bytes fallback).
+   * Returns 12 evenly spaced time buckets across the active Splunk History window
+   * (`[bounds.startMs, bounds.endMs]`) with upwards size (bytes) and downwards latency (ms).
    */
   getAlignedTelemetryBars(stream, nowMs = Date.now()) {
-    const bucketMs = 15_000;
+    const bounds = this.getTimeWindowBounds(nowMs);
     const count = 12;
-    const endBucket = Math.floor(nowMs / bucketMs) * bucketMs;
-    const startBucket = endBucket - (count - 1) * bucketMs;
+    const spanMs = Math.max(12_000, bounds.endMs - bounds.startMs);
+    const bucketMs = spanMs / count;
+    const startMs = bounds.startMs;
+
     const buckets = Array.from({ length: count }, (_, idx) => ({
-      bucketStartMs: startBucket + idx * bucketMs,
+      bucketStartMs: Math.floor(startMs + idx * bucketMs),
       sizeBytes: 0,
       latencySum: 0,
       latencyCount: 0,
       latencyMs: 0
     }));
 
-    const events = stream?.displayEvents || [];
+    const events = stream?.windowEvents || stream?.displayEvents || [];
     for (const ev of events) {
-      const ts = Date.parse(ev.ingestedAt || ev.sourceTimestamp || '');
-      if (!Number.isFinite(ts) || ts < startBucket || ts > endBucket + bucketMs) continue;
-      const idx = Math.min(count - 1, Math.max(0, Math.floor((ts - startBucket) / bucketMs)));
+      const ts = getEventTimestampMs(ev);
+      if (!Number.isFinite(ts) || ts < startMs || ts > bounds.endMs + 1000) continue;
+      const idx = Math.min(count - 1, Math.max(0, Math.floor((ts - startMs) / bucketMs)));
       const b = buckets[idx];
       const sz = ev.totalBytes || ev.payloadBytes || 0;
       const lat = computeEventLatencyMs(ev);
@@ -1109,17 +1793,20 @@ export class BridgeStreamStore {
     return buckets;
   }
 
-  getStreamAvgLatencyMs(stream) {
-    const recent = (stream?.displayEvents || []).slice(-12);
-    let sum = 0;
-    let cnt = 0;
-    for (const ev of recent) {
-      const lat = computeEventLatencyMs(ev);
-      if (lat > 0) {
-        sum += lat;
-        cnt++;
-      }
+  getStreamAvgLatencyMs(stream, nowMs = Date.now()) {
+    if (stream?.windowMetrics && typeof stream.windowMetrics.avgLatencyMs === 'number') {
+      return stream.windowMetrics.avgLatencyMs;
     }
-    return cnt > 0 ? Math.round(sum / cnt) : 0;
+    const snap = this.getStreamWindowSnapshot(stream, nowMs);
+    return snap.windowMetrics.avgLatencyMs || 0;
+  }
+
+  getWindowAuditEvents(nowMs = Date.now()) {
+    const bounds = this.getTimeWindowBounds(nowMs);
+    if (bounds.isAllTime && bounds.isLive) return this.auditEvents;
+    return this.auditEvents.filter((ev) => {
+      const ts = Date.parse(ev.timestamp || '');
+      return !Number.isFinite(ts) || (ts >= bounds.startMs && ts <= bounds.endMs);
+    });
   }
 }

@@ -89,6 +89,14 @@ export function getDefaultAntigravityStateFile(
   return path.join(xdgConfig, 'numberone-bridge', 'antigravity-watcher-state.json');
 }
 
+function trimEdgeChar(input: string, ch: string): string {
+  let start = 0;
+  let end = input.length;
+  while (start < end && input[start] === ch) start += 1;
+  while (end > start && input[end - 1] === ch) end -= 1;
+  return input.slice(start, end);
+}
+
 export function extractConversationId(transcriptPath: string, brainRoot: string): string {
   const absFile = path.resolve(transcriptPath);
   const absRoot = path.resolve(brainRoot);
@@ -99,11 +107,13 @@ export function extractConversationId(transcriptPath: string, brainRoot: string)
     return sanitizeSessionId(parent || 'antigravity-chat');
   }
 
-  rel = rel
-    .replace(/\/\.system_generated\/logs\/transcript(?:_full)?\.jsonl$/i, '')
-    .replace(/\/logs\/transcript(?:_full)?\.jsonl$/i, '')
-    .replace(/\/transcript(?:_full)?\.jsonl$/i, '')
-    .replace(/^\/+|\/+$/g, '');
+  rel = trimEdgeChar(
+    rel
+      .replace(/\/\.system_generated\/logs\/transcript(?:_full)?\.jsonl$/i, '')
+      .replace(/\/logs\/transcript(?:_full)?\.jsonl$/i, '')
+      .replace(/\/transcript(?:_full)?\.jsonl$/i, ''),
+    '/'
+  );
 
   if (!rel || rel === path.basename(absFile)) {
     const fallback = path.basename(path.dirname(absFile));
@@ -121,12 +131,13 @@ function sanitizeSessionId(raw: string): string {
 }
 
 function sanitizeTag(raw: string): string | null {
-  const cleaned = raw
-    .trim()
-    .toLowerCase()
-    .replace(/[^a-z0-9._:/-]+/g, '-')
-    .replace(/^-+|-+$/g, '')
-    .slice(0, MAX_TAG_LENGTH);
+  const cleaned = trimEdgeChar(
+    raw
+      .trim()
+      .toLowerCase()
+      .replace(/[^a-z0-9._:/-]+/g, '-'),
+    '-'
+  ).slice(0, MAX_TAG_LENGTH);
   return cleaned.length > 0 ? cleaned : null;
 }
 
@@ -709,9 +720,9 @@ export class AntigravityChatConnector {
     brainRoot: string
   ): Promise<{ acceptedCount: number; duplicateCount: number }> {
     const absPath = path.resolve(transcriptPath);
-    let st: fs.Stats;
+    let fh: fsp.FileHandle;
     try {
-      st = await fsp.stat(absPath);
+      fh = await fsp.open(absPath, 'r');
     } catch (err) {
       if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') {
         return { acceptedCount: 0, duplicateCount: 0 };
@@ -719,56 +730,61 @@ export class AntigravityChatConnector {
       throw err;
     }
 
-    const existing = this.state.files[absPath];
-    if (!existing && this.fromEnd) {
-      this.state.files[absPath] = {
-        offset: st.size,
-        lineNumber: 0,
-        size: st.size,
-        mtimeMs: st.mtimeMs,
-        updatedAt: new Date().toISOString()
-      };
-      await this.persistState();
-      return { acceptedCount: 0, duplicateCount: 0 };
-    }
-
-    let offset = existing ? existing.offset : 0;
-    let lineNumber = existing ? existing.lineNumber : 0;
-    let pendingPromptId = existing?.pendingPromptId;
-    let pendingInput = existing?.pendingInput;
-    let pendingInference = existing?.pendingInference;
-
-    // Handle file truncation or replacement cleanly
-    if (st.size < offset) {
-      offset = 0;
-      lineNumber = 0;
-      pendingPromptId = undefined;
-      pendingInput = undefined;
-      pendingInference = undefined;
-    }
-
-    if (st.size === offset) {
-      return { acceptedCount: 0, duplicateCount: 0 };
-    }
-
-    const conversationId = extractConversationId(absPath, brainRoot);
     let totalAccepted = 0;
     let totalDuplicate = 0;
-    let stateDirty = false;
 
-    const buildCursor = (endOffset: number, currentLine: number): AntigravityTranscriptCursor => ({
-      offset: endOffset,
-      lineNumber: currentLine,
-      size: st.size,
-      mtimeMs: st.mtimeMs,
-      updatedAt: new Date().toISOString(),
-      ...(pendingPromptId ? { pendingPromptId } : {}),
-      ...(pendingInput ? { pendingInput } : {}),
-      ...(pendingInference ? { pendingInference } : {})
-    });
-
-    const fh = await fsp.open(absPath, 'r');
     try {
+      const st = await fh.stat();
+      if (!st.isFile()) {
+        return { acceptedCount: 0, duplicateCount: 0 };
+      }
+
+      const existing = this.state.files[absPath];
+      if (!existing && this.fromEnd) {
+        this.state.files[absPath] = {
+          offset: st.size,
+          lineNumber: 0,
+          size: st.size,
+          mtimeMs: st.mtimeMs,
+          updatedAt: new Date().toISOString()
+        };
+        await this.persistState();
+        return { acceptedCount: 0, duplicateCount: 0 };
+      }
+
+      let offset = existing ? existing.offset : 0;
+      let lineNumber = existing ? existing.lineNumber : 0;
+      let pendingPromptId = existing?.pendingPromptId;
+      let pendingInput = existing?.pendingInput;
+      let pendingInference = existing?.pendingInference;
+
+      // Handle file truncation or replacement cleanly
+      if (st.size < offset) {
+        offset = 0;
+        lineNumber = 0;
+        pendingPromptId = undefined;
+        pendingInput = undefined;
+        pendingInference = undefined;
+      }
+
+      if (st.size === offset) {
+        return { acceptedCount: 0, duplicateCount: 0 };
+      }
+
+      const conversationId = extractConversationId(absPath, brainRoot);
+      let stateDirty = false;
+
+      const buildCursor = (endOffset: number, currentLine: number): AntigravityTranscriptCursor => ({
+        offset: endOffset,
+        lineNumber: currentLine,
+        size: st.size,
+        mtimeMs: st.mtimeMs,
+        updatedAt: new Date().toISOString(),
+        ...(pendingPromptId ? { pendingPromptId } : {}),
+        ...(pendingInput ? { pendingInput } : {}),
+        ...(pendingInference ? { pendingInference } : {})
+      });
+
       while (offset < st.size) {
         const remaining = st.size - offset;
         const toRead = Math.min(remaining, this.maxReadChunkBytes);
@@ -803,7 +819,6 @@ export class AntigravityChatConnector {
         }
 
         let batchEvents: AntigravityLightweightEvent[] = [];
-        let batchEndOffset = offset;
         let cursorOffset = offset;
 
         const flushBatch = async (endOffset: number, currentLine: number): Promise<void> => {
@@ -873,9 +888,8 @@ export class AntigravityChatConnector {
             }
 
             batchEvents.push(parsedEvent);
-            batchEndOffset = cursorOffset;
             if (batchEvents.length >= this.batchSize) {
-              await flushBatch(batchEndOffset, lineNumber);
+              await flushBatch(cursorOffset, lineNumber);
             }
           } else {
             stateDirty = true;
@@ -1026,7 +1040,8 @@ export class AntigravityChatConnector {
       };
     }
 
-    const base = this.target.bridgeUrl.replace(/\/+$/, '');
+    let base = this.target.bridgeUrl;
+    while (base.endsWith('/')) base = base.slice(0, -1);
     const url = `${base}/api/v1/repos/${encodeURIComponent(this.target.repoId)}/streams/events`;
     const headers: Record<string, string> = {
       'Content-Type': 'application/json'

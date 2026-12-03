@@ -119,8 +119,9 @@ chmod 0644 "${UNIT_PATH}"
 
 if command -v systemctl >/dev/null 2>&1 && systemctl --user status >/dev/null 2>&1; then
   systemctl --user daemon-reload
-  systemctl --user enable --now "${SERVICE_NAME}.service"
-  echo "[n1-bridge] Background watcher '${SERVICE_NAME}.service' is enabled and running."
+  systemctl --user enable "${SERVICE_NAME}.service"
+  systemctl --user restart "${SERVICE_NAME}.service"
+  echo "[n1-bridge] Background watcher '${SERVICE_NAME}.service' is enabled and restarted."
   echo "[n1-bridge] Check status: systemctl --user status ${SERVICE_NAME}.service"
   echo "[n1-bridge] Follow logs:  journalctl --user -u ${SERVICE_NAME}.service -f"
   echo "[n1-bridge] Tip: run 'sudo loginctl enable-linger ${USER}' so it keeps running even when logged out."
@@ -129,6 +130,7 @@ else
   echo "[n1-bridge] If over SSH, enable lingering and start it with:" >&2
   echo "  sudo loginctl enable-linger ${USER}" >&2
   echo "  XDG_RUNTIME_DIR=/run/user/\$(id -u) systemctl --user daemon-reload" >&2
-  echo "  XDG_RUNTIME_DIR=/run/user/\$(id -u) systemctl --user enable --now ${SERVICE_NAME}.service" >&2
+  echo "  XDG_RUNTIME_DIR=/run/user/\$(id -u) systemctl --user enable ${SERVICE_NAME}.service" >&2
+  echo "  XDG_RUNTIME_DIR=/run/user/\$(id -u) systemctl --user restart ${SERVICE_NAME}.service" >&2
   exit 1
 fi

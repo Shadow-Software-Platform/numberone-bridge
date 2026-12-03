@@ -47,6 +47,200 @@
             </select>
           </label>
 
+          <!-- Splunk-Style History Time Range Picker (Default: Last 1 minute -> Beginning of time) -->
+          <div class="time-range-wrap" id="time-range-wrap">
+            <button
+              type="button"
+              id="time-range-btn"
+              class="btn btn-hud time-range-trigger"
+              aria-haspopup="dialog"
+              aria-expanded="false"
+              aria-controls="time-range-popover"
+              title="History time interval (Splunk-style presets & custom range) [T]"
+            >
+              <span class="time-mode-dot is-live" id="time-range-dot" aria-hidden="true"></span>
+              <svg class="glyph glyph-xs" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <circle cx="8" cy="8" r="5.6"/>
+                <path d="M8 4.6V8l2.5 1.6"/>
+              </svg>
+              <span id="time-range-label">Last 1 minute</span>
+              <span id="time-range-token" class="mono-stat time-range-token">-1m</span>
+              <svg class="glyph glyph-2xs time-range-caret" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M4 6l4 4 4-4"/>
+              </svg>
+            </button>
+            <button
+              type="button"
+              id="time-range-reset-btn"
+              class="icon-btn time-range-reset"
+              hidden
+              title="Reset to default Last 1 minute (-1m)"
+              aria-label="Reset time range to Last 1 minute"
+            >
+              <svg class="glyph glyph-xs" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M3.2 8a4.8 4.8 0 1 1 1.3 3.3"/>
+                <path d="M3.2 5.2V8H6"/>
+              </svg>
+            </button>
+
+            <div class="time-range-popover" id="time-range-popover" role="dialog" aria-label="Time Range Picker" hidden>
+              <div class="tr-tabs" role="tablist" aria-label="Time range modes">
+                <button type="button" class="tr-tab active" data-tr-tab="presets" role="tab" aria-selected="true">Presets</button>
+                <button type="button" class="tr-tab" data-tr-tab="relative" role="tab" aria-selected="false">Relative</button>
+                <button type="button" class="tr-tab" data-tr-tab="date-range" role="tab" aria-selected="false">Date Range</button>
+                <button type="button" class="tr-tab" data-tr-tab="datetime-range" role="tab" aria-selected="false">Date &amp; Time</button>
+              </div>
+
+              <!-- Tab 1: Splunk Presets -->
+              <div class="tr-panel active" id="tr-panel-presets" data-tr-panel="presets">
+                <div class="tr-preset-cols">
+                  <div class="tr-preset-col">
+                    <div class="tr-col-title">Real-time</div>
+                    <button type="button" class="tr-preset-item" data-preset-id="rt-30s"><span>Last 30 seconds</span><code class="mono-stat">-30s</code></button>
+                    <button type="button" class="tr-preset-item is-selected" data-preset-id="rt-1m"><span>Last 1 minute</span><code class="mono-stat">-1m</code></button>
+                    <button type="button" class="tr-preset-item" data-preset-id="rt-5m"><span>Last 5 minutes</span><code class="mono-stat">-5m</code></button>
+                    <button type="button" class="tr-preset-item" data-preset-id="rt-15m"><span>Last 15 minutes</span><code class="mono-stat">-15m</code></button>
+                    <button type="button" class="tr-preset-item" data-preset-id="rt-60m"><span>Last 60 minutes</span><code class="mono-stat">-60m</code></button>
+                    <button type="button" class="tr-preset-item" data-preset-id="rt-all"><span>All time (real-time)</span><code class="mono-stat">0 → rt</code></button>
+                  </div>
+                  <div class="tr-preset-col">
+                    <div class="tr-col-title">Relative</div>
+                    <button type="button" class="tr-preset-item" data-preset-id="rel-today"><span>Today</span><code class="mono-stat">@d</code></button>
+                    <button type="button" class="tr-preset-item" data-preset-id="rel-yesterday"><span>Yesterday</span><code class="mono-stat">-1d@d</code></button>
+                    <button type="button" class="tr-preset-item" data-preset-id="rel-4h"><span>Last 4 hours</span><code class="mono-stat">-4h</code></button>
+                    <button type="button" class="tr-preset-item" data-preset-id="rel-24h"><span>Last 24 hours</span><code class="mono-stat">-24h</code></button>
+                    <button type="button" class="tr-preset-item" data-preset-id="rel-7d"><span>Last 7 days</span><code class="mono-stat">-7d</code></button>
+                    <button type="button" class="tr-preset-item" data-preset-id="rel-30d"><span>Last 30 days</span><code class="mono-stat">-30d</code></button>
+                    <button type="button" class="tr-preset-item" data-preset-id="rel-wtd"><span>Week to date</span><code class="mono-stat">@w0</code></button>
+                    <button type="button" class="tr-preset-item" data-preset-id="rel-mtd"><span>Month to date</span><code class="mono-stat">@mon</code></button>
+                  </div>
+                  <div class="tr-preset-col">
+                    <div class="tr-col-title">Other</div>
+                    <button type="button" class="tr-preset-item tr-preset-genesis" data-preset-id="all">
+                      <span>All time (Beginning)</span>
+                      <code class="mono-stat">0</code>
+                    </button>
+                    <p class="tr-col-hint">
+                      Streams full authorized event history directly over SSE from journal genesis with zero REST polling.
+                    </p>
+                  </div>
+                </div>
+              </div>
+
+              <!-- Tab 2: Splunk Relative Builder -->
+              <form class="tr-panel" id="tr-panel-relative" data-tr-panel="relative">
+                <div class="tr-field-group">
+                  <div class="tr-col-title">Earliest</div>
+                  <div class="tr-radio-row">
+                    <label><input type="radio" name="relEarliestMode" value="relative" checked /> Relative</label>
+                    <label><input type="radio" name="relEarliestMode" value="beginning" /> Beginning of time</label>
+                  </div>
+                  <div class="tr-inline-inputs" id="tr-rel-earliest-inputs">
+                    <input type="number" id="tr-rel-e-amt" class="text-input text-xs" min="1" max="10000" value="15" aria-label="Earliest amount" />
+                    <select id="tr-rel-e-unit" class="select-input select-xs" aria-label="Earliest unit">
+                      <option value="s">Seconds ago</option>
+                      <option value="m" selected>Minutes ago</option>
+                      <option value="h">Hours ago</option>
+                      <option value="d">Days ago</option>
+                      <option value="w">Weeks ago</option>
+                      <option value="mon">Months ago</option>
+                    </select>
+                    <select id="tr-rel-e-snap" class="select-input select-xs" aria-label="Snap earliest to">
+                      <option value="none">No snap</option>
+                      <option value="s">Snap @s</option>
+                      <option value="m">Snap @m</option>
+                      <option value="h">Snap @h</option>
+                      <option value="d">Snap @d</option>
+                      <option value="w">Snap @w</option>
+                      <option value="mon">Snap @mon</option>
+                    </select>
+                  </div>
+                </div>
+
+                <div class="tr-field-group">
+                  <div class="tr-col-title">Latest</div>
+                  <div class="tr-radio-row">
+                    <label><input type="radio" name="relLatestMode" value="now" checked /> Now (Live)</label>
+                    <label><input type="radio" name="relLatestMode" value="relative" /> Relative</label>
+                  </div>
+                  <div class="tr-inline-inputs" id="tr-rel-latest-inputs" hidden>
+                    <input type="number" id="tr-rel-l-amt" class="text-input text-xs" min="1" max="10000" value="1" aria-label="Latest amount" />
+                    <select id="tr-rel-l-unit" class="select-input select-xs" aria-label="Latest unit">
+                      <option value="s">Seconds ago</option>
+                      <option value="m" selected>Minutes ago</option>
+                      <option value="h">Hours ago</option>
+                      <option value="d">Days ago</option>
+                    </select>
+                    <select id="tr-rel-l-snap" class="select-input select-xs" aria-label="Snap latest to">
+                      <option value="none">No snap</option>
+                      <option value="m">Snap @m</option>
+                      <option value="h">Snap @h</option>
+                      <option value="d">Snap @d</option>
+                    </select>
+                  </div>
+                </div>
+
+                <div class="tr-form-foot">
+                  <span class="mono-stat tr-live-preview" id="tr-rel-preview">-15m → now</span>
+                  <button type="submit" class="btn btn-xs btn-accent">Apply</button>
+                </div>
+              </form>
+
+              <!-- Tab 3: Date Range -->
+              <form class="tr-panel" id="tr-panel-date-range" data-tr-panel="date-range">
+                <div class="tr-field-group">
+                  <div class="tr-col-title">Calendar Mode</div>
+                  <select id="tr-date-mode" class="select-input select-xs" aria-label="Date range mode">
+                    <option value="between" selected>Between</option>
+                    <option value="since">Since (until live)</option>
+                    <option value="before">Before (from beginning of time)</option>
+                  </select>
+                </div>
+                <div class="tr-date-grid">
+                  <label class="tr-date-field" id="tr-date-start-wrap">
+                    <span class="tr-col-title">Start Date</span>
+                    <input type="date" id="tr-date-start" class="text-input text-xs" />
+                  </label>
+                  <label class="tr-date-field" id="tr-date-end-wrap">
+                    <span class="tr-col-title">End Date</span>
+                    <input type="date" id="tr-date-end" class="text-input text-xs" />
+                  </label>
+                </div>
+                <div class="tr-form-foot">
+                  <span class="mono-stat tr-live-preview" id="tr-date-preview">Select date bounds</span>
+                  <button type="submit" class="btn btn-xs btn-accent">Apply</button>
+                </div>
+              </form>
+
+              <!-- Tab 4: Exact Date & Time Range -->
+              <form class="tr-panel" id="tr-panel-datetime-range" data-tr-panel="datetime-range">
+                <div class="tr-date-grid">
+                  <label class="tr-date-field">
+                    <span class="tr-col-title">Earliest</span>
+                    <input type="datetime-local" id="tr-dt-start" step="1" class="text-input text-xs" />
+                  </label>
+                  <label class="tr-date-field">
+                    <span class="tr-col-title">Latest</span>
+                    <input type="datetime-local" id="tr-dt-end" step="1" class="text-input text-xs" />
+                  </label>
+                </div>
+                <label class="tr-check-row">
+                  <input type="checkbox" id="tr-dt-latest-now" />
+                  <span>Keep latest pinned to live Now</span>
+                </label>
+                <div class="tr-form-foot">
+                  <span class="mono-stat tr-live-preview" id="tr-dt-preview">Exact timestamp window</span>
+                  <button type="submit" class="btn btn-xs btn-accent">Apply</button>
+                </div>
+              </form>
+
+              <div class="tr-footer mono-stat">
+                <span id="time-range-preview">Last 1 minute → Live</span>
+                <span id="time-range-journal-meta" class="tr-journal-meta">Genesis: —</span>
+              </div>
+            </div>
+          </div>
+
           <!-- New Event Highlight FX Toggle (Default OFF) -->
           <button
             type="button"
@@ -96,7 +290,7 @@
           <div class="diag-cell"><span class="diag-label">Queue</span><strong class="diag-val mono-stat" id="diag-queue">0</strong></div>
           <div class="diag-cell"><span class="diag-label">Backpressure</span><strong class="diag-val mono-stat" id="diag-dropped">0 drop · 0 sync</strong></div>
           <div class="diag-cell"><span class="diag-label">Reads</span><strong class="diag-val mono-stat diag-good" id="diag-rest-reads">0 REST</strong></div>
-          <div class="diag-cell"><span class="diag-label">Keys</span><strong class="diag-val mono-stat">D·F·1-3·/</strong></div>
+          <div class="diag-cell"><span class="diag-label">Keys</span><strong class="diag-val mono-stat">D·F·T·1-3·/</strong></div>
           <div class="diag-cell"><span class="diag-label">Last</span><strong class="diag-val mono-stat" id="diag-last-frame">—</strong></div>
           <button type="button" id="diag-resync-btn" class="btn btn-xs btn-hud" style="margin-left:auto">Resync</button>
         </div>
@@ -132,6 +326,10 @@
         </div>
 
         <div class="hud-kv-stack mono-stat">
+          <div class="hud-kv" title="Active history time window">
+            <span class="hud-k">WIN</span>
+            <span id="hud-window-badge" class="hud-win-val">-1m</span>
+          </div>
           <div class="hud-kv" title="Velocity & total events">
             <span class="hud-k">
               <svg class="glyph glyph-2xs" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><path d="M9 1.5L3.8 8.8H8L7 14.5l5.2-7.3H8l1-5.7z"/></svg>
@@ -139,7 +337,7 @@
             </span>
             <strong id="hud-velocity">0/m</strong>
           </div>
-          <div class="hud-kv" title="Total ingested events">
+          <div class="hud-kv" title="Total ingested events in active time window">
             <span class="hud-k">EV</span>
             <span id="hud-total-events">0</span>
           </div>
@@ -155,9 +353,9 @@
             <span class="hud-k">LAT</span>
             <span id="hud-latency" class="hud-lat-val">0ms</span>
           </div>
-          <div class="hud-kv" title="Tenants · Groups · Owners">
+          <div class="hud-kv" title="Tenants · Categories · Owners">
             <span class="hud-k">NET</span>
-            <span id="hud-topology">0T·0G·0O</span>
+            <span id="hud-topology">0T·0C·0O</span>
           </div>
         </div>
 
@@ -203,6 +401,10 @@
             <svg class="glyph glyph-2xs" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true"><path d="M8 1.8l5.2 3v6.4L8 14.2l-5.2-3V4.8L8 1.8z"/></svg>
             <strong id="hud-intel-crew">0</strong>
           </span>
+          <span class="intel-cell intel-cell-tasks" title="Subtasks & Subprocesses (active / total)">
+            <svg class="glyph glyph-2xs" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="4" cy="3.8" r="1.4"/><circle cx="11.5" cy="6.8" r="1.4"/><circle cx="11.5" cy="12.2" r="1.4"/><path d="M4 5.2v5.4c0 1 .6 1.6 1.6 1.6h4.5M4 6.8h6.1"/></svg>
+            <strong id="hud-intel-tasks">0</strong>
+          </span>
           <span class="intel-cell" title="Open issues">
             <svg class="glyph glyph-2xs" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true"><path d="M8 2.2L14 13H2L8 2.2z"/></svg>
             <strong id="hud-intel-issues">0</strong>
@@ -247,15 +449,28 @@
               <svg class="glyph glyph-sm" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 6l4 4 4-4"/></svg>
             </span>
             <span class="dash-bar-title">TENANT DASHBOARD</span>
-            <span class="mono-stat dash-scope-meta" id="dash-scope-meta">0T · 0G · 0S</span>
+            <span class="mono-stat dash-scope-meta" id="dash-scope-meta">0T · 0C · 0S</span>
           </button>
 
           <div class="hairline-tabs" id="perspective-tabs" role="tablist" aria-label="Group perspective">
             <span class="htab-indicator" id="htab-indicator" aria-hidden="true"></span>
             <button type="button" class="htab active" data-groupby="tenant" role="tab" aria-selected="true" id="tab-group-tenant">Tenant</button>
-            <button type="button" class="htab" data-groupby="group" role="tab" aria-selected="false" id="tab-group-group">Group</button>
+            <button type="button" class="htab" data-groupby="group" role="tab" aria-selected="false" id="tab-group-group">Category</button>
             <button type="button" class="htab" data-groupby="owner" role="tab" aria-selected="false" id="tab-group-owner">Owner</button>
           </div>
+
+          <button
+            type="button"
+            id="dash-add-category-btn"
+            class="icon-btn dash-add-cat-btn"
+            hidden
+            title="Add Category to Tenant"
+            aria-label="Add Category"
+          >
+            <svg class="glyph glyph-xs" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true"><path d="M8 3.2v9.6M3.2 8h9.6"/></svg>
+          </button>
+
+          <span class="category-toast mono-stat" id="category-toast" hidden role="status" aria-live="polite"></span>
         </div>
 
         <div class="dash-bar-right">
@@ -345,11 +560,11 @@
       </form>
 
       <form id="form-create-group" class="cmd-form">
-        <h3 class="cmd-heading">Create Group</h3>
+        <h3 class="cmd-heading">Create Category (Group)</h3>
         <select name="tenantId" id="cmd-group-tenant" class="select-input" required><option value="">Select Tenant…</option></select>
         <div class="form-row">
-          <input name="name" class="text-input" placeholder="Group name" required />
-          <input name="slug" class="text-input" placeholder="group-slug" required />
+          <input name="name" class="text-input" placeholder="Category name" required />
+          <input name="slug" class="text-input" placeholder="category-slug" required />
         </div>
         <input name="ownerId" class="text-input" placeholder="Owner ID (optional)" />
         <button type="submit" class="btn btn-accent btn-full">group.created</button>

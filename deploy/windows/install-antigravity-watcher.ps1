@@ -70,6 +70,11 @@ $Settings = New-ScheduledTaskSettingsSet `
   -RestartCount 5 `
   -RestartInterval (New-TimeSpan -Minutes 1)
 
+if (Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue) {
+  Stop-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
+  Start-Sleep -Seconds 1
+}
+
 Register-ScheduledTask `
   -TaskName $TaskName `
   -Action $Action `

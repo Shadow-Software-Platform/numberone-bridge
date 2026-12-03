@@ -1,3 +1,4 @@
+import { execFileSync } from 'node:child_process';
 import fsp from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
@@ -178,7 +179,21 @@ describe('Multi-Platform Service Runtime & Port 8080 Default Configuration', () 
 
     const readyRes = await fetch(`${rootOrigin}/api/v1/health/ready`);
     expect(readyRes.status).toBe(200);
-    expect(((await readyRes.json()) as { status: string }).status).toBe('ready');
+    const readyBody = (await readyRes.json()) as {
+      status: string;
+      pid: number;
+      startedAt: string;
+      capabilities: { repoMove: boolean; categoryManagement: boolean; sseHistoryWindow: boolean; subtasks: boolean };
+    };
+    expect(readyBody.status).toBe('ready');
+    expect(readyBody.pid).toBe(process.pid);
+    expect(typeof readyBody.startedAt).toBe('string');
+    expect(readyBody.capabilities).toEqual({
+      repoMove: true,
+      categoryManagement: true,
+      sseHistoryWindow: true,
+      subtasks: true
+    });
 
     const healthRes = await fetch(`${addr.url}/api/v1/health`);
     expect(healthRes.status).toBe(200);
@@ -186,6 +201,8 @@ describe('Multi-Platform Service Runtime & Port 8080 Default Configuration', () 
     expect(healthBody.viewer).toBe(VIEWER_PRODUCT_NAME);
     expect(healthBody.platform).toBe('aws-ecs');
     expect(healthBody.defaultPort).toBe(8080);
+    expect(healthBody.pid).toBe(process.pid);
+    expect((healthBody.capabilities as Record<string, boolean>).repoMove).toBe(true);
 
     // Prometheus metrics endpoint
     const metricsRes = await fetch(`${addr.url}/api/v1/metrics`);
@@ -301,5 +318,53 @@ describe('Multi-Platform Service Runtime & Port 8080 Default Configuration', () 
         expect(opens, `${rel} must have balanced braces`).toBe(closes);
       }
     }
+  });
+
+  it('guarantees service installers restart existing running services on upgrade (never leaving stale backends behind)', async () => {
+    const root = process.cwd();
+
+    // 1. Validate bash syntax of Linux service & watcher scripts
+    if (process.platform !== 'win32') {
+      execFileSync('bash', ['-n', path.join(root, 'deploy/linux/install-linux-service.sh')], { stdio: 'pipe' });
+      execFileSync('bash', ['-n', path.join(root, 'deploy/linux/uninstall-linux-service.sh')], { stdio: 'pipe' });
+      execFileSync('bash', ['-n', path.join(root, 'deploy/linux/install-antigravity-watcher.sh')], { stdio: 'pipe' });
+      execFileSync('bash', ['-n', path.join(root, 'deploy/linux/uninstall-antigravity-watcher.sh')], { stdio: 'pipe' });
+    }
+
+    // 2. Linux installers MUST run systemctl restart (NOT systemctl enable --now alone, which is a no-op on running units!)
+    const linuxInstaller = await fsp.readFile(path.join(root, 'deploy/linux/install-linux-service.sh'), 'utf8');
+    expect(linuxInstaller).not.toMatch(/systemctl\s+enable\s+--now/);
+    expect(linuxInstaller).toContain('systemctl enable "${SERVICE_NAME}.service"');
+    expect(linuxInstaller).toContain('systemctl restart "${SERVICE_NAME}.service"');
+    expect(linuxInstaller).toContain('rc-service "${SERVICE_NAME}" restart');
+    expect(linuxInstaller).toContain('"${INIT_PATH}" restart');
+    expect(linuxInstaller).toContain('OLD_PID=');
+    expect(linuxInstaller).toContain('capabilities.repoMove !== true');
+
+    const linuxWatcherInstaller = await fsp.readFile(
+      path.join(root, 'deploy/linux/install-antigravity-watcher.sh'),
+      'utf8'
+    );
+    expect(linuxWatcherInstaller).not.toMatch(/systemctl\s+--user\s+enable\s+--now/);
+    expect(linuxWatcherInstaller).toContain('systemctl --user enable "${SERVICE_NAME}.service"');
+    expect(linuxWatcherInstaller).toContain('systemctl --user restart "${SERVICE_NAME}.service"');
+
+    // 3. Windows installers MUST stop existing services/tasks in ALL modes (winsw, nssm, task, watcher)
+    const winInstaller = await fsp.readFile(path.join(root, 'deploy/windows/install-windows-service.ps1'), 'utf8');
+    expect(winInstaller).toContain('& $targetWinSw stop');
+    expect(winInstaller).toContain('& $NssmExe stop $ServiceName');
+    expect(winInstaller).toContain('Stop-ScheduledTask -TaskName $ServiceName');
+    expect(winInstaller).toContain('$resp.capabilities.repoMove -eq $true');
+
+    const winWatcherInstaller = await fsp.readFile(
+      path.join(root, 'deploy/windows/install-antigravity-watcher.ps1'),
+      'utf8'
+    );
+    expect(winWatcherInstaller).toContain('Stop-ScheduledTask -TaskName $TaskName');
+
+    // 4. Ansible playbook MUST restart on package upgrade and flush handlers prior to readiness probe
+    const ansibleLinux = await fsp.readFile(path.join(root, 'infra/ansible/playbook-linux.yml'), 'utf8');
+    expect(ansibleLinux).toMatch(/npm install -g[\s\S]{0,200}notify:\s*Restart numberone-bridge/);
+    expect(ansibleLinux).toContain('ansible.builtin.meta: flush_handlers');
   });
 });
