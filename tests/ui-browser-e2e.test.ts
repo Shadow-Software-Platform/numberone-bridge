@@ -2,6 +2,8 @@ import { ChildProcess, spawn } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import fsp from 'node:fs/promises';
+import http, { Server } from 'node:http';
+import type { AddressInfo } from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -11,6 +13,7 @@ import { BridgeViewerWebProxy } from '../src/viewer/web-proxy.js';
 
 const tempDirs: string[] = [];
 const activeServers: BridgeHttpServer[] = [];
+const activeMockServers: Server[] = [];
 const activeProxies: BridgeViewerWebProxy[] = [];
 const activeBrowsers: Array<{ proc: ChildProcess; ws?: WebSocket }> = [];
 
@@ -492,6 +495,10 @@ afterEach(async () => {
   while (activeServers.length > 0) {
     await activeServers.pop()!.close();
   }
+  while (activeMockServers.length > 0) {
+    const srv = activeMockServers.pop()!;
+    await new Promise<void>((resolve) => srv.close(() => resolve()));
+  }
   while (tempDirs.length > 0) {
     await fsp.rm(tempDirs.pop()!, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   }
@@ -746,4 +753,223 @@ describeBrowser('Real Headless Chromium Browser E2E — Category Maintenance, Mo
     );
     expect(failedHttp).toEqual([]);
   }, 30_000);
+
+  it('completes full browser Google OAuth sign-in as admin onimurasame@gmail.com without any Bearer token, persists across reload, mints CLI token, and signs out cleanly', async () => {
+    // 1. Spin up a real local mock Google OAuth 2.0 / OIDC + RSA-2048 JWKS provider
+    const { publicKey, privateKey } = crypto.generateKeyPairSync('rsa', { modulusLength: 2048 });
+    const kid = 'e2e-google-kid-1';
+    const jwk = { ...(publicKey.export({ format: 'jwk' }) as Record<string, unknown>), kid, use: 'sig', alg: 'RS256' };
+    const issued = new Map<string, { clientId: string; redirectUri: string; nonce: string; codeChallenge: string }>();
+
+    const mockOidc = http.createServer((req, res) => {
+      void (async () => {
+        const u = new URL(req.url ?? '/', 'http://127.0.0.1');
+        if (req.method === 'GET' && u.pathname === '/jwks') {
+          res.statusCode = 200;
+          res.setHeader('Content-Type', 'application/json');
+          res.end(JSON.stringify({ keys: [jwk] }));
+          return;
+        }
+        if (req.method === 'GET' && u.pathname === '/authorize') {
+          const code = `e2e_code_${crypto.randomBytes(10).toString('base64url')}`;
+          issued.set(code, {
+            clientId: u.searchParams.get('client_id') ?? '',
+            redirectUri: u.searchParams.get('redirect_uri') ?? '',
+            nonce: u.searchParams.get('nonce') ?? '',
+            codeChallenge: u.searchParams.get('code_challenge') ?? ''
+          });
+          const cb = new URL(u.searchParams.get('redirect_uri')!);
+          cb.searchParams.set('code', code);
+          cb.searchParams.set('state', u.searchParams.get('state') ?? '');
+          res.statusCode = 302;
+          res.setHeader('Location', cb.toString());
+          res.end();
+          return;
+        }
+        if (req.method === 'POST' && u.pathname === '/token') {
+          const chunks: Buffer[] = [];
+          for await (const c of req) chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c));
+          const params = new URLSearchParams(Buffer.concat(chunks).toString('utf8'));
+          const rec = issued.get(params.get('code') ?? '');
+          if (!rec) {
+            res.statusCode = 400;
+            res.end(JSON.stringify({ error: 'invalid_grant' }));
+            return;
+          }
+          const challenge = crypto
+            .createHash('sha256')
+            .update(params.get('code_verifier') ?? '', 'ascii')
+            .digest('base64url');
+          if (challenge !== rec.codeChallenge) {
+            res.statusCode = 400;
+            res.end(JSON.stringify({ error: 'invalid_grant' }));
+            return;
+          }
+          const nowSec = Math.floor(Date.now() / 1000);
+          const hB64 = Buffer.from(JSON.stringify({ alg: 'RS256', typ: 'JWT', kid })).toString('base64url');
+          const pB64 = Buffer.from(
+            JSON.stringify({
+              iss: 'https://accounts.google.com',
+              aud: rec.clientId,
+              azp: rec.clientId,
+              sub: 'google-e2e-onimurasame',
+              email: 'onimurasame@gmail.com',
+              email_verified: true,
+              name: 'Onimurasame',
+              nonce: rec.nonce,
+              iat: nowSec - 5,
+              exp: nowSec + 3600
+            })
+          ).toString('base64url');
+          const sig = crypto.sign('RSA-SHA256', Buffer.from(`${hB64}.${pB64}`, 'ascii'), privateKey).toString('base64url');
+          res.statusCode = 200;
+          res.setHeader('Content-Type', 'application/json');
+          res.end(JSON.stringify({ access_token: 'ya29.e2e', token_type: 'Bearer', id_token: `${hB64}.${pB64}.${sig}` }));
+          return;
+        }
+        res.statusCode = 404;
+        res.end();
+      })();
+    });
+    activeMockServers.push(mockOidc);
+    await new Promise<void>((resolve) => mockOidc.listen(0, '127.0.0.1', () => resolve()));
+    const mockUrl = `http://127.0.0.1:${(mockOidc.address() as AddressInfo).port}`;
+
+    // 2. Start Bridge in production auth mode (allowDevHeaderAuth: false) with Google OAuth enabled (default admin onimurasame@gmail.com)
+    const dataDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'n1-bridge-e2e-oauth-'));
+    tempDirs.push(dataDir);
+    const engine = new BridgeEngine({ dataDir, sse: { heartbeatMs: 60_000 } });
+    const server = new BridgeHttpServer({
+      engine,
+      host: '127.0.0.1',
+      port: 0,
+      auth: {
+        adminToken: 'seed-only-token',
+        allowDevHeaderAuth: false,
+        googleOAuth: {
+          clientId: 'e2e-client.apps.googleusercontent.com',
+          clientSecret: 'GOCSPX-e2e_client_secret_1234567890',
+          authorizationEndpoint: `${mockUrl}/authorize`,
+          tokenEndpoint: `${mockUrl}/token`,
+          jwksEndpoint: `${mockUrl}/jwks`
+        }
+      }
+    });
+    activeServers.push(server);
+    const { url } = await server.listen();
+
+    // Seed one tenant + category + repo so we verify live SSE hydration post-login
+    const seedHdr = { 'Content-Type': 'application/json', Authorization: 'Bearer seed-only-token' };
+    const ten = ((await (
+      await fetch(`${url}/api/v1/tenants`, {
+        method: 'POST',
+        headers: seedHdr,
+        body: JSON.stringify({ slug: 'oauth-org', name: 'OAuth Org' })
+      })
+    ).json()) as { tenant: { tenantId: string } }).tenant;
+    const grp = ((await (
+      await fetch(`${url}/api/v1/tenants/${ten.tenantId}/groups`, {
+        method: 'POST',
+        headers: seedHdr,
+        body: JSON.stringify({ slug: 'core-ops', name: 'Core Ops' })
+      })
+    ).json()) as { group: { groupId: string } }).group;
+    const repo = ((await (
+      await fetch(`${url}/api/v1/groups/${grp.groupId}/repos`, {
+        method: 'POST',
+        headers: seedHdr,
+        body: JSON.stringify({ slug: 'bridge-svc', name: 'bridge-svc' })
+      })
+    ).json()) as { repo: { repoId: string } }).repo;
+
+    // 3. Open bridge-main-viewer unauthenticated -> Sign in with Google prompt appears
+    const browser = await MinimalCdpClient.launch(url);
+    await browser.waitForCondition(
+      `document.getElementById('auth-required-banner')?.hidden === false && document.getElementById('auth-banner-google-btn')?.hidden === false`,
+      10_000,
+      'Google Sign-In banner visible when unauthenticated'
+    );
+
+    // 4. Click "Sign in with Google" -> completes full browser redirect flow and hydrates LIVE SSE!
+    await browser.eval(`document.getElementById('auth-banner-google-btn').click()`);
+    await browser.waitForCondition(
+      `document.getElementById('auth-user-chip')?.hidden === false && document.querySelector('.stream-entry[data-repo-id="${repo.repoId}"]') !== null`,
+      12_000,
+      'signed in via Google OAuth and hydrated live stream over SSE'
+    );
+
+    const signedInInfo = await browser.eval<{
+      label: string;
+      adminVisible: boolean;
+      bannerHidden: boolean;
+      sseState: string;
+      storedToken: string | null;
+    }>(`(() => ({
+      label: document.getElementById('auth-user-label')?.textContent?.trim() || '',
+      adminVisible: document.getElementById('auth-admin-pill')?.hidden === false,
+      bannerHidden: document.getElementById('auth-required-banner')?.hidden === true,
+      sseState: document.getElementById('sse-state-label')?.textContent?.trim() || '',
+      storedToken: sessionStorage.getItem('n1b_token')
+    }))()`);
+    expect(signedInInfo.label).toBe('onimurasame@gmail.com');
+    expect(signedInInfo.adminVisible).toBe(true);
+    expect(signedInInfo.bannerHidden).toBe(true);
+    expect(signedInInfo.sseState).toBe('LIVE');
+    expect(signedInInfo.storedToken).toBeNull(); // Zero Bearer token needed!
+
+    // 5. Execute an Admin write mutation authenticated purely via HttpOnly OAuth cookie
+    await browser.eval(`document.getElementById('dash-add-category-btn').click()`);
+    await browser.waitForCondition(`document.querySelector('.cat-inline-form input[name="name"]') !== null`, 5000, 'admin add category form');
+    await browser.eval(`(() => {
+      const f = document.querySelector('.cat-inline-form');
+      const n = f.querySelector('input[name="name"]');
+      n.value = 'OAuth Verified';
+      n.dispatchEvent(new Event('input', { bubbles: true }));
+      f.querySelector('button[type="submit"]').click();
+    })()`);
+    await browser.waitForCondition(
+      `Array.from(document.querySelectorAll('.group-band .group-name')).some(el => el.textContent.trim() === 'OAuth Verified')`,
+      8000,
+      'admin category created via Google OAuth session cookie'
+    );
+
+    // 6. Open Account modal and mint a CLI API token directly from the Google OAuth session
+    await browser.eval(`document.getElementById('auth-user-chip-btn').click()`);
+    await browser.waitForCondition(
+      `document.getElementById('token-dialog')?.open === true && document.getElementById('modal-oauth-signedin')?.hidden === false`,
+      5000,
+      'account modal opened with Google OAuth identity'
+    );
+    await browser.eval(`document.getElementById('modal-issue-token-btn').click()`);
+    await browser.waitForCondition(
+      `document.getElementById('modal-issued-token-box')?.hidden === false && document.getElementById('modal-issued-token-val')?.textContent?.startsWith('n1b_') === true`,
+      5000,
+      'CLI API token minted from OAuth session'
+    );
+    await browser.eval(`document.getElementById('token-dialog').close()`);
+
+    // 7. Reload the page -> HttpOnly cookie keeps user signed in automatically!
+    await browser.send('Page.reload', {});
+    await browser.waitForCondition(
+      `document.getElementById('auth-user-chip')?.hidden === false && document.getElementById('auth-user-label')?.textContent?.trim() === 'onimurasame@gmail.com' && document.querySelector('.stream-entry[data-repo-id="${repo.repoId}"]') !== null`,
+      10_000,
+      'session persisted across full page reload'
+    );
+
+    // 8. Sign out -> clears cookie, revokes session, and restores Sign in with Google prompt
+    await browser.eval(`document.getElementById('auth-signout-btn').click()`);
+    await browser.waitForCondition(
+      `document.getElementById('auth-user-chip')?.hidden === true && document.getElementById('auth-required-banner')?.hidden === false && document.getElementById('auth-banner-google-btn')?.hidden === false`,
+      10_000,
+      'signed out cleanly back to Google Sign-In banner'
+    );
+
+    expect(browser.pageErrors).toEqual([]);
+    const forbiddenReads = browser.networkRequests.filter(
+      (r) =>
+        r.method === 'GET' &&
+        /\/api\/v1\/(aggregations|repos|events|tenants|groups|principals)/.test(r.url)
+    );
+    expect(forbiddenReads).toEqual([]);
+  }, 40_000);
 });

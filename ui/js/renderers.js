@@ -185,8 +185,8 @@ export class BridgeRenderer {
       this.renderTransportStatus(store, transportMetrics, nowMs);
     }
 
-    if (dirty.runtime) {
-      this.renderRuntimeControls(store);
+    if (dirty.runtime || dirty.transport) {
+      this.renderRuntimeControls(store, transportMetrics);
     }
 
     if (dirty.selectors) {
@@ -362,6 +362,13 @@ export class BridgeRenderer {
   // ---- SSE Transport Strip & Diagnostics ----
 
   renderTransportStatus(store, tm, nowMs) {
+    const AUTH_ERROR_MESSAGES = {
+      email_not_allowed:
+        'That Google account is not authorized for this Bridge instance. Sign in with an authorized account or configure a Bearer token.',
+      oauth_cancelled: 'Google sign-in was cancelled. Click Sign in with Google to try again.',
+      oauth_failed: 'Google sign-in could not be completed. Please try again.'
+    };
+
     const dot = $('sse-dot');
     const label = $('sse-state-label');
     const seqStat = $('journal-seq-stat');
@@ -369,6 +376,12 @@ export class BridgeRenderer {
     const lagStat = $('loop-lag-stat');
     const authBanner = $('auth-required-banner');
     const authBannerMsg = $('auth-banner-msg');
+    const authBannerGoogleBtn = $('auth-banner-google-btn');
+    const oauthEnabled = Boolean(store.server.googleOAuthEnabled || tm.serverGoogleOAuthEnabled);
+
+    if (authBannerGoogleBtn) {
+      authBannerGoogleBtn.hidden = !oauthEnabled;
+    }
 
     if (tm.state === 'live') {
       dot.className = 'status-dot connected';
@@ -379,15 +392,28 @@ export class BridgeRenderer {
       label.textContent = 'AUTH';
       if (authBanner) {
         authBanner.hidden = false;
+        const knownErr = store.authErrorCode && AUTH_ERROR_MESSAGES[store.authErrorCode];
         authBannerMsg.textContent =
-          tm.lastErrorDetail || 'Provide a valid Bearer token to open the live SSE stream.';
+          knownErr ||
+          tm.lastErrorDetail ||
+          (oauthEnabled
+            ? 'Sign in with Google or provide a Bearer token to open the live SSE stream.'
+            : 'Provide a valid Bearer token to open the live SSE stream.');
       }
     } else if (tm.state === 'reconnecting') {
       dot.className = 'status-dot error';
       label.textContent = 'RETRY';
+      if (authBanner && store.authErrorCode && AUTH_ERROR_MESSAGES[store.authErrorCode]) {
+        authBanner.hidden = false;
+        authBannerMsg.textContent = AUTH_ERROR_MESSAGES[store.authErrorCode];
+      }
     } else {
       dot.className = 'status-dot';
       label.textContent = 'SYNC';
+      if (authBanner && store.authErrorCode && AUTH_ERROR_MESSAGES[store.authErrorCode]) {
+        authBanner.hidden = false;
+        authBannerMsg.textContent = AUTH_ERROR_MESSAGES[store.authErrorCode];
+      }
     }
 
     seqStat.textContent = `#${store.bridgeSeq}`;
@@ -424,10 +450,15 @@ export class BridgeRenderer {
     );
   }
 
-  renderRuntimeControls(store) {
+  renderRuntimeControls(store, tm = null) {
     const switcherWrap = $('principal-switcher-wrap');
     const simControls = $('sim-controls');
     const simToggle = $('sim-toggle-btn');
+    const userChip = $('auth-user-chip');
+    const userAvatar = $('auth-user-avatar');
+    const userLabel = $('auth-user-label');
+    const adminPill = $('auth-admin-pill');
+    const topbarGoogleBtn = $('topbar-google-signin-btn');
 
     if (switcherWrap) switcherWrap.hidden = !store.server.devHeaderAuth;
     if (simControls) simControls.hidden = !store.server.simulatorAvailable;
@@ -438,6 +469,29 @@ export class BridgeRenderer {
       simToggle.title = store.server.simulatorRunning ? 'Pause live feed' : 'Resume live feed';
       simToggle.setAttribute('aria-pressed', String(!store.server.simulatorRunning));
       simToggle.classList.toggle('is-active', !store.server.simulatorRunning);
+    }
+
+    const oauthEnabled = Boolean(store.server.googleOAuthEnabled || tm?.serverGoogleOAuthEnabled);
+    const isGoogleSignedIn = Boolean(store.actor && store.actor.authMethod === 'google_oauth');
+
+    if (userChip) {
+      userChip.hidden = !isGoogleSignedIn;
+      if (isGoogleSignedIn) {
+        const display = store.actor.email || store.actor.displayName || store.actor.principalId;
+        const initial = String(store.actor.displayName || store.actor.email || 'U')
+          .trim()
+          .charAt(0)
+          .toUpperCase() || 'U';
+        if (userAvatar && userAvatar.textContent !== initial) userAvatar.textContent = initial;
+        if (userLabel && userLabel.textContent !== display) userLabel.textContent = display;
+        if (adminPill) adminPill.hidden = !store.actor.isSystemAdmin;
+      }
+    }
+
+    if (topbarGoogleBtn) {
+      const needsGoogleSignIn =
+        oauthEnabled && !isGoogleSignedIn && !store.server.devHeaderAuth && (!store.actor || tm?.state === 'unauthorized');
+      topbarGoogleBtn.hidden = !needsGoogleSignIn;
     }
   }
 

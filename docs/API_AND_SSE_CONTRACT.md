@@ -5,9 +5,14 @@ Start the server with `--api-only` (or `BRIDGE_SERVE_UI=false`) and `--cors-orig
 
 ## Authentication
 
-All `/api/v1/*` endpoints except `/api/v1/health*` (and `/api/v1/metrics` when `BRIDGE_METRICS_PUBLIC=true`) require authentication:
+All `/api/v1/*` endpoints except `/api/v1/health*`, `/api/v1/auth/*` (and `/api/v1/metrics` when `BRIDGE_METRICS_PUBLIC=true`) require authentication:
+- **Google OAuth 2.0 / OIDC Session Cookie** (when `BRIDGE_GOOGLE_CLIENT_ID` & `BRIDGE_GOOGLE_CLIENT_SECRET` are set):
+  - `GET /api/v1/auth/status` — Public capability & current session inspection.
+  - `GET /api/v1/auth/google/login?returnTo=/` — Starts PKCE `S256` + `state` + `nonce` redirect to Google.
+  - `GET /api/v1/auth/google/callback` — Verifies OIDC `RS256` `id_token` via Google JWKS, enforces `email_verified === true` and allowlist/admin policy (`BRIDGE_ADMIN_EMAILS`, default `onimurasame@gmail.com`), auto-registers the event-sourced principal, and issues an `HttpOnly; SameSite=Lax` signed `n1b_session` cookie used automatically by browser REST & `EventSource` SSE requests (with CSRF protection on mutations).
+  - `POST /api/v1/auth/logout` — Revokes the session server-side and clears `n1b_session`.
 - **REST**: `Authorization: Bearer <token>`
-- **SSE (`EventSource`)**: `?token=<token>` query parameter (since browser `EventSource` cannot send custom headers) or `Authorization: Bearer <token>` from CLI/proxy clients (`bridge-main-viewer`)
+- **SSE (`EventSource`)**: `n1b_session` HttpOnly cookie, `?token=<token>` query parameter, or `Authorization: Bearer <token>` from CLI/proxy clients (`bridge-main-viewer`)
 - **Dev/Demo mode only** (`--dev-auth` or `--demo`): `X-Bridge-Principal: user:raul` header or `?principal=user:raul` query parameter.
 
 ## Server-Sent Events (`GET /api/v1/sse`)

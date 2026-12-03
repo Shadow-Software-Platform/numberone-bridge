@@ -264,7 +264,32 @@
             <button type="button" id="sim-stress-btn" class="btn btn-hud mono-stat" title="Emit 24 rapid events across streams">+24</button>
           </div>
 
-          <button type="button" id="auth-token-btn" class="icon-btn" title="Bridge Connection & Bearer Token Authentication" aria-label="Configure Bridge Endpoint and Bearer Token">
+          <div class="auth-user-chip" id="auth-user-chip" hidden>
+            <button type="button" id="auth-user-chip-btn" class="auth-user-chip-btn" title="Signed-in Google account & session details">
+              <span class="auth-user-avatar" id="auth-user-avatar" aria-hidden="true">U</span>
+              <span class="auth-user-label" id="auth-user-label">user</span>
+              <span class="auth-admin-pill mono-stat" id="auth-admin-pill" hidden>ADMIN</span>
+            </button>
+            <button type="button" id="auth-signout-btn" class="icon-btn auth-signout-btn" title="Sign out of Google session" aria-label="Sign out">
+              <svg class="glyph glyph-xs" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M6.2 2.6H3.8A1.2 1.2 0 0 0 2.6 3.8v8.4a1.2 1.2 0 0 0 1.2 1.2h2.4"/>
+                <path d="M10.4 11.2L13.6 8l-3.2-3.2"/>
+                <path d="M13.6 8H6.2"/>
+              </svg>
+            </button>
+          </div>
+
+          <button type="button" id="topbar-google-signin-btn" class="btn btn-hud btn-google" hidden title="Sign in with Google">
+            <svg class="glyph glyph-xs google-mark" viewBox="0 0 18 18" aria-hidden="true">
+              <path fill="#4285F4" d="M17.64 9.2c0-.64-.06-1.25-.16-1.84H9v3.48h4.84a4.14 4.14 0 0 1-1.8 2.72v2.26h2.92c1.71-1.57 2.68-3.89 2.68-6.62z"/>
+              <path fill="#34A853" d="M9 18c2.43 0 4.47-.8 5.96-2.18l-2.92-2.26c-.8.54-1.84.86-3.04.86-2.34 0-4.33-1.58-5.04-3.71H.96v2.33A9 9 0 0 0 9 18z"/>
+              <path fill="#FBBC05" d="M3.96 10.71A5.41 5.41 0 0 1 3.68 9c0-.59.1-1.17.28-1.71V4.96H.96A9 9 0 0 0 0 9c0 1.45.35 2.82.96 4.04l3-2.33z"/>
+              <path fill="#EA4335" d="M9 3.58c1.32 0 2.51.45 3.44 1.35l2.58-2.59C13.46.89 11.43 0 9 0A9 9 0 0 0 .96 4.96l3 2.33C4.67 5.16 6.66 3.58 9 3.58z"/>
+            </svg>
+            <span>Sign in</span>
+          </button>
+
+          <button type="button" id="auth-token-btn" class="icon-btn" title="Bridge Connection & Authentication" aria-label="Configure Bridge Endpoint and Authentication">
             <svg class="glyph glyph-sm" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
               <rect x="3.5" y="7" width="9" height="6.5" rx="1.2"/>
               <path d="M5.5 7V5.2a2.5 2.5 0 0 1 5 0V7"/>
@@ -297,10 +322,21 @@
       </div>
     </header>
 
-    <!-- Auth Required Notice (Production Token-Only Mode) -->
+    <!-- Auth Required Notice (Google OAuth & Bearer Token Mode) -->
     <div class="auth-banner" id="auth-required-banner" hidden role="alert">
-      <span id="auth-banner-msg">Bearer token required for SSE connection.</span>
-      <button type="button" id="auth-banner-open-btn" class="btn btn-xs btn-accent">Set Token</button>
+      <span id="auth-banner-msg">Authentication required for SSE connection.</span>
+      <div class="auth-banner-actions">
+        <button type="button" id="auth-banner-google-btn" class="btn btn-xs btn-google" hidden>
+          <svg class="glyph glyph-xs google-mark" viewBox="0 0 18 18" aria-hidden="true">
+            <path fill="#4285F4" d="M17.64 9.2c0-.64-.06-1.25-.16-1.84H9v3.48h4.84a4.14 4.14 0 0 1-1.8 2.72v2.26h2.92c1.71-1.57 2.68-3.89 2.68-6.62z"/>
+            <path fill="#34A853" d="M9 18c2.43 0 4.47-.8 5.96-2.18l-2.92-2.26c-.8.54-1.84.86-3.04.86-2.34 0-4.33-1.58-5.04-3.71H.96v2.33A9 9 0 0 0 9 18z"/>
+            <path fill="#FBBC05" d="M3.96 10.71A5.41 5.41 0 0 1 3.68 9c0-.59.1-1.17.28-1.71V4.96H.96A9 9 0 0 0 0 9c0 1.45.35 2.82.96 4.04l3-2.33z"/>
+            <path fill="#EA4335" d="M9 3.58c1.32 0 2.51.45 3.44 1.35l2.58-2.59C13.46.89 11.43 0 9 0A9 9 0 0 0 .96 4.96l3 2.33C4.67 5.16 6.66 3.58 9 3.58z"/>
+          </svg>
+          <span>Sign in with Google</span>
+        </button>
+        <button type="button" id="auth-banner-open-btn" class="btn btn-xs btn-accent">Set Token</button>
+      </div>
     </div>
 
     <!-- UPPER HALF: Karen-Inspired Cinematic Optical Stream Stage -->
@@ -634,10 +670,55 @@
     <div class="drawer-body" id="inspector-body"></div>
   </aside>
 
-  <!-- Connection & Token Configuration Modal -->
+  <!-- Connection & Authentication Modal -->
   <dialog id="token-dialog" class="modal-dialog">
     <form method="dialog" id="token-form" class="modal-form">
-      <h2 class="modal-title">Bridge Main Viewer Connection</h2>
+      <h2 class="modal-title">Bridge Authentication &amp; Connection</h2>
+
+      <div id="modal-oauth-section" class="modal-oauth-box" hidden>
+        <div id="modal-oauth-signedout">
+          <p class="modal-desc">
+            Sign in with your Google account to connect automatically without copying a Bearer token.
+          </p>
+          <button type="button" id="modal-google-login-btn" class="btn btn-google btn-full">
+            <svg class="glyph glyph-xs google-mark" viewBox="0 0 18 18" aria-hidden="true">
+              <path fill="#4285F4" d="M17.64 9.2c0-.64-.06-1.25-.16-1.84H9v3.48h4.84a4.14 4.14 0 0 1-1.8 2.72v2.26h2.92c1.71-1.57 2.68-3.89 2.68-6.62z"/>
+              <path fill="#34A853" d="M9 18c2.43 0 4.47-.8 5.96-2.18l-2.92-2.26c-.8.54-1.84.86-3.04.86-2.34 0-4.33-1.58-5.04-3.71H.96v2.33A9 9 0 0 0 9 18z"/>
+              <path fill="#FBBC05" d="M3.96 10.71A5.41 5.41 0 0 1 3.68 9c0-.59.1-1.17.28-1.71V4.96H.96A9 9 0 0 0 0 9c0 1.45.35 2.82.96 4.04l3-2.33z"/>
+              <path fill="#EA4335" d="M9 3.58c1.32 0 2.51.45 3.44 1.35l2.58-2.59C13.46.89 11.43 0 9 0A9 9 0 0 0 .96 4.96l3 2.33C4.67 5.16 6.66 3.58 9 3.58z"/>
+            </svg>
+            <span>Continue with Google</span>
+          </button>
+        </div>
+
+        <div id="modal-oauth-signedin" hidden>
+          <div class="modal-oauth-account">
+            <div class="modal-oauth-identity">
+              <strong id="modal-oauth-name">—</strong>
+              <span class="mono-stat" id="modal-oauth-email">—</span>
+            </div>
+            <span class="auth-admin-pill mono-stat" id="modal-oauth-role">USER</span>
+          </div>
+          <div class="modal-oauth-actions">
+            <button type="button" id="modal-oauth-switch-btn" class="btn btn-xs btn-ghost">Switch Account</button>
+            <button type="button" id="modal-issue-token-btn" class="btn btn-xs btn-subtle">Issue CLI Token</button>
+            <button type="button" id="modal-oauth-logout-btn" class="btn btn-xs btn-ghost">Sign Out</button>
+          </div>
+          <div id="modal-issued-token-box" class="modal-token-output" hidden>
+            <span class="modal-label">One-time API Token (save now for CLI / Connectors)</span>
+            <div class="modal-token-row">
+              <code id="modal-issued-token-val" class="mono-stat"></code>
+              <button type="button" id="modal-copy-token-btn" class="btn btn-xs btn-accent">Copy</button>
+            </div>
+          </div>
+          <div id="modal-oauth-feedback" class="cmd-feedback" hidden></div>
+        </div>
+      </div>
+
+      <div id="modal-oauth-divider" class="modal-divider mono-stat" hidden>
+        <span>or use endpoint / bearer token</span>
+      </div>
+
       <p class="modal-desc">
         Leave endpoint empty for the current Bridge service (<code>:8080</code> default view), or target a remote Bridge URL. Provide an API (<code>n1b_...</code>) or Admin bearer token when required.
       </p>

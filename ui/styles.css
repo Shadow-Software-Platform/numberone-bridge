@@ -210,7 +210,7 @@ code, pre, .mono-stat {
 .diag-val { font-size: 0.73rem; color: var(--text-primary); }
 .diag-good { color: var(--accent-emerald); }
 
-/* Auth Notice */
+/* Auth Notice & Google OAuth Identity Controls */
 .auth-banner {
   flex: 0 0 auto;
   display: flex;
@@ -221,6 +221,107 @@ code, pre, .mono-stat {
   background: var(--accent-coral-soft);
   border-bottom: 1px solid color-mix(in srgb, var(--accent-coral) 35%, transparent);
   font-size: 0.78rem;
+}
+
+.auth-banner-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4rem;
+  flex-shrink: 0;
+}
+
+.btn-google {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.42rem;
+  background: var(--bg-surface);
+  color: var(--text-primary);
+  border: 1px solid var(--border-strong);
+  font-weight: 500;
+}
+
+.btn-google:hover {
+  border-color: var(--accent-cyan);
+  background: var(--bg-elevated);
+}
+
+.google-mark {
+  width: 14px;
+  height: 14px;
+  flex-shrink: 0;
+}
+
+.auth-user-chip {
+  display: inline-flex;
+  align-items: center;
+  border: 1px solid var(--border-subtle);
+  border-radius: 4px;
+  background: var(--bg-surface-warm);
+  overflow: hidden;
+}
+
+.auth-user-chip-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.36rem;
+  padding: 0.16rem 0.44rem;
+  background: transparent;
+  border: none;
+  color: var(--text-primary);
+  font-family: inherit;
+  font-size: 0.72rem;
+  cursor: pointer;
+}
+
+.auth-user-chip-btn:hover {
+  background: var(--bg-elevated);
+}
+
+.auth-user-avatar {
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  background: var(--accent-cyan-soft);
+  border: 1px solid color-mix(in srgb, var(--accent-cyan) 45%, transparent);
+  color: var(--accent-cyan);
+  display: inline-grid;
+  place-items: center;
+  font-family: var(--font-mono);
+  font-size: 0.64rem;
+  font-weight: 600;
+  flex-shrink: 0;
+}
+
+.auth-user-label {
+  max-width: 170px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.auth-admin-pill {
+  padding: 0.06rem 0.32rem;
+  border-radius: 3px;
+  background: var(--accent-emerald-soft);
+  border: 1px solid color-mix(in srgb, var(--accent-emerald) 40%, transparent);
+  color: var(--accent-emerald);
+  font-size: 0.58rem;
+  font-weight: 600;
+  letter-spacing: 0.05em;
+}
+
+.auth-admin-pill.is-member {
+  background: var(--accent-cyan-soft);
+  border-color: color-mix(in srgb, var(--accent-cyan) 35%, transparent);
+  color: var(--accent-cyan);
+}
+
+.auth-signout-btn {
+  border: none;
+  border-left: 1px solid var(--border-subtle);
+  border-radius: 0;
+  padding: 0.2rem 0.36rem;
 }
 
 /* Compact HUD Controls */
@@ -1464,6 +1565,87 @@ code, pre, .mono-stat {
 .modal-field { display: flex; flex-direction: column; gap: 0.25rem; }
 .modal-label { font-family: var(--font-mono); font-size: 0.68rem; text-transform: uppercase; letter-spacing: 0.05em; color: var(--text-muted); }
 .modal-actions { display: flex; justify-content: flex-end; gap: 0.45rem; }
+.modal-oauth-box {
+  display: flex;
+  flex-direction: column;
+  gap: 0.6rem;
+  padding: 0.72rem;
+  border-radius: 6px;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-surface-warm);
+}
+.modal-oauth-box > div {
+  display: flex;
+  flex-direction: column;
+  gap: 0.55rem;
+}
+.modal-oauth-account {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+}
+.modal-oauth-identity {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+.modal-oauth-identity strong {
+  font-size: 0.84rem;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.modal-oauth-identity span {
+  font-size: 0.68rem;
+  color: var(--text-secondary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.modal-oauth-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0.35rem;
+}
+.modal-divider {
+  display: flex;
+  align-items: center;
+  gap: 0.55rem;
+  font-size: 0.64rem;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: var(--text-muted);
+}
+.modal-divider::before,
+.modal-divider::after {
+  content: '';
+  flex: 1;
+  height: 1px;
+  background: var(--border-subtle);
+}
+.modal-token-output {
+  display: flex;
+  flex-direction: column;
+  gap: 0.3rem;
+  padding: 0.5rem;
+  border-radius: 4px;
+  border: 1px solid color-mix(in srgb, var(--accent-emerald) 38%, transparent);
+  background: var(--bg-tail);
+}
+.modal-token-row {
+  display: flex;
+  align-items: center;
+  gap: 0.4rem;
+}
+.modal-token-row code {
+  flex: 1;
+  font-size: 0.68rem;
+  word-break: break-all;
+  color: var(--accent-emerald);
+  user-select: all;
+}
 
 /* ==========================================================================
    Splunk-Style History Time Range Picker (Topbar Dropdown & Popover)

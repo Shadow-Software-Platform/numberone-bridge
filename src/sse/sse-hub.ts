@@ -14,6 +14,7 @@ import { AsyncEventStore } from '../store/async-event-store.js';
 
 export interface SseRuntimeMeta {
   devHeaderAuth: boolean;
+  googleOAuthEnabled?: boolean;
   simulatorAvailable: boolean;
   simulatorRunning: boolean;
   viewerName?: string;
@@ -516,6 +517,7 @@ export class SseHub {
       recentAuditEvents,
       server: {
         devHeaderAuth: meta.devHeaderAuth,
+        googleOAuthEnabled: Boolean(meta.googleOAuthEnabled),
         simulatorAvailable: meta.simulatorAvailable,
         simulatorRunning: meta.simulatorRunning,
         viewerName: meta.viewerName ?? 'bridge-main-viewer',

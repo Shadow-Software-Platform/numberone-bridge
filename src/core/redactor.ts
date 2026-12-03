@@ -79,6 +79,16 @@ const REDACTION_RULES: RedactionRule[] = [
     replace: () => '[REDACTED:GOOGLE_API_KEY]'
   },
   {
+    name: 'google-oauth-token',
+    regex: /\bya29\.[0-9A-Za-z._-]{20,}\b/g,
+    replace: () => '[REDACTED:GOOGLE_OAUTH_TOKEN]'
+  },
+  {
+    name: 'google-client-secret',
+    regex: /\bGOCSPX-[0-9A-Za-z_-]{20,}\b/g,
+    replace: () => '[REDACTED:GOOGLE_CLIENT_SECRET]'
+  },
+  {
     name: 'slack-token',
     regex: /\bxox[baprs]-[0-9A-Za-z-]{10,}\b/g,
     replace: () => '[REDACTED:SLACK_TOKEN]'

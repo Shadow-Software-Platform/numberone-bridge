@@ -35,6 +35,9 @@ export class SseTransport {
       serverPlatform: 'service',
       serverViewerName: 'bridge-main-viewer',
       serverVersion: '',
+      serverGoogleOAuthEnabled: Boolean(
+        typeof window !== 'undefined' && window.__BRIDGE_MAIN_VIEWER_CONFIG__?.googleOAuthEnabled
+      ),
       targetBaseUrl: '',
       heartbeatMs: 15000,
       lastErrorDetail: ''
@@ -93,7 +96,8 @@ export class SseTransport {
     }
 
     const url = `${normalizedBase}/api/v1/sse?${params.toString()}`;
-    const es = new EventSource(url);
+    const isCrossOrigin = normalizedBase.startsWith('http://') || normalizedBase.startsWith('https://');
+    const es = isCrossOrigin ? new EventSource(url, { withCredentials: true }) : new EventSource(url);
     this.eventSource = es;
 
     es.onopen = () => {
@@ -243,6 +247,9 @@ export class SseTransport {
     if (typeof srv.platform === 'string') this.metrics.serverPlatform = srv.platform;
     if (typeof srv.viewerName === 'string') this.metrics.serverViewerName = srv.viewerName;
     if (typeof srv.version === 'string') this.metrics.serverVersion = srv.version;
+    if (typeof srv.googleOAuthEnabled === 'boolean') {
+      this.metrics.serverGoogleOAuthEnabled = srv.googleOAuthEnabled;
+    }
     if (srv.sse) {
       this.metrics.serverEventLoopLagMs = srv.sse.eventLoopLagMs ?? this.metrics.serverEventLoopLagMs;
       this.metrics.serverActiveClients = srv.sse.activeClients ?? this.metrics.serverActiveClients;
@@ -289,15 +296,19 @@ export class SseTransport {
       if (res.ok) {
         const health = await res.json();
         const devAuth = Boolean(health?.features?.devHeaderAuth);
+        const googleOAuth = Boolean(health?.features?.googleOAuthEnabled);
+        this.metrics.serverGoogleOAuthEnabled = googleOAuth;
         if (!devAuth) {
-          // Server is healthy, so EventSource failed because a Bearer token is required or invalid
+          // Server is healthy, so EventSource failed because authentication (Google OAuth or Bearer token) is required
           failedEs.close();
           this.eventSource = null;
           this.metrics.lastErrorDetail = this.credentials.token
-            ? 'Bearer token rejected (HTTP 401). Provide a valid API or Admin token.'
-            : 'Authentication required (HTTP 401). Configure a Bearer token to open SSE.';
+            ? 'Bearer token rejected (HTTP 401). Sign in with Google or provide a valid API/Admin token.'
+            : googleOAuth
+              ? 'Sign in with Google or provide a Bearer token to open the live SSE stream.'
+              : 'Authentication required (HTTP 401). Configure a Bearer token to open SSE.';
           this._setState('unauthorized');
-          this.handlers.onAuthRequired?.(this.metrics.lastErrorDetail);
+          this.handlers.onAuthRequired?.(this.metrics.lastErrorDetail, { googleOAuthEnabled: googleOAuth });
           return;
         }
       }

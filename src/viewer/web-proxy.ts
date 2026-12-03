@@ -142,16 +142,31 @@ export class BridgeViewerWebProxy {
     const upstreamUrl = `${this.targetBridgeUrl}${parsedUrl.pathname}${parsedUrl.search}`;
     const headers: Record<string, string> = {};
 
-    for (const key of ['accept', 'content-type', 'last-event-id', 'authorization', 'x-bridge-principal']) {
+    for (const key of [
+      'accept',
+      'content-type',
+      'cookie',
+      'last-event-id',
+      'authorization',
+      'x-bridge-principal',
+      'x-requested-with',
+      'origin',
+      'referer',
+      'sec-fetch-site'
+    ]) {
       const val = req.headers[key];
       if (typeof val === 'string' && val.length > 0) {
         headers[key] = val;
       }
     }
+    if (typeof req.headers.host === 'string' && req.headers.host.length > 0) {
+      headers['x-forwarded-host'] = req.headers.host;
+      headers['x-forwarded-proto'] = 'http';
+    }
 
     if (this.token && !headers.authorization) {
       headers.authorization = `Bearer ${this.token}`;
-    } else if (this.principal && !headers['x-bridge-principal'] && !headers.authorization) {
+    } else if (this.principal && !headers['x-bridge-principal'] && !headers.authorization && !headers.cookie) {
       headers['x-bridge-principal'] = this.principal;
     }
 
@@ -172,12 +187,26 @@ export class BridgeViewerWebProxy {
         method,
         headers,
         body: bodyBuf ? new Uint8Array(bodyBuf) : undefined,
+        redirect: 'manual',
         signal: abortController.signal
       });
 
       res.statusCode = upstream.status;
       const contentType = upstream.headers.get('content-type');
       if (contentType) res.setHeader('Content-Type', contentType);
+      const location = upstream.headers.get('location');
+      if (location) res.setHeader('Location', location);
+
+      const getSetCookie = (upstream.headers as unknown as { getSetCookie?: () => string[] }).getSetCookie;
+      const setCookies =
+        typeof getSetCookie === 'function'
+          ? getSetCookie.call(upstream.headers)
+          : upstream.headers.get('set-cookie')
+            ? [upstream.headers.get('set-cookie')!]
+            : [];
+      if (setCookies.length > 0) {
+        res.setHeader('Set-Cookie', setCookies);
+      }
 
       const isSse = contentType?.includes('text/event-stream');
       if (isSse) {

@@ -124,6 +124,13 @@ Serve options:
   --config <file.json>            Load service configuration from a JSON file (BRIDGE_CONFIG_FILE)
   --service                       Run in OS/cloud service mode (0.0.0.0, JSON logs, OS service data dir)
   --admin-token <token>           Admin bearer token (default: BRIDGE_ADMIN_TOKEN)
+  --google-client-id <id>         Google OAuth 2.0 Client ID (BRIDGE_GOOGLE_CLIENT_ID)
+  --google-client-secret <sec>    Google OAuth 2.0 Client Secret (BRIDGE_GOOGLE_CLIENT_SECRET)
+  --google-redirect-uri <url>     Optional explicit OAuth callback URL (BRIDGE_GOOGLE_REDIRECT_URI)
+  --admin-emails <list>           Comma-separated admin emails (default: onimurasame@gmail.com)
+  --google-allowed-emails <list>  Optional comma-separated allowlist of non-admin emails
+  --google-allowed-domains <list> Optional comma-separated allowlist of email/Workspace domains
+  --google-allow-any-email        Allow any verified Google account to sign in as a standard RBAC user
   --dev-auth                      Enable X-Bridge-Principal header switching (dev/demo only)
   --demo                          Seed multi-tenant demo topology, enable dev auth & live stream simulator
   --api-only                      Disable built-in ${VIEWER_PRODUCT_NAME} web view (for external UI hosting)
@@ -518,7 +525,8 @@ async function main(): Promise<void> {
     port: cfg.port,
     auth: {
       adminToken: cfg.adminToken,
-      allowDevHeaderAuth: cfg.allowDevHeaderAuth
+      allowDevHeaderAuth: cfg.allowDevHeaderAuth,
+      ...(cfg.googleOAuth ? { googleOAuth: cfg.googleOAuth } : {})
     },
     serveUi: cfg.serveUi,
     uiDir: cfg.uiDir,
@@ -539,10 +547,17 @@ async function main(): Promise<void> {
     viewer: cfg.serveUi ? `${VIEWER_PRODUCT_NAME} (${addr.url}/)` : 'disabled (--api-only)',
     sseEndpoint: `${addr.url}/api/v1/sse`,
     healthEndpoint: `${addr.url}/api/v1/health/ready`,
+    googleOAuth: cfg.googleOAuth ? 'enabled' : 'disabled',
     platform: cfg.platformInfo.platform,
     dataDir: path.resolve(cfg.dataDir),
     version
   });
+  if (cfg.googleOAuth) {
+    logger.info('google oauth enabled', {
+      callbackUrl: cfg.googleOAuth.redirectUri ?? `${addr.url}/api/v1/auth/google/callback`,
+      adminEmailCount: cfg.googleOAuth.adminEmails?.length ?? 1
+    });
+  }
   if (cfg.platformInfo.cloudFoundry) {
     logger.info('cloud-foundry runtime bound', {
       appName: cfg.platformInfo.cloudFoundry.applicationName,

@@ -6,8 +6,9 @@
   - Every tenant, group, repository, RBAC grant/revoke, API token issuance/revocation, and ingested `@shadow-software-platform/numberone` stream event is persisted as an immutable, SHA-256 hash-chained `BridgeEvent` (`prevHash` -> `hash` via canonical JSON serialization in `src/core/hash.ts`) across segmented NDJSON journal files (`src/store/async-event-store.ts`).
   - Cold boot `open()` and `n1-bridge verify` validate chain continuity fail-closed; tampering with any historical line invalidates the chain.
   - CQRS read-model projections (`src/projections/bridge-projection.ts`) verify snapshot digests and rebuild deterministically from seq 1 via O(1)-memory async streaming replay.
-- **Hierarchical Multi-Tenant RBAC & Token Authentication (CWE-285 / CWE-306 / CWE-208)**:
-  - All `/api/v1/*` endpoints except `/api/v1/health` require authentication (`src/server/auth.ts`).
+- **Hierarchical Multi-Tenant RBAC, Google OAuth 2.0 / OIDC & Token Authentication (CWE-285 / CWE-306 / CWE-208 / CWE-352 / CWE-601)**:
+  - All `/api/v1/*` endpoints except `/api/v1/health*` and `/api/v1/auth/*` require authentication (`src/server/auth.ts`).
+  - Optional zero-dependency Google OAuth 2.0 + OIDC (`src/server/google-oauth.ts`) enforces Authorization Code + PKCE (`S256`), cryptographic `state` & OIDC `nonce`, strict `RS256` signature verification against Google JWKS, `email_verified === true`, fail-closed email/domain authorization (default admin `onimurasame@gmail.com`), open-redirect `returnTo` validation, HKDF-SHA256-derived HMAC-SHA256 HttpOnly `SameSite=Lax` session cookies, server-side `sid` revocation on logout, and Origin/Referer/`Sec-Fetch-Site`/MIME CSRF verification on all cookie-authenticated mutations.
   - `BRIDGE_ADMIN_TOKEN` is compared in constant time via SHA-256 digests (`timingSafeHexEquals`).
   - Issued API bearer tokens (`n1b_*`) are persisted strictly as SHA-256 hashes in the event journal (`ApiTokenRecord`); raw token values are returned once at issuance and never stored on disk.
   - Development header auth (`X-Bridge-Principal` / `?principal=`) is **disabled by default** (`BRIDGE_ALLOW_DEV_HEADER_AUTH=false`) and must never be enabled in production.

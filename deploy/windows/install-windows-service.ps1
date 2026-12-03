@@ -18,6 +18,10 @@ param(
   [string]$HostAddress = '0.0.0.0',
   [int]$Port = 8080,
   [string]$AdminToken = $env:BRIDGE_ADMIN_TOKEN,
+  [string]$GoogleClientId = $env:BRIDGE_GOOGLE_CLIENT_ID,
+  [string]$GoogleClientSecret = $env:BRIDGE_GOOGLE_CLIENT_SECRET,
+  [string]$GoogleRedirectUri = $env:BRIDGE_GOOGLE_REDIRECT_URI,
+  [string]$AdminEmails = $(if ($env:BRIDGE_ADMIN_EMAILS) { $env:BRIDGE_ADMIN_EMAILS } else { 'onimurasame@gmail.com' }),
   [string]$NodeExe = '',
   [ValidateSet('auto', 'winsw', 'nssm', 'task')]
   [string]$ServiceWrapper = 'auto',
@@ -103,7 +107,19 @@ $configObj = [ordered]@{
   logFile            = (Join-Path $LogDir 'numberone-bridge.log')
   shutdownDrainMs    = 2000
 }
-$configObj | ConvertTo-Json -Depth 4 | Set-Content -Path $EnvConfigPath -Encoding UTF8
+if (-not [string]::IsNullOrWhiteSpace($GoogleClientId) -and -not [string]::IsNullOrWhiteSpace($GoogleClientSecret)) {
+  $adminEmailList = @($AdminEmails -split '[,;\s]+' | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+  $googleCfg = [ordered]@{
+    clientId     = $GoogleClientId
+    clientSecret = $GoogleClientSecret
+    adminEmails  = $adminEmailList
+  }
+  if (-not [string]::IsNullOrWhiteSpace($GoogleRedirectUri)) {
+    $googleCfg.redirectUri = $GoogleRedirectUri
+  }
+  $configObj.googleOAuth = $googleCfg
+}
+$configObj | ConvertTo-Json -Depth 5 | Set-Content -Path $EnvConfigPath -Encoding UTF8
 
 # Restrict ACLs on ProgramData folder (SYSTEM + Administrators + NetworkService)
 & icacls (Split-Path $DataDir -Parent) /inheritance:r /grant:r "SYSTEM:(OI)(CI)F" "Administrators:(OI)(CI)F" "NETWORK SERVICE:(OI)(CI)M" | Out-Null

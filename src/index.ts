@@ -16,6 +16,7 @@ export * from './runtime/config.js';
 export * from './runtime/logger.js';
 export * from './runtime/service-templates.js';
 export * from './server/auth.js';
+export * from './server/google-oauth.js';
 export * from './server/http-server.js';
 export * from './viewer/sse-client.js';
 export * from './viewer/terminal-hud.js';

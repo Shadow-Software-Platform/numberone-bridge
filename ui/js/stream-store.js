@@ -529,8 +529,12 @@ export class BridgeStreamStore {
     this.bridgeSeq = 0;
     this.bridgeHash = '';
     this.actor = null;
+    this.authErrorCode = null;
     this.server = {
       devHeaderAuth: false,
+      googleOAuthEnabled: Boolean(
+        typeof window !== 'undefined' && window.__BRIDGE_MAIN_VIEWER_CONFIG__?.googleOAuthEnabled
+      ),
       simulatorAvailable: false,
       simulatorRunning: false,
       heartbeatMs: 15000
@@ -637,13 +641,32 @@ export class BridgeStreamStore {
 
   markTransportDirty() {
     this._dirty.transport = true;
+    this._dirty.runtime = true;
     this.scheduleFlush();
+  }
+
+  setAuthError(code) {
+    this.authErrorCode = code || null;
+    this._dirty.transport = true;
+    this._dirty.runtime = true;
+    this.scheduleFlush();
+  }
+
+  setGoogleOAuthEnabled(enabled) {
+    const next = Boolean(enabled);
+    if (this.server.googleOAuthEnabled !== next) {
+      this.server = { ...this.server, googleOAuthEnabled: next };
+      this._dirty.runtime = true;
+      this._dirty.transport = true;
+      this.scheduleFlush();
+    }
   }
 
   resetForPrincipalSwitch() {
     this.hydrated = false;
     this.bridgeSeq = 0;
     this.bridgeHash = '';
+    this.actor = null;
     this.tenantsById.clear();
     this.groupsById.clear();
     this.streamsById.clear();
@@ -678,6 +701,8 @@ export class BridgeStreamStore {
     this._dirty.audit = true;
     this._dirty.auditFullReset = true;
     this._dirty.selectors = true;
+    this._dirty.runtime = true;
+    this._dirty.transport = true;
     this._dirty.inspector = true;
     this._dirty.inspectorRebuild = true;
     this.scheduleFlush();
@@ -841,6 +866,7 @@ export class BridgeStreamStore {
   applySnapshot(payload, kind = 'snapshot') {
     if (!payload) return;
     this.hydrated = true;
+    this.authErrorCode = null;
     this.bridgeSeq = payload.bridgeSeq ?? this.bridgeSeq;
     this.bridgeHash = payload.bridgeHash ?? this.bridgeHash;
     if (payload.actor) this.actor = payload.actor;
@@ -857,6 +883,10 @@ export class BridgeStreamStore {
       this.server = {
         ...this.server,
         devHeaderAuth: Boolean(payload.server.devHeaderAuth),
+        googleOAuthEnabled:
+          typeof payload.server.googleOAuthEnabled === 'boolean'
+            ? payload.server.googleOAuthEnabled
+            : this.server.googleOAuthEnabled,
         simulatorAvailable: Boolean(payload.server.simulatorAvailable),
         simulatorRunning: Boolean(payload.server.simulatorRunning),
         heartbeatMs: payload.server.heartbeatMs ?? this.server.heartbeatMs

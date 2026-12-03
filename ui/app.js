@@ -57,8 +57,17 @@ const authState = {
   principal: 'system:admin'
 };
 
+function getSafeApiBase() {
+  return authState.baseUrl === defaultBasePath
+    ? defaultBasePath
+    : sanitizeRemoteEndpoint(authState.baseUrl) || defaultBasePath;
+}
+
 function commandHeaders() {
-  const headers = { 'Content-Type': 'application/json' };
+  const headers = {
+    'Content-Type': 'application/json',
+    'X-Requested-With': 'numberone-bridge'
+  };
   if (authState.token) {
     headers.Authorization = `Bearer ${authState.token}`;
   } else if (store.server.devHeaderAuth && authState.principal) {
@@ -75,14 +84,13 @@ async function sendCommand(apiPath, method, bodyObj = {}) {
   if (typeof apiPath !== 'string' || !apiPath.startsWith('/api/v1/')) {
     throw new Error('Invalid Bridge API command path.');
   }
-  const safeBase =
-    authState.baseUrl === defaultBasePath
-      ? defaultBasePath
-      : sanitizeRemoteEndpoint(authState.baseUrl) || defaultBasePath;
+  const safeBase = getSafeApiBase();
+  const isCrossOrigin = safeBase.startsWith('http://') || safeBase.startsWith('https://');
   const targetUrl = `${safeBase}${apiPath}`;
   const init = {
     method,
-    headers: commandHeaders()
+    headers: commandHeaders(),
+    credentials: isCrossOrigin ? 'include' : 'same-origin'
   };
   if (method !== 'DELETE' || (bodyObj && Object.keys(bodyObj).length > 0)) {
     init.body = JSON.stringify(bodyObj);
@@ -95,6 +103,27 @@ async function sendCommand(apiPath, method, bodyObj = {}) {
     throw new Error(msg);
   }
   return data;
+}
+
+function startGoogleLogin() {
+  const safeBase = getSafeApiBase();
+  const returnTo = `${window.location.pathname}${window.location.search}`;
+  const loginUrl = `${safeBase}/api/v1/auth/google/login?returnTo=${encodeURIComponent(returnTo)}`;
+  window.location.assign(loginUrl);
+}
+
+async function signOutOAuth() {
+  try {
+    await sendCommand('/api/v1/auth/logout', 'POST', {});
+  } catch {
+    // Even if server logout returned an error, clear local session state and reconnect
+  }
+  const dialog = $('token-dialog');
+  if (dialog?.open) dialog.close();
+  store.setAuthError(null);
+  renderer.resetCaches();
+  store.resetForPrincipalSwitch();
+  connectActiveSse({ resumeCursor: false });
 }
 
 function showCommandFeedback(message, isError = false) {
@@ -245,7 +274,12 @@ const transport = new SseTransport({
   onHeartbeat: (payload) => store.applyHeartbeat(payload),
   onRuntimeStatus: (payload) => store.applyRuntimeStatus(payload),
   onIntegrityVerified: (report) => store.applyIntegrityReport(report),
-  onAuthRequired: () => store.markTransportDirty()
+  onAuthRequired: (_msg, info) => {
+    if (info && typeof info.googleOAuthEnabled === 'boolean') {
+      store.setGoogleOAuthEnabled(info.googleOAuthEnabled);
+    }
+    store.markTransportDirty();
+  }
 });
 
 function connectActiveSse({ resumeCursor = true } = {}) {
@@ -569,12 +603,94 @@ function wireEvents() {
   });
   $('diag-resync-btn').addEventListener('click', () => transport.reconnectFresh());
 
-  // Auth banner
-  $('auth-banner-open-btn').addEventListener('click', () => {
+  // Auth banner & topbar Google OAuth controls
+  const openAuthDialog = () => {
+    const dialogEl = $('token-dialog');
     const ep = $('endpoint-input');
     if (ep) ep.value = authState.baseUrl === defaultBasePath ? '' : authState.baseUrl;
     $('token-input').value = authState.token;
-    $('token-dialog').showModal();
+
+    const oauthEnabled = Boolean(
+      store.server.googleOAuthEnabled || transport.getMetrics().serverGoogleOAuthEnabled
+    );
+    const oauthSec = $('modal-oauth-section');
+    const oauthDiv = $('modal-oauth-divider');
+    const signedOutEl = $('modal-oauth-signedout');
+    const signedInEl = $('modal-oauth-signedin');
+    const issuedBox = $('modal-issued-token-box');
+    const oauthFb = $('modal-oauth-feedback');
+
+    if (oauthSec) oauthSec.hidden = !oauthEnabled;
+    if (oauthDiv) oauthDiv.hidden = !oauthEnabled;
+    if (issuedBox) issuedBox.hidden = true;
+    if (oauthFb) oauthFb.hidden = true;
+
+    const isGoogle = Boolean(store.actor && store.actor.authMethod === 'google_oauth');
+    if (signedOutEl) signedOutEl.hidden = isGoogle;
+    if (signedInEl) {
+      signedInEl.hidden = !isGoogle;
+      if (isGoogle) {
+        const nameEl = $('modal-oauth-name');
+        const emailEl = $('modal-oauth-email');
+        const roleEl = $('modal-oauth-role');
+        if (nameEl) nameEl.textContent = store.actor.displayName || store.actor.principalId;
+        if (emailEl) emailEl.textContent = store.actor.email || store.actor.principalId;
+        if (roleEl) {
+          roleEl.textContent = store.actor.isSystemAdmin ? 'SYSTEM ADMIN' : 'MEMBER';
+          roleEl.classList.toggle('is-member', !store.actor.isSystemAdmin);
+        }
+      }
+    }
+    dialogEl?.showModal();
+  };
+
+  $('auth-banner-open-btn').addEventListener('click', openAuthDialog);
+  $('auth-banner-google-btn')?.addEventListener('click', startGoogleLogin);
+  $('topbar-google-signin-btn')?.addEventListener('click', startGoogleLogin);
+  $('auth-user-chip-btn')?.addEventListener('click', openAuthDialog);
+  $('auth-signout-btn')?.addEventListener('click', () => void signOutOAuth());
+  $('modal-google-login-btn')?.addEventListener('click', startGoogleLogin);
+  $('modal-oauth-switch-btn')?.addEventListener('click', startGoogleLogin);
+  $('modal-oauth-logout-btn')?.addEventListener('click', () => void signOutOAuth());
+  $('modal-issue-token-btn')?.addEventListener('click', async () => {
+    const fb = $('modal-oauth-feedback');
+    const box = $('modal-issued-token-box');
+    const val = $('modal-issued-token-val');
+    if (fb) fb.hidden = true;
+    try {
+      const targetPrincipal = store.actor?.isSystemAdmin
+        ? 'system:admin'
+        : store.actor?.principalId;
+      if (!targetPrincipal) throw new Error('Sign in before issuing a CLI token.');
+      const res = await sendCommand('/api/v1/tokens', 'POST', {
+        principalId: targetPrincipal,
+        label: `cli-${new Date().toISOString().slice(0, 10)}`
+      });
+      if (val) val.textContent = res.rawToken || '';
+      if (box) box.hidden = false;
+    } catch (err) {
+      if (fb) {
+        fb.hidden = false;
+        fb.className = 'cmd-feedback err';
+        fb.textContent = err.message || 'Could not issue API token.';
+      }
+    }
+  });
+  $('modal-copy-token-btn')?.addEventListener('click', async () => {
+    const val = $('modal-issued-token-val')?.textContent || '';
+    const btn = $('modal-copy-token-btn');
+    if (!val || !navigator.clipboard) return;
+    try {
+      await navigator.clipboard.writeText(val);
+      if (btn) {
+        btn.textContent = 'Copied';
+        setTimeout(() => {
+          btn.textContent = 'Copy';
+        }, 1600);
+      }
+    } catch {
+      // Clipboard unavailable in insecure contexts; token remains selectable in <code>
+    }
   });
 
   // Grouping tabs (Tenant / Category / Owner — 0ms client-side + smooth sliding indicator)
@@ -672,14 +788,9 @@ function wireEvents() {
   $('inspector-close-btn').addEventListener('click', () => store.closeInspector());
   $('inspector-backdrop').addEventListener('click', () => store.closeInspector());
 
-  // Connection & Token modal
+  // Connection & Authentication modal
   const dialog = $('token-dialog');
-  $('auth-token-btn').addEventListener('click', () => {
-    const ep = $('endpoint-input');
-    if (ep) ep.value = authState.baseUrl === defaultBasePath ? '' : authState.baseUrl;
-    $('token-input').value = authState.token;
-    dialog.showModal();
-  });
+  $('auth-token-btn').addEventListener('click', openAuthDialog);
   $('token-clear-btn').addEventListener('click', () => {
     authState.token = '';
     authState.baseUrl = defaultBasePath;
@@ -848,6 +959,20 @@ function bootstrap() {
   initTheme();
   wireEvents();
 
+  // Extract any allowlisted OAuth callback error code and clean the browser URL bar
+  try {
+    const curUrl = new URL(window.location.href);
+    const errCode = curUrl.searchParams.get('authError');
+    if (errCode === 'email_not_allowed' || errCode === 'oauth_cancelled' || errCode === 'oauth_failed') {
+      store.setAuthError(errCode);
+      curUrl.searchParams.delete('authError');
+      const cleaned = `${curUrl.pathname}${curUrl.searchParams.toString() ? `?${curUrl.searchParams.toString()}` : ''}${curUrl.hash}`;
+      window.history.replaceState({}, '', cleaned);
+    }
+  } catch {
+    // Ignore URL parsing issues
+  }
+
   const canvasEl = $('karen-stream-canvas');
   if (canvasEl) {
     karenCanvas = new KarenStreamCanvas(canvasEl, store, {
@@ -861,6 +986,7 @@ function bootstrap() {
   }
 
   renderer.syncHudChrome(store);
+  renderer.renderRuntimeControls(store, transport.getMetrics());
   renderer.renderTimeRangeChrome(store, store.getTimeWindowBounds(Date.now()));
   requestAnimationFrame(() => updatePerspectiveIndicator());
   window.addEventListener('resize', () => updatePerspectiveIndicator());

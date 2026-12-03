@@ -204,7 +204,7 @@ export const PrincipalIdSchema = z
   .string()
   .min(2)
   .max(128)
-  .regex(/^[a-zA-Z0-9][a-zA-Z0-9:._@-]*$/, 'Invalid principal identifier');
+  .regex(/^[a-zA-Z0-9][a-zA-Z0-9:._@+-]*$/, 'Invalid principal identifier');
 
 export const EntityStatusSchema = z.enum(['active', 'archived']);
 export type EntityStatus = z.infer<typeof EntityStatusSchema>;
@@ -706,8 +706,10 @@ export interface AggregatedView {
 export interface AuthenticatedPrincipal {
   principalId: string;
   displayName: string;
+  email?: string;
+  picture?: string;
   isSystemAdmin: boolean;
-  authMethod: 'admin_token' | 'api_token' | 'dev_header';
+  authMethod: 'admin_token' | 'api_token' | 'google_oauth' | 'dev_header';
 }
 
 export interface JournalBounds {

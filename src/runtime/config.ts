@@ -1,5 +1,12 @@
 import fsp from 'node:fs/promises';
 import path from 'node:path';
+import {
+  CookieSecureMode,
+  DEFAULT_ADMIN_EMAILS,
+  GoogleOAuthConfig,
+  normalizeDomainList,
+  normalizeEmailList
+} from '../server/google-oauth.js';
 
 export const DEFAULT_BRIDGE_PORT = 8080;
 export const VIEWER_PRODUCT_NAME = 'bridge-main-viewer';
@@ -43,12 +50,27 @@ export interface BridgeTlsConfig {
   requestClientCert?: boolean;
 }
 
+export interface BridgeGoogleOAuthConfigFile {
+  clientId?: string;
+  clientSecret?: string;
+  redirectUri?: string;
+  adminEmails?: string[];
+  allowedEmails?: string[];
+  allowedDomains?: string[];
+  allowAnyEmail?: boolean;
+  sessionSecret?: string;
+  sessionTtlSeconds?: number;
+  cookieSecure?: CookieSecureMode;
+}
+
 export interface BridgeServiceConfigFile {
   host?: string;
   port?: number;
   dataDir?: string;
   adminToken?: string;
   allowDevHeaderAuth?: boolean;
+  googleOAuth?: BridgeGoogleOAuthConfigFile;
+  adminEmails?: string[];
   serveUi?: boolean;
   uiDir?: string;
   corsOrigin?: string;
@@ -72,6 +94,7 @@ export interface ResolvedBridgeServiceConfig {
   dataDir: string;
   adminToken?: string;
   allowDevHeaderAuth: boolean;
+  googleOAuth?: GoogleOAuthConfig;
   serveUi: boolean;
   uiDir?: string;
   corsOrigin?: string;
@@ -478,12 +501,108 @@ export async function resolveBridgeServiceConfig(options: {
         }
       : undefined;
 
+  const parseListString = (raw?: string): string[] | undefined => {
+    if (!raw || raw.trim().length === 0) return undefined;
+    const parts = raw
+      .split(/[,\s;]+/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+    return parts.length > 0 ? parts : undefined;
+  };
+
+  const googleClientId =
+    flagString(flags, 'google-client-id') ??
+    (env.BRIDGE_GOOGLE_CLIENT_ID?.trim() || undefined) ??
+    fileCfg.googleOAuth?.clientId?.trim();
+  const googleClientSecret =
+    flagString(flags, 'google-client-secret') ??
+    (env.BRIDGE_GOOGLE_CLIENT_SECRET?.trim() || undefined) ??
+    fileCfg.googleOAuth?.clientSecret?.trim();
+
+  if (Boolean(googleClientId) !== Boolean(googleClientSecret)) {
+    throw new Error(
+      'Incomplete Google OAuth configuration: both BRIDGE_GOOGLE_CLIENT_ID (--google-client-id) and BRIDGE_GOOGLE_CLIENT_SECRET (--google-client-secret) are required.'
+    );
+  }
+
+  let googleOAuth: GoogleOAuthConfig | undefined;
+  if (googleClientId && googleClientSecret) {
+    const rawAdminEmails =
+      parseListString(flagString(flags, 'admin-emails')) ??
+      parseListString(env.BRIDGE_ADMIN_EMAILS) ??
+      fileCfg.googleOAuth?.adminEmails ??
+      fileCfg.adminEmails;
+    const normalizedAdminEmails = normalizeEmailList(rawAdminEmails);
+    const adminEmails =
+      normalizedAdminEmails.length > 0 ? normalizedAdminEmails : [...DEFAULT_ADMIN_EMAILS];
+
+    const allowedEmails = normalizeEmailList(
+      parseListString(flagString(flags, 'google-allowed-emails')) ??
+        parseListString(env.BRIDGE_GOOGLE_ALLOWED_EMAILS) ??
+        fileCfg.googleOAuth?.allowedEmails
+    );
+    const allowedDomains = normalizeDomainList(
+      parseListString(flagString(flags, 'google-allowed-domains')) ??
+        parseListString(env.BRIDGE_GOOGLE_ALLOWED_DOMAINS) ??
+        fileCfg.googleOAuth?.allowedDomains
+    );
+    const allowAnyEmail =
+      flagBool(flags, 'google-allow-any-email') ??
+      envBool(env, 'BRIDGE_GOOGLE_ALLOW_ANY_EMAIL') ??
+      fileCfg.googleOAuth?.allowAnyEmail ??
+      false;
+    const redirectUri =
+      flagString(flags, 'google-redirect-uri') ??
+      (env.BRIDGE_GOOGLE_REDIRECT_URI?.trim() || undefined) ??
+      fileCfg.googleOAuth?.redirectUri?.trim();
+    const sessionSecret =
+      flagString(flags, 'session-secret') ??
+      (env.BRIDGE_OAUTH_SESSION_SECRET?.trim() || undefined) ??
+      fileCfg.googleOAuth?.sessionSecret?.trim();
+    const sessionTtlRaw =
+      flagString(flags, 'session-ttl') ??
+      env.BRIDGE_OAUTH_SESSION_TTL_SECONDS ??
+      fileCfg.googleOAuth?.sessionTtlSeconds;
+    const sessionTtlSeconds =
+      sessionTtlRaw !== undefined && sessionTtlRaw !== ''
+        ? parsePositiveInt(sessionTtlRaw, 7 * 24 * 3600)
+        : undefined;
+    const cookieSecureRaw = (
+      flagString(flags, 'oauth-cookie-secure') ??
+      env.BRIDGE_OAUTH_COOKIE_SECURE ??
+      fileCfg.googleOAuth?.cookieSecure ??
+      'auto'
+    )
+      .trim()
+      .toLowerCase();
+    const cookieSecure: CookieSecureMode =
+      cookieSecureRaw === 'true' || cookieSecureRaw === '1'
+        ? 'true'
+        : cookieSecureRaw === 'false' || cookieSecureRaw === '0'
+          ? 'false'
+          : 'auto';
+
+    googleOAuth = {
+      clientId: googleClientId,
+      clientSecret: googleClientSecret,
+      ...(redirectUri ? { redirectUri } : {}),
+      adminEmails,
+      ...(allowedEmails.length > 0 ? { allowedEmails } : {}),
+      ...(allowedDomains.length > 0 ? { allowedDomains } : {}),
+      allowAnyEmail,
+      ...(sessionSecret ? { sessionSecret } : {}),
+      ...(sessionTtlSeconds !== undefined ? { sessionTtlSeconds } : {}),
+      cookieSecure
+    };
+  }
+
   return {
     host,
     port,
     dataDir,
     adminToken,
     allowDevHeaderAuth,
+    ...(googleOAuth ? { googleOAuth } : {}),
     serveUi,
     uiDir,
     corsOrigin,
