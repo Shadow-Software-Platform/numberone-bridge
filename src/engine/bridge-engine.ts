@@ -46,7 +46,7 @@ import {
   planRevokeGroupRole,
   planRevokeRepoRole,
   planRevokeTenantRole,
-  planSetPrincipalPassword,
+  planUpdatePrincipalHash,
   planTransferRepoOwnership,
   planUpdateGroup,
   planUpdatePrincipal,
@@ -326,7 +326,7 @@ export class BridgeEngine {
       const toCommit: AppendBridgeEventInput[] = [...planned];
       if (computedPasswordHash) {
         toCommit.push(
-          ...planSetPrincipalPassword(this.projection, actor, principalId, computedPasswordHash)
+          ...planUpdatePrincipalHash(this.projection, actor, principalId, computedPasswordHash)
         );
       }
       const events = await this.commitPlannedEvents(toCommit);
@@ -366,7 +366,7 @@ export class BridgeEngine {
     passwordHash: string
   ) {
     return this.commandQueue.enqueue(async () => {
-      const planned = planSetPrincipalPassword(this.projection, actor, principalId, passwordHash);
+      const planned = planUpdatePrincipalHash(this.projection, actor, principalId, passwordHash);
       const events = await this.commitPlannedEvents(planned);
       return {
         principal: sanitizePrincipal(this.projection.principals[principalId]!),

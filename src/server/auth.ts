@@ -125,9 +125,9 @@ export function authenticateRequest(
     config.localAuth instanceof LocalAuthManager ? config.localAuth : undefined;
 
   if (googleProvider) {
-    const oauthPrincipal = googleProvider.verifySessionFromRequest(req, projection);
-    if (oauthPrincipal) {
-      return oauthPrincipal;
+    const verifiedGoogleActor = googleProvider.verifySessionFromRequest(req, projection);
+    if (verifiedGoogleActor) {
+      return verifiedGoogleActor;
     }
   }
 

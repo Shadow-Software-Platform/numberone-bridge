@@ -440,7 +440,7 @@ export function planDeletePrincipal(
   return events;
 }
 
-export function planSetPrincipalPassword(
+export function planUpdatePrincipalHash(
   projection: BridgeProjection,
   actor: AuthenticatedPrincipal,
   principalId: string,
