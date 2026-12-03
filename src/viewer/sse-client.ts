@@ -1,4 +1,4 @@
-import type { AggregationGroupBy, JournalIntegrityReport } from '../core/types.js';
+import type { AggregationGroupBy, JournalIntegrityReport, PromptTraceView } from '../core/types.js';
 
 export interface ViewerStreamEvent {
   repoId: string;
@@ -15,6 +15,7 @@ export interface ViewerStreamEvent {
   sourceTimestamp?: string;
   bridgeSeq?: number;
   bridgeHash?: string;
+  promptTrace?: PromptTraceView;
 }
 
 export interface ViewerStreamRecord {
@@ -427,6 +428,10 @@ export class BridgeViewerSseClient {
             sourceTimestamp: typeof ev.sourceTimestamp === 'string' ? ev.sourceTimestamp : undefined,
             ingestedAt: typeof ev.ingestedAt === 'string' ? ev.ingestedAt : undefined
           });
+          const promptTrace =
+            ev.promptTrace && typeof ev.promptTrace === 'object' && !Array.isArray(ev.promptTrace)
+              ? (ev.promptTrace as PromptTraceView)
+              : undefined;
           return {
             repoId,
             repoName: String(s.name ?? repoId),
@@ -439,7 +444,8 @@ export class BridgeViewerSseClient {
             sizeBytes: Number(ev.payloadBytes ?? ev.sizeBytes ?? 0),
             latencyMs,
             ingestedAt: String(ev.ingestedAt ?? new Date().toISOString()),
-            sourceTimestamp: typeof ev.sourceTimestamp === 'string' ? ev.sourceTimestamp : undefined
+            sourceTimestamp: typeof ev.sourceTimestamp === 'string' ? ev.sourceTimestamp : undefined,
+            ...(promptTrace ? { promptTrace } : {})
           };
         });
 
@@ -504,6 +510,11 @@ export class BridgeViewerSseClient {
         })
       : 0;
 
+    const rawPromptTrace =
+      rawEv && rawEv.promptTrace && typeof rawEv.promptTrace === 'object' && !Array.isArray(rawEv.promptTrace)
+        ? (rawEv.promptTrace as PromptTraceView)
+        : undefined;
+
     const ev: ViewerStreamEvent | null = rawEv
       ? {
           repoId,
@@ -519,7 +530,8 @@ export class BridgeViewerSseClient {
           ingestedAt: String(rawEv.ingestedAt ?? new Date().toISOString()),
           sourceTimestamp: typeof rawEv.sourceTimestamp === 'string' ? rawEv.sourceTimestamp : undefined,
           bridgeSeq: typeof payload.bridgeSeq === 'number' ? payload.bridgeSeq : undefined,
-          bridgeHash: typeof payload.bridgeHash === 'string' ? payload.bridgeHash : undefined
+          bridgeHash: typeof payload.bridgeHash === 'string' ? payload.bridgeHash : undefined,
+          ...(rawPromptTrace ? { promptTrace: rawPromptTrace } : {})
         }
       : null;
 

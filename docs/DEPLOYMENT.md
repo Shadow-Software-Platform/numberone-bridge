@@ -65,6 +65,9 @@ n1-bridge service status        --url http://127.0.0.1:8080
   sudo BRIDGE_PORT=8080 BRIDGE_ADMIN_TOKEN="<secret>" ./deploy/linux/install-linux-service.sh
   ```
   Creates dedicated unprivileged user `n1bridge`, hardens systemd (`ProtectSystem=strict`, `NoNewPrivileges=yes`, `CapabilityBoundingSet=`), symlinks `n1-bridge` & `bridge-main-viewer` into `/usr/local/bin/`, and verifies `:8080/api/v1/health/ready`.
+- **Antigravity Chat Transcript Watcher (`connect-antigravity`)**: Tails `~/.gemini/antigravity/brain` and `~/.gemini/jetski/brain` `transcript.jsonl` files non-blockingly with secret redaction and persistent byte-offset checkpoints into any registered Bridge stream:
+  - Linux (`systemd --user`): `./deploy/linux/install-antigravity-watcher.sh` (uninstall via `./deploy/linux/uninstall-antigravity-watcher.sh`).
+  - Windows (Logon Scheduled Task): `.\deploy\windows\install-antigravity-watcher.ps1 -BridgeUrl http://<bridge-host>:8080 -RepoId rep_... -Token n1b_...`.
 - **Reverse Proxies**: Pre-tuned unbuffered SSE templates for **NGINX** (`nginx.conf`), **Caddy** (`caddy.Caddyfile`), **HAProxy** (`haproxy.cfg`), and **Apache httpd** (`apache-vhost.conf`).
 - **Native OS Packages**: Build `.deb`, `.rpm`, or `.apk` packages using [`deploy/linux/packaging/nfpm.yaml`](../deploy/linux/packaging/nfpm.yaml).
 

@@ -255,12 +255,15 @@ describe('Multi-Platform Service Runtime & Port 8080 Default Configuration', () 
     const requiredFiles = [
       'deploy/windows/install-windows-service.ps1',
       'deploy/windows/uninstall-windows-service.ps1',
+      'deploy/windows/install-antigravity-watcher.ps1',
       'deploy/windows/numberone-bridge.winsw.xml',
       'deploy/windows/bridge-main-viewer.ps1',
       'deploy/windows/bridge-main-viewer.cmd',
       'deploy/windows/iis-web.config',
       'deploy/linux/install-linux-service.sh',
       'deploy/linux/uninstall-linux-service.sh',
+      'deploy/linux/install-antigravity-watcher.sh',
+      'deploy/linux/uninstall-antigravity-watcher.sh',
       'deploy/linux/systemd/numberone-bridge.service',
       'deploy/linux/openrc/numberone-bridge',
       'deploy/linux/sysvinit/numberone-bridge',
@@ -320,13 +323,15 @@ describe('Multi-Platform Service Runtime & Port 8080 Default Configuration', () 
   it('guarantees service installers restart existing running services on upgrade (never leaving stale backends behind)', async () => {
     const root = process.cwd();
 
-    // 1. Validate bash syntax of Linux service scripts
+    // 1. Validate bash syntax of Linux service & watcher scripts
     if (process.platform !== 'win32') {
       execFileSync('bash', ['-n', path.join(root, 'deploy/linux/install-linux-service.sh')], { stdio: 'pipe' });
       execFileSync('bash', ['-n', path.join(root, 'deploy/linux/uninstall-linux-service.sh')], { stdio: 'pipe' });
+      execFileSync('bash', ['-n', path.join(root, 'deploy/linux/install-antigravity-watcher.sh')], { stdio: 'pipe' });
+      execFileSync('bash', ['-n', path.join(root, 'deploy/linux/uninstall-antigravity-watcher.sh')], { stdio: 'pipe' });
     }
 
-    // 2. Linux installer MUST run systemctl restart (NOT systemctl enable --now alone, which is a no-op on running units!)
+    // 2. Linux installers MUST run systemctl restart (NOT systemctl enable --now alone, which is a no-op on running units!)
     const linuxInstaller = await fsp.readFile(path.join(root, 'deploy/linux/install-linux-service.sh'), 'utf8');
     expect(linuxInstaller).not.toMatch(/systemctl\s+enable\s+--now/);
     expect(linuxInstaller).toContain('systemctl enable "${SERVICE_NAME}.service"');
@@ -336,12 +341,26 @@ describe('Multi-Platform Service Runtime & Port 8080 Default Configuration', () 
     expect(linuxInstaller).toContain('OLD_PID=');
     expect(linuxInstaller).toContain('capabilities.repoMove !== true');
 
-    // 3. Windows installer MUST stop existing services/tasks in ALL modes (winsw, nssm, task)
+    const linuxWatcherInstaller = await fsp.readFile(
+      path.join(root, 'deploy/linux/install-antigravity-watcher.sh'),
+      'utf8'
+    );
+    expect(linuxWatcherInstaller).not.toMatch(/systemctl\s+--user\s+enable\s+--now/);
+    expect(linuxWatcherInstaller).toContain('systemctl --user enable "${SERVICE_NAME}.service"');
+    expect(linuxWatcherInstaller).toContain('systemctl --user restart "${SERVICE_NAME}.service"');
+
+    // 3. Windows installers MUST stop existing services/tasks in ALL modes (winsw, nssm, task, watcher)
     const winInstaller = await fsp.readFile(path.join(root, 'deploy/windows/install-windows-service.ps1'), 'utf8');
     expect(winInstaller).toContain('& $targetWinSw stop');
     expect(winInstaller).toContain('& $NssmExe stop $ServiceName');
     expect(winInstaller).toContain('Stop-ScheduledTask -TaskName $ServiceName');
     expect(winInstaller).toContain('$resp.capabilities.repoMove -eq $true');
+
+    const winWatcherInstaller = await fsp.readFile(
+      path.join(root, 'deploy/windows/install-antigravity-watcher.ps1'),
+      'utf8'
+    );
+    expect(winWatcherInstaller).toContain('Stop-ScheduledTask -TaskName $TaskName');
 
     // 4. Ansible playbook MUST restart on package upgrade and flush handlers prior to readiness probe
     const ansibleLinux = await fsp.readFile(path.join(root, 'infra/ansible/playbook-linux.yml'), 'utf8');

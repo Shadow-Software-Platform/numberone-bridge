@@ -1444,6 +1444,13 @@ code, pre, .mono-stat {
 .detail-kv { display: grid; grid-template-columns: 92px minmax(0, 1fr); gap: 0.4rem; }
 .detail-kv span:first-child { color: var(--text-muted); }
 .detail-kv code { word-break: break-all; color: var(--text-secondary); }
+.prompt-trace-pill { font-family: var(--font-mono); font-size: 0.58rem; padding: 0.06rem 0.3rem; border-radius: 3px; background: var(--accent-emerald-soft); color: var(--accent-emerald); letter-spacing: 0.05em; }
+.prompt-trace-wrap { display: flex; flex-direction: column; gap: 0.4rem; margin-top: 0.35rem; padding-top: 0.4rem; border-top: 1px solid var(--border-subtle); }
+.prompt-trace-block { border: 1px solid var(--border-subtle); border-radius: 4px; background: var(--bg-tail); overflow: hidden; }
+.prompt-trace-label { font-family: var(--font-mono); font-size: 0.62rem; text-transform: uppercase; letter-spacing: 0.06em; padding: 0.22rem 0.5rem; color: var(--text-muted); border-bottom: 1px solid var(--border-subtle); }
+.prompt-trace-inference .prompt-trace-label { color: var(--accent-amber, #d97706); }
+.prompt-trace-output .prompt-trace-label { color: var(--accent-emerald); }
+.prompt-trace-pre { margin: 0; padding: 0.42rem 0.5rem; font-family: var(--font-mono); font-size: 0.68rem; line-height: 1.42; color: var(--text-primary); white-space: pre-wrap; word-break: break-word; max-height: 180px; overflow-y: auto; }
 
 /* Modal */
 .modal-dialog {

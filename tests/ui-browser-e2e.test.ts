@@ -437,10 +437,25 @@ async function seedLiveBridge() {
     }
   });
 
+  const ev4 = makeHashChainedEvent(ev3.hash, 4, {
+    id: 'ev-prompt-trace-1',
+    timestamp: new Date(now - 2_000).toISOString(),
+    type: 'chat.turn',
+    summary: 'Prompt: Verify Antigravity trace rendering',
+    payload: {
+      promptId: 'prm_e2e_001',
+      input: 'Verify <script>escaped</script> prompt input rendering',
+      inference: 'Checking prompt trace projection and escaped HTML blocks',
+      output: 'All three prompt trace blocks rendered safely.',
+      model: 'gemini-2.5-pro',
+      latencyMs: 412
+    }
+  });
+
   const ingestRes = await fetch(`${addr.url}/api/v1/repos/${repo.repoId}/streams/events`, {
     method: 'POST',
     headers: hdr,
-    body: JSON.stringify({ events: [ev1, ev2, ev3] })
+    body: JSON.stringify({ events: [ev1, ev2, ev3, ev4] })
   });
   expect(ingestRes.status).toBe(202);
 
@@ -456,7 +471,17 @@ afterEach(async () => {
       // ignore
     }
     try {
-      b.proc.kill('SIGKILL');
+      if (b.proc.exitCode === null && b.proc.signalCode === null) {
+        const exited = new Promise<void>((resolve) => {
+          const timer = setTimeout(resolve, 2000);
+          b.proc.once('exit', () => {
+            clearTimeout(timer);
+            resolve();
+          });
+        });
+        b.proc.kill('SIGKILL');
+        await exited;
+      }
     } catch {
       // ignore
     }
@@ -468,7 +493,7 @@ afterEach(async () => {
     await activeServers.pop()!.close();
   }
   while (tempDirs.length > 0) {
-    await fsp.rm(tempDirs.pop()!, { recursive: true, force: true });
+    await fsp.rm(tempDirs.pop()!, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   }
 });
 
@@ -618,6 +643,29 @@ describeBrowser('Real Headless Chromium Browser E2E — Category Maintenance, Mo
       'task filter active'
     );
     await browser.eval(`document.querySelector('[data-iref="clearTaskFilter"]').click()`);
+
+    // Verify PromptTraceView (PROMPT pill + escaped Input / Inference / Output blocks) rendered in Inspector
+    await browser.waitForCondition(
+      `document.querySelector('.prompt-trace-pill') !== null && document.querySelector('.prompt-trace-wrap') !== null`,
+      5000,
+      'prompt trace pill and blocks rendered in Inspector'
+    );
+    const promptTraceDom = await browser.eval<{
+      inputText: string;
+      inferenceText: string;
+      outputText: string;
+      injectedScriptCount: number;
+    }>(`(() => ({
+      inputText: document.querySelector('.prompt-trace-input .prompt-trace-pre')?.textContent || '',
+      inferenceText: document.querySelector('.prompt-trace-inference .prompt-trace-pre')?.textContent || '',
+      outputText: document.querySelector('.prompt-trace-output .prompt-trace-pre')?.textContent || '',
+      injectedScriptCount: document.querySelectorAll('.prompt-trace-wrap script').length
+    }))()`);
+    expect(promptTraceDom.inputText).toBe('Verify <script>escaped</script> prompt input rendering');
+    expect(promptTraceDom.inferenceText).toContain('Checking prompt trace projection');
+    expect(promptTraceDom.outputText).toContain('All three prompt trace blocks rendered safely.');
+    expect(promptTraceDom.injectedScriptCount).toBe(0);
+
     await browser.eval(`document.getElementById('inspector-close-btn').click()`);
 
     // 6. Archive non-empty category catB with inline stream reassignment back to catA

@@ -302,6 +302,15 @@ export interface GrowthBucket {
   bytes: number;
 }
 
+export interface PromptTraceView {
+  promptId?: string;
+  input?: string;
+  inference?: string;
+  output?: string;
+  model?: string;
+  latencyMs?: number;
+}
+
 export type StreamAgentKind = 'harness' | 'subagent' | 'chat' | 'subprocess' | 'worker' | 'officer';
 
 export type StreamAgentStatus =
@@ -477,6 +486,7 @@ export interface IngestedStreamEventView {
   sourcePrevHash: string;
   chainVerified: boolean;
   chainStatus: ChainIntegrityStatus;
+  promptTrace?: PromptTraceView;
   agent?: StreamAgentMeta;
   taskStream?: StreamTaskMeta;
   enrichment?: StreamEnrichmentMeta;

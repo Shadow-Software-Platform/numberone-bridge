@@ -76,6 +76,20 @@ node dist/cli.js connect \
   --token n1b_...
 ```
 
+### Stream Local Antigravity Chats (`transcript.jsonl`) Automatically
+
+Tail `~/.gemini/antigravity/brain` and `~/.gemini/jetski/brain` non-blockingly with secret redaction and persistent byte-offset checkpoints:
+
+```bash
+n1-bridge connect-antigravity \
+  --bridge-url http://127.0.0.1:8080 \
+  --repo-id rep_01... \
+  --token n1b_...
+
+# Or install as a background Linux systemd --user service:
+./deploy/linux/install-antigravity-watcher.sh
+```
+
 ### Verify Cryptographic Integrity or Rebuild Projections
 
 ```bash

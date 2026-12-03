@@ -17,6 +17,7 @@ import {
   NumberOneActor,
   NumberOneEventType,
   PrincipalRecord,
+  PromptTraceView,
   RepoRole,
   RepoStreamRecord,
   RepoStreamSummaryView,
@@ -844,7 +845,7 @@ export class BridgeProjection implements RbacReadState {
 
   /**
    * Reconstructs an `IngestedStreamEventView` from any persisted `stream.event.ingested` BridgeEvent,
-   * always reflecting the repo's current tenant/group/owner placement and full subtask/subprocess metadata.
+   * always reflecting the repo's current tenant/group/owner placement and full subtask/subprocess & promptTrace metadata.
    */
   public buildStreamEventViewFromBridgeEvent(
     event: BridgeEvent,
@@ -880,6 +881,21 @@ export class BridgeProjection implements RbacReadState {
     const chainStatus =
       (p.chainStatus as ChainIntegrityStatus | undefined) ??
       (chainVerified ? 'verified' : 'gap_detected');
+
+    let promptTrace: PromptTraceView | undefined;
+    if (p.promptTrace && typeof p.promptTrace === 'object' && !Array.isArray(p.promptTrace)) {
+      const rawPt = p.promptTrace as Record<string, unknown>;
+      const pt: PromptTraceView = {};
+      if (typeof rawPt.promptId === 'string' && rawPt.promptId) pt.promptId = rawPt.promptId;
+      if (typeof rawPt.input === 'string' && rawPt.input) pt.input = rawPt.input;
+      if (typeof rawPt.inference === 'string' && rawPt.inference) pt.inference = rawPt.inference;
+      if (typeof rawPt.output === 'string' && rawPt.output) pt.output = rawPt.output;
+      if (typeof rawPt.model === 'string' && rawPt.model) pt.model = rawPt.model;
+      if (typeof rawPt.latencyMs === 'number' && Number.isFinite(rawPt.latencyMs)) pt.latencyMs = rawPt.latencyMs;
+      if (pt.input || pt.inference || pt.output) {
+        promptTrace = pt;
+      }
+    }
 
     const agent =
       p.agent && typeof p.agent === 'object' && !Array.isArray(p.agent)
@@ -936,6 +952,7 @@ export class BridgeProjection implements RbacReadState {
       sourcePrevHash,
       chainVerified,
       chainStatus,
+      ...(promptTrace ? { promptTrace } : {}),
       ...(agent ? { agent } : {}),
       ...(taskStream ? { taskStream } : {}),
       ...(enrichment ? { enrichment } : {}),

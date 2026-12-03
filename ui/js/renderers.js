@@ -1934,6 +1934,15 @@ export class BridgeRenderer {
       det.className = `inspector-event-card${animate ? ' tail-enter' : ''}`;
       det.dataset.eventKey = key;
       const pathsHtml = (ev.affectedPaths || []).map((p) => `<code>${escapeHtml(p)}</code>`).join(', ');
+      const pt = ev.promptTrace && typeof ev.promptTrace === 'object' ? ev.promptTrace : null;
+      const promptBlocksHtml = pt
+        ? `<div class="prompt-trace-wrap">
+            ${pt.model ? `<div class="detail-kv"><span>Model</span><code>${escapeHtml(pt.model)}${typeof pt.latencyMs === 'number' ? ` · ${pt.latencyMs}ms` : ''}</code></div>` : ''}
+            ${pt.input ? `<div class="prompt-trace-block prompt-trace-input"><div class="prompt-trace-label">Input</div><pre class="prompt-trace-pre">${escapeHtml(pt.input)}</pre></div>` : ''}
+            ${pt.inference ? `<div class="prompt-trace-block prompt-trace-inference"><div class="prompt-trace-label">Inference (Thinking)</div><pre class="prompt-trace-pre">${escapeHtml(pt.inference)}</pre></div>` : ''}
+            ${pt.output ? `<div class="prompt-trace-block prompt-trace-output"><div class="prompt-trace-label">Output</div><pre class="prompt-trace-pre">${escapeHtml(pt.output)}</pre></div>` : ''}
+          </div>`
+        : '';
       const tm = ev.taskStream;
       const ag = ev.agent;
       const cmd = tm?.command || ev.command || '';
@@ -1950,6 +1959,7 @@ export class BridgeRenderer {
             <span class="wire-type-wrap">
               <span class="cat-dot cat-${escapeHtml(ev.category || 'workspace')}"></span>
               <span class="wire-type">${escapeHtml(ev.type)}</span>
+              ${pt ? '<span class="prompt-trace-pill">PROMPT</span>' : ''}
               ${taskChip}
             </span>
             <span class="wire-seq">#${ev.sourceSeq} · ${formatBytes(ev.totalBytes)} · ${formatClockTime(ev.ingestedAt)}</span>
@@ -1975,6 +1985,7 @@ export class BridgeRenderer {
           <div class="detail-kv"><span>Prev Hash</span><code>${escapeHtml(ev.sourcePrevHash)}</code></div>
           <div class="detail-kv"><span>Chain</span><code class="chain-${escapeHtml(ev.chainStatus)}">${escapeHtml(ev.chainStatus)}</code></div>
           ${pathsHtml ? `<div class="detail-kv"><span>Paths</span><span>${pathsHtml}</span></div>` : ''}
+          ${promptBlocksHtml}
         </div>
       `;
       refs.tailList.insertBefore(det, refs.tailList.firstChild);
