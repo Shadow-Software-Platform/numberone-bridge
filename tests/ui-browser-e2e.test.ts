@@ -108,41 +108,79 @@ class MinimalCdpClient {
     const profileDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'n1-bridge-cdp-'));
     tempDirs.push(profileDir);
 
+    const chromeEnv: NodeJS.ProcessEnv = { ...process.env };
+    delete chromeEnv.DBUS_SESSION_BUS_ADDRESS;
+
     const proc = spawn(
       chromeBin,
       [
         '--headless=new',
         '--no-sandbox',
+        '--disable-setuid-sandbox',
         '--disable-gpu',
         '--disable-dev-shm-usage',
         '--disable-background-networking',
+        '--disable-extensions',
+        '--disable-sync',
+        '--disable-default-apps',
+        '--disable-component-update',
+        '--no-first-run',
+        '--no-default-browser-check',
+        '--password-store=basic',
+        '--use-mock-keychain',
+        '--metrics-recording-only',
+        '--mute-audio',
         '--remote-debugging-port=0',
         `--user-data-dir=${profileDir}`,
         '--window-size=1440,920',
         'about:blank'
       ],
-      { stdio: ['ignore', 'pipe', 'pipe'] }
+      { stdio: ['ignore', 'pipe', 'pipe'], env: chromeEnv }
     );
     const entry: { proc: ChildProcess; ws?: WebSocket } = { proc };
     activeBrowsers.push(entry);
 
+    const activePortFile = path.join(profileDir, 'DevToolsActivePort');
     const wsEndpoint = await new Promise<string>((resolve, reject) => {
       let stderrBuf = '';
+      let settled = false;
+      const done = (err: Error | null, value?: string) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        clearInterval(portPoller);
+        if (err) reject(err);
+        else resolve(value!);
+      };
+
       const timer = setTimeout(() => {
-        reject(new Error(`Timed out waiting for Chrome DevTools endpoint. stderr:\n${stderrBuf}`));
-      }, 15_000);
+        done(new Error(`Timed out waiting for Chrome DevTools endpoint. stderr:\n${stderrBuf}`));
+      }, 30_000);
+
+      const portPoller = setInterval(() => {
+        try {
+          if (fs.existsSync(activePortFile)) {
+            const lines = fs.readFileSync(activePortFile, 'utf8').trim().split(/\r?\n/);
+            const port = Number(lines[0]);
+            const wsPath = lines[1];
+            if (Number.isInteger(port) && port > 0 && wsPath) {
+              done(null, `ws://127.0.0.1:${port}${wsPath}`);
+            }
+          }
+        } catch {
+          // wait for next tick
+        }
+      }, 100);
 
       proc.stderr?.on('data', (chunk: Buffer) => {
         stderrBuf += chunk.toString('utf8');
         const m = /DevTools listening on (ws:\/\/[^\s]+)/.exec(stderrBuf);
         if (m?.[1]) {
-          clearTimeout(timer);
-          resolve(m[1]);
+          done(null, m[1]);
         }
       });
       proc.once('exit', (code) => {
-        clearTimeout(timer);
-        reject(new Error(`Chrome exited prematurely (${code}). stderr:\n${stderrBuf}`));
+        done(new Error(`Chrome exited prematurely (${code}). stderr:\n${stderrBuf}`));
       });
     });
 
