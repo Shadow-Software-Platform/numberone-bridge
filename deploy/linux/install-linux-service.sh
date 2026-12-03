@@ -100,7 +100,11 @@ EOF
   chmod 0640 "${ENV_FILE}"
 fi
 
-# Detect init system and install service
+# Capture any existing running Bridge PID before restarting so upgrade probes confirm a fresh backend loaded
+HEALTH_URL="http://127.0.0.1:${BRIDGE_PORT}/api/v1/health/ready"
+OLD_PID="$("${NODE_BIN}" -e "fetch(process.argv[1]).then(r=>r.ok?r.json():{}).then(d=>process.stdout.write(d&&d.pid?String(d.pid):'')).catch(()=>{})" "${HEALTH_URL}" 2>/dev/null || true)"
+
+# Detect init system and install/restart service
 if command -v systemctl >/dev/null 2>&1 && [[ -d /run/systemd/system ]]; then
   UNIT_PATH="/etc/systemd/system/${SERVICE_NAME}.service"
   "${NODE_BIN}" "${INSTALL_DIR}/dist/cli.js" service print-systemd \
@@ -116,7 +120,8 @@ if command -v systemctl >/dev/null 2>&1 && [[ -d /run/systemd/system ]]; then
     --working-dir "${INSTALL_DIR}" > "${UNIT_PATH}"
   chmod 0644 "${UNIT_PATH}"
   systemctl daemon-reload
-  systemctl enable --now "${SERVICE_NAME}.service"
+  systemctl enable "${SERVICE_NAME}.service"
+  systemctl restart "${SERVICE_NAME}.service"
 elif command -v rc-service >/dev/null 2>&1; then
   INIT_PATH="/etc/init.d/${SERVICE_NAME}"
   "${NODE_BIN}" "${INSTALL_DIR}/dist/cli.js" service print-openrc \
@@ -143,11 +148,24 @@ else
   "${INIT_PATH}" restart
 fi
 
-# Readiness probe against port 8080 (or configured BRIDGE_PORT)
-HEALTH_URL="http://127.0.0.1:${BRIDGE_PORT}/api/v1/health/ready"
+# Readiness & fresh-process verification probe against port 8080 (or configured BRIDGE_PORT)
 for _ in $(seq 1 15); do
-  if "${NODE_BIN}" -e "fetch('${HEALTH_URL}').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"; then
-    echo "[n1-bridge] Service '${SERVICE_NAME}' is READY."
+  PROBE_INFO="$("${NODE_BIN}" -e "
+    const url = process.argv[1];
+    const oldPid = process.argv[2];
+    fetch(url).then(async (r) => {
+      if (!r.ok) process.exit(1);
+      const d = await r.json();
+      if (!d || d.status !== 'ready') process.exit(1);
+      if (!d.capabilities || d.capabilities.repoMove !== true) process.exit(1);
+      if (oldPid && String(d.pid || '') === oldPid) process.exit(1);
+      process.stdout.write([d.version || '', d.pid || '', d.startedAt || ''].join('|'));
+      process.exit(0);
+    }).catch(() => process.exit(1));
+  " "${HEALTH_URL}" "${OLD_PID}" 2>/dev/null || true)"
+  if [[ -n "${PROBE_INFO}" ]]; then
+    IFS='|' read -r READY_VER READY_PID READY_AT <<< "${PROBE_INFO}"
+    echo "[n1-bridge] Service '${SERVICE_NAME}' is READY (v${READY_VER}, pid ${READY_PID}, started ${READY_AT})."
     echo "[n1-bridge] Default bridge-main-viewer: http://127.0.0.1:${BRIDGE_PORT}/"
     echo "[n1-bridge] Linux CLI viewer:           bridge-main-viewer --url http://127.0.0.1:${BRIDGE_PORT}"
     exit 0
@@ -155,5 +173,5 @@ for _ in $(seq 1 15); do
   sleep 1
 done
 
-echo "[n1-bridge] Warning: service installed, but ${HEALTH_URL} did not respond within 15s." >&2
+echo "[n1-bridge] Warning: service installed, but ${HEALTH_URL} did not verify a freshly restarted backend within 15s." >&2
 exit 1

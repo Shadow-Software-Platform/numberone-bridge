@@ -5,6 +5,7 @@ import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { BridgeEngine } from '../src/engine/bridge-engine.js';
 import { BridgeHttpServer } from '../src/server/http-server.js';
+import { BridgeViewerWebProxy } from '../src/viewer/web-proxy.js';
 
 const tempDirs: string[] = [];
 const activeServers: BridgeHttpServer[] = [];
@@ -715,5 +716,101 @@ describe('Category Maintenance, Splunk SSE History & Subtasks/Subprocesses End-t
     expect(flat[1]?.enrichment?.digest).toBe('enr_sha256_9988776655');
 
     await sse.close();
+  });
+
+  it('supports POST /repos/:repoId/move round-trips under custom --base-path, through BridgeViewerWebProxy, and across full projection replay', async () => {
+    const dataDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'n1-bridge-move-bp-'));
+    tempDirs.push(dataDir);
+    const engine = new BridgeEngine({ dataDir, sse: { heartbeatMs: 60_000 } });
+    const server = new BridgeHttpServer({
+      engine,
+      host: '127.0.0.1',
+      port: 0,
+      basePath: '/ops/bridge',
+      auth: { adminToken: 'bp-admin', allowDevHeaderAuth: true }
+    });
+    activeServers.push(server);
+    const addr = await server.listen();
+    const hdr = { 'Content-Type': 'application/json', Authorization: 'Bearer bp-admin' };
+
+    const tenant = (
+      await fetchJson<{ tenant: { tenantId: string } }>(`${addr.url}/api/v1/tenants`, {
+        method: 'POST',
+        headers: hdr,
+        body: JSON.stringify({ slug: 'acme-bp', name: 'Acme BP', ownerId: 'user:raul' })
+      })
+    ).tenant;
+    const catA = (
+      await fetchJson<{ group: { groupId: string } }>(`${addr.url}/api/v1/tenants/${tenant.tenantId}/groups`, {
+        method: 'POST',
+        headers: hdr,
+        body: JSON.stringify({ slug: 'cat-a', name: 'Category A', ownerId: 'user:raul' })
+      })
+    ).group;
+    const catB = (
+      await fetchJson<{ group: { groupId: string } }>(`${addr.url}/api/v1/tenants/${tenant.tenantId}/groups`, {
+        method: 'POST',
+        headers: hdr,
+        body: JSON.stringify({ slug: 'cat-b', name: 'Category B', ownerId: 'user:raul' })
+      })
+    ).group;
+    const repo = (
+      await fetchJson<{ repo: { repoId: string } }>(`${addr.url}/api/v1/groups/${catA.groupId}/repos`, {
+        method: 'POST',
+        headers: hdr,
+        body: JSON.stringify({ slug: 'svc-one', name: 'svc-one', ownerId: 'user:raul' })
+      })
+    ).repo;
+
+    // Start BridgeViewerWebProxy targeting the --base-path server
+    const proxy = new BridgeViewerWebProxy({
+      targetBridgeUrl: addr.url,
+      listenHost: '127.0.0.1',
+      listenPort: 0,
+      token: 'bp-admin'
+    });
+    const proxyAddr = await proxy.listen();
+    try {
+      const sse = new SseReader();
+      await sse.connect(`${proxyAddr.url}/api/v1/sse`);
+      await sse.waitFor((f) => f.event === 'snapshot');
+
+      // Move Cat A -> Cat B through the viewer proxy -> basePath backend
+      const moveToB = await fetch(`${proxyAddr.url}/api/v1/repos/${encodeURIComponent(repo.repoId)}/move`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ targetGroupId: catB.groupId })
+      });
+      expect(moveToB.status).toBe(200);
+      expect(((await moveToB.json()) as { repo: { groupId: string } }).repo.groupId).toBe(catB.groupId);
+
+      const topoB = await sse.waitFor(
+        (f) => f.event === 'topology.changed' && f.data.type === 'repo.moved' && f.data.groupId === catB.groupId
+      );
+      expect(topoB.data.repoId).toBe(repo.repoId);
+
+      // Move Cat B -> Cat A directly against --base-path backend
+      const moveToA = await fetch(`${addr.url}/api/v1/repos/${encodeURIComponent(repo.repoId)}/move`, {
+        method: 'POST',
+        headers: hdr,
+        body: JSON.stringify({ targetGroupId: catA.groupId })
+      });
+      expect(moveToA.status).toBe(200);
+      expect(((await moveToA.json()) as { repo: { groupId: string } }).repo.groupId).toBe(catA.groupId);
+
+      // Move back to Cat B and verify full journal replay preserves Cat B
+      const moveBackB = await fetch(`${proxyAddr.url}/api/v1/repos/${encodeURIComponent(repo.repoId)}/move`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ targetGroupId: catB.groupId })
+      });
+      expect(moveBackB.status).toBe(200);
+
+      await engine.hydrateProjection(true);
+      expect(engine.projection.repos[repo.repoId]?.groupId).toBe(catB.groupId);
+      await sse.close();
+    } finally {
+      await proxy.close();
+    }
   });
 });

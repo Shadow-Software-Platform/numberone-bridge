@@ -1740,7 +1740,7 @@ code, pre, .mono-stat {
   padding: 0.16rem 0.46rem;
   border-radius: 4px;
   border: 1px solid transparent;
-  max-width: 260px;
+  max-width: min(520px, 46vw);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;

@@ -28,6 +28,7 @@
       ansible.builtin.command:
         cmd: "npm install -g @shadow-software-platform/numberone-bridge@{{ bridge_package_version }}"
       changed_when: true
+      notify: Restart numberone-bridge
 
     - name: Ensure config and journal directories exist with hardened permissions
       ansible.builtin.file:
@@ -86,6 +87,9 @@
         enabled: true
         state: started
         daemon_reload: true
+
+    - name: Flush handlers to apply service restarts before readiness verification
+      ansible.builtin.meta: flush_handlers
 
     - name: Verify bridge-main-viewer readiness on port 8080
       ansible.builtin.uri:
