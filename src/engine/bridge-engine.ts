@@ -24,6 +24,7 @@ import {
   planGrantTenantRole,
   planIngestStreamEvents,
   planIssueApiToken,
+  planMoveRepo,
   planRegisterPrincipal,
   planRegisterRepo,
   planRevokeGroupRole,
@@ -339,6 +340,17 @@ export class BridgeEngine {
   public async updateRepo(actor: AuthenticatedPrincipal, repoId: string, input: unknown) {
     return this.commandQueue.enqueue(async () => {
       const planned = planUpdateRepo(this.projection, actor, repoId, input);
+      const events = await this.commitPlannedEvents(planned);
+      return {
+        repo: this.projection.buildRepoStreamView(actor, repoId)!,
+        events
+      };
+    });
+  }
+
+  public async moveRepo(actor: AuthenticatedPrincipal, repoId: string, input: unknown) {
+    return this.commandQueue.enqueue(async () => {
+      const planned = planMoveRepo(this.projection, actor, repoId, input);
       const events = await this.commitPlannedEvents(planned);
       return {
         repo: this.projection.buildRepoStreamView(actor, repoId)!,

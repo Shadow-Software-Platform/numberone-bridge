@@ -16,6 +16,14 @@ import {
   RepoRole,
   RepoRoleSchema,
   SlugSchema,
+  StreamAgentKind,
+  StreamAgentMeta,
+  StreamAgentStatus,
+  StreamEnrichmentMeta,
+  StreamTaskKind,
+  StreamTaskMeta,
+  StreamTaskPhase,
+  StreamTaskStatus,
   TenantRole,
   TenantRoleSchema
 } from '../core/types.js';
@@ -113,6 +121,10 @@ export const TransferRepoOwnershipInputSchema = z.object({
   previousOwnerRole: z.enum(['owner', 'reader', 'none']).default('reader')
 });
 
+export const MoveRepoInputSchema = z.object({
+  targetGroupId: z.string().min(2).max(120)
+});
+
 export const GrantRepoRoleInputSchema = z.object({
   principalId: PrincipalIdSchema,
   role: RepoRoleSchema
@@ -128,6 +140,8 @@ export const LightweightStreamEventInputSchema = z.object({
   actor: NumberOneActorSchema.optional(),
   harness: z.string().min(1).max(80).default('cli'),
   sessionId: z.string().min(1).max(120).optional(),
+  causationId: z.string().min(1).max(120).optional(),
+  correlationId: z.string().min(1).max(120).optional(),
   tags: z.array(z.string().min(1).max(60)).max(32).default([]),
   affectedPaths: z.array(z.string().min(1).max(260)).max(100).default([]),
   payload: z.record(z.string(), z.unknown()).default({}),
@@ -484,6 +498,16 @@ export function planArchiveGroup(
   if (group.status === 'archived') {
     throw new BridgeError(409, 'ALREADY_ARCHIVED', `Group "${groupId}" is already archived.`);
   }
+  const activeStreams = Object.values(projection.repos).filter(
+    (r) => r.groupId === groupId && r.status === 'active'
+  );
+  if (activeStreams.length > 0) {
+    throw new BridgeError(
+      409,
+      'GROUP_NOT_EMPTY',
+      `Cannot archive category "${group.name}" while ${activeStreams.length} active stream(s) remain inside it. Move or archive streams first.`
+    );
+  }
   return [
     {
       type: 'group.archived',
@@ -675,6 +699,79 @@ export function planUpdateRepo(
   ];
 }
 
+export function planMoveRepo(
+  projection: BridgeProjection,
+  actor: AuthenticatedPrincipal,
+  repoId: string,
+  rawInput: unknown
+): AppendBridgeEventInput[] {
+  const repo = projection.repos[repoId];
+  if (!repo) throw new BridgeError(404, 'REPO_NOT_FOUND', `Repository "${repoId}" not found.`);
+  if (repo.status !== 'active') {
+    throw new BridgeError(409, 'REPO_ARCHIVED', `Archived repository "${repoId}" cannot be moved.`);
+  }
+  const auth = evaluateRepoAuthority(projection, actor, repoId);
+  if (!auth.canManageRepo) {
+    throw new BridgeError(
+      403,
+      'FORBIDDEN',
+      'Requires Repo Owner, Group Owner, or Tenant Owner authority to move a repository.'
+    );
+  }
+  const input = MoveRepoInputSchema.parse(rawInput);
+  const targetGroup = projection.groups[input.targetGroupId];
+  if (!targetGroup || targetGroup.status !== 'active') {
+    throw new BridgeError(404, 'GROUP_NOT_FOUND', `Target category "${input.targetGroupId}" not found or archived.`);
+  }
+  if (targetGroup.tenantId !== repo.tenantId) {
+    throw new BridgeError(
+      409,
+      'CROSS_TENANT_MOVE_DENIED',
+      'Repositories can only be moved between categories within the same Tenant.'
+    );
+  }
+  if (!canRegisterRepoInGroup(projection, actor, targetGroup.groupId)) {
+    throw new BridgeError(
+      403,
+      'FORBIDDEN',
+      'Requires Collaborator, Group Owner, or Tenant Owner authority in the target category.'
+    );
+  }
+  if (repo.groupId === targetGroup.groupId) {
+    return [];
+  }
+  for (const existing of Object.values(projection.repos)) {
+    if (
+      existing.repoId !== repoId &&
+      existing.groupId === targetGroup.groupId &&
+      existing.slug === repo.slug &&
+      existing.status === 'active'
+    ) {
+      throw new BridgeError(
+        409,
+        'REPO_SLUG_EXISTS',
+        `Repo slug "${repo.slug}" already exists in category "${targetGroup.slug}".`
+      );
+    }
+  }
+  return [
+    {
+      type: 'repo.moved',
+      actorId: actor.principalId,
+      tenantId: repo.tenantId,
+      groupId: targetGroup.groupId,
+      repoId,
+      ownerId: repo.ownerId,
+      payload: {
+        repoId,
+        tenantId: repo.tenantId,
+        previousGroupId: repo.groupId,
+        targetGroupId: targetGroup.groupId
+      }
+    }
+  ];
+}
+
 export function planTransferRepoOwnership(
   projection: BridgeProjection,
   actor: AuthenticatedPrincipal,
@@ -825,6 +922,285 @@ export interface PlannedIngestionResult {
   duplicateCount: number;
 }
 
+const VALID_AGENT_KINDS = new Set<StreamAgentKind>([
+  'harness',
+  'subagent',
+  'chat',
+  'subprocess',
+  'worker',
+  'officer'
+]);
+const VALID_AGENT_STATUSES = new Set<StreamAgentStatus>([
+  'starting',
+  'running',
+  'idle',
+  'completed',
+  'failed',
+  'crashed',
+  'stopped'
+]);
+const VALID_TASK_KINDS = new Set<StreamTaskKind>([
+  'subprocess',
+  'subagent',
+  'chat',
+  'command',
+  'workflow'
+]);
+const VALID_TASK_STATUSES = new Set<StreamTaskStatus>([
+  'queued',
+  'running',
+  'blocked',
+  'completed',
+  'failed',
+  'crashed',
+  'cancelled'
+]);
+const VALID_TASK_PHASES = new Set<StreamTaskPhase>([
+  'spawn',
+  'enrich',
+  'progress',
+  'output',
+  'chat',
+  'complete',
+  'fail',
+  'crash'
+]);
+
+function boundedString(val: unknown, maxLen: number): string | undefined {
+  if (typeof val !== 'string') return undefined;
+  const trimmed = val.trim();
+  return trimmed.length > 0 ? trimmed.slice(0, maxLen) : undefined;
+}
+
+function finiteNonNegInt(val: unknown): number | undefined {
+  return typeof val === 'number' && Number.isFinite(val) && val >= 0 ? Math.round(val) : undefined;
+}
+
+function parseExitCode(val: unknown): number | null | undefined {
+  if (val === null) return null;
+  if (typeof val === 'number' && Number.isFinite(val)) return Math.round(val);
+  return undefined;
+}
+
+function asPlainObject(val: unknown): Record<string, unknown> | null {
+  return val && typeof val === 'object' && !Array.isArray(val) ? (val as Record<string, unknown>) : null;
+}
+
+export function extractStreamAgentMeta(
+  payload: Record<string, unknown>,
+  eventType: string
+): StreamAgentMeta | undefined {
+  const raw = asPlainObject(payload.agent);
+  if (!raw) return undefined;
+  const id = boundedString(raw.id, 128);
+  if (!id) return undefined;
+  const defaultStatus: StreamAgentStatus =
+    eventType === 'exec.completed'
+      ? 'completed'
+      : eventType === 'exec.failed'
+        ? 'failed'
+        : eventType === 'exec.crashed'
+          ? 'crashed'
+          : 'running';
+  const kindRaw = typeof raw.kind === 'string' ? (raw.kind as StreamAgentKind) : undefined;
+  const statusRaw = typeof raw.status === 'string' ? (raw.status as StreamAgentStatus) : undefined;
+  const pid = finiteNonNegInt(raw.pid) ?? finiteNonNegInt(payload.pid);
+  const exitCode = parseExitCode(raw.exitCode ?? payload.exitCode);
+  const signal =
+    raw.signal === null || payload.signal === null
+      ? null
+      : boundedString(raw.signal ?? payload.signal, 32);
+
+  return {
+    id,
+    name: boundedString(raw.name, 160) ?? id,
+    role: boundedString(raw.role, 80) ?? 'subprocess',
+    kind: kindRaw && VALID_AGENT_KINDS.has(kindRaw) ? kindRaw : 'subprocess',
+    ...(boundedString(raw.harness, 80) ? { harness: boundedString(raw.harness, 80) } : {}),
+    status: statusRaw && VALID_AGENT_STATUSES.has(statusRaw) ? statusRaw : defaultStatus,
+    ...(boundedString(raw.parentAgentId, 128) ? { parentAgentId: boundedString(raw.parentAgentId, 128) } : {}),
+    ...(boundedString(raw.rootAgentId, 128) ? { rootAgentId: boundedString(raw.rootAgentId, 128) } : {}),
+    ...(boundedString(raw.taskStreamId, 128) ? { taskStreamId: boundedString(raw.taskStreamId, 128) } : {}),
+    ...(boundedString(raw.parentTaskStreamId, 128)
+      ? { parentTaskStreamId: boundedString(raw.parentTaskStreamId, 128) }
+      : {}),
+    ...(pid && pid > 0 ? { pid } : {}),
+    ...(boundedString(raw.command ?? payload.command, 400)
+      ? { command: boundedString(raw.command ?? payload.command, 400) }
+      : {}),
+    ...(boundedString(raw.cwd ?? payload.cwd, 300) ? { cwd: boundedString(raw.cwd ?? payload.cwd, 300) } : {}),
+    ...(exitCode !== undefined ? { exitCode } : {}),
+    ...(signal !== undefined ? { signal } : {})
+  };
+}
+
+export function extractStreamTaskMeta(
+  payload: Record<string, unknown>,
+  eventType: string,
+  fallbackSummary: string,
+  correlationId?: string,
+  agent?: StreamAgentMeta
+): StreamTaskMeta | undefined {
+  const raw = asPlainObject(payload.taskStream);
+  const command = boundedString(raw?.command ?? payload.command, 400);
+  if (!raw) {
+    // Also surface standalone exec.* subprocess events carrying a command even when taskStream wasn't set
+    if (!eventType.startsWith('exec.') || !command) return undefined;
+    const synthId =
+      boundedString(correlationId, 128) ??
+      boundedString(agent?.taskStreamId, 128) ??
+      `cmd-${command.slice(0, 48).replace(/[^a-zA-Z0-9._-]+/g, '-')}`;
+    const synthStatus: StreamTaskStatus =
+      eventType === 'exec.completed'
+        ? 'completed'
+        : eventType === 'exec.failed'
+          ? 'failed'
+          : eventType === 'exec.crashed'
+            ? 'crashed'
+            : 'running';
+    const synthPhase: StreamTaskPhase =
+      eventType === 'exec.started'
+        ? 'spawn'
+        : eventType === 'exec.completed'
+          ? 'complete'
+          : eventType === 'exec.failed'
+            ? 'fail'
+            : 'crash';
+    const pid = finiteNonNegInt(payload.pid);
+    const durationMs = finiteNonNegInt(payload.durationMs);
+    const exitCode = parseExitCode(payload.exitCode);
+    return {
+      id: synthId,
+      title: command.slice(0, 160),
+      kind: 'command',
+      phase: synthPhase,
+      status: synthStatus,
+      ...(agent?.id ? { agentId: agent.id } : {}),
+      ...(agent?.name ? { agentName: agent.name } : {}),
+      ...(agent?.role ? { agentRole: agent.role } : {}),
+      ...(agent?.parentAgentId ? { parentAgentId: agent.parentAgentId } : {}),
+      ...(agent?.parentTaskStreamId ? { parentTaskStreamId: agent.parentTaskStreamId } : {}),
+      command,
+      ...(boundedString(payload.cwd, 300) ? { cwd: boundedString(payload.cwd, 300) } : {}),
+      ...(pid && pid > 0 ? { pid } : {}),
+      ...(durationMs !== undefined ? { durationMs } : {}),
+      ...(exitCode !== undefined ? { exitCode } : {}),
+      ...(synthStatus === 'completed' ? { progressPct: 100 } : {})
+    };
+  }
+
+  const id = boundedString(raw.id, 128) ?? boundedString(correlationId, 128);
+  if (!id) return undefined;
+  const defaultStatus: StreamTaskStatus =
+    eventType === 'exec.completed'
+      ? 'completed'
+      : eventType === 'exec.failed'
+        ? 'failed'
+        : eventType === 'exec.crashed'
+          ? 'crashed'
+          : 'running';
+  const defaultPhase: StreamTaskPhase =
+    eventType === 'exec.started' || eventType === 'harness.switched'
+      ? 'spawn'
+      : eventType === 'exec.completed'
+        ? 'complete'
+        : eventType === 'exec.failed'
+          ? 'fail'
+          : eventType === 'exec.crashed'
+            ? 'crash'
+            : 'progress';
+  const kindRaw = typeof raw.kind === 'string' ? (raw.kind as StreamTaskKind) : undefined;
+  const statusRaw = typeof raw.status === 'string' ? (raw.status as StreamTaskStatus) : undefined;
+  const phaseRaw =
+    typeof (raw.phase ?? payload.phase) === 'string'
+      ? ((raw.phase ?? payload.phase) as StreamTaskPhase)
+      : undefined;
+  const pid = finiteNonNegInt(raw.pid) ?? finiteNonNegInt(payload.pid);
+  const durationMs = finiteNonNegInt(raw.durationMs) ?? finiteNonNegInt(payload.durationMs);
+  const exitCode = parseExitCode(raw.exitCode ?? payload.exitCode);
+  const signal =
+    raw.signal === null || payload.signal === null
+      ? null
+      : boundedString(raw.signal ?? payload.signal, 32);
+  const rawProgress = raw.progressPct ?? payload.progressPct;
+  const progressPct =
+    typeof rawProgress === 'number' && Number.isFinite(rawProgress)
+      ? Math.max(0, Math.min(100, Math.round(rawProgress)))
+      : undefined;
+  const ch = raw.streamChannel ?? payload.streamChannel;
+  const streamChannel =
+    ch === 'stdout' || ch === 'stderr' || ch === 'status' || ch === 'chat' ? ch : undefined;
+
+  return {
+    id,
+    title: boundedString(raw.title, 240) ?? fallbackSummary.slice(0, 200),
+    kind: kindRaw && VALID_TASK_KINDS.has(kindRaw) ? kindRaw : 'subprocess',
+    phase: phaseRaw && VALID_TASK_PHASES.has(phaseRaw) ? phaseRaw : defaultPhase,
+    status: statusRaw && VALID_TASK_STATUSES.has(statusRaw) ? statusRaw : defaultStatus,
+    ...(boundedString(raw.agentId ?? agent?.id, 128)
+      ? { agentId: boundedString(raw.agentId ?? agent?.id, 128) }
+      : {}),
+    ...(boundedString(raw.agentName ?? agent?.name, 160)
+      ? { agentName: boundedString(raw.agentName ?? agent?.name, 160) }
+      : {}),
+    ...(boundedString(raw.agentRole ?? agent?.role, 80)
+      ? { agentRole: boundedString(raw.agentRole ?? agent?.role, 80) }
+      : {}),
+    ...(boundedString(raw.parentTaskStreamId ?? agent?.parentTaskStreamId, 128)
+      ? { parentTaskStreamId: boundedString(raw.parentTaskStreamId ?? agent?.parentTaskStreamId, 128) }
+      : {}),
+    ...(boundedString(raw.parentAgentId ?? agent?.parentAgentId, 128)
+      ? { parentAgentId: boundedString(raw.parentAgentId ?? agent?.parentAgentId, 128) }
+      : {}),
+    ...(boundedString(raw.rootTaskStreamId, 128)
+      ? { rootTaskStreamId: boundedString(raw.rootTaskStreamId, 128) }
+      : {}),
+    ...(boundedString(raw.harness, 80) ? { harness: boundedString(raw.harness, 80) } : {}),
+    ...(command ? { command } : {}),
+    ...(boundedString(raw.cwd ?? payload.cwd, 300) ? { cwd: boundedString(raw.cwd ?? payload.cwd, 300) } : {}),
+    ...(pid && pid > 0 ? { pid } : {}),
+    ...(durationMs !== undefined ? { durationMs } : {}),
+    ...(exitCode !== undefined ? { exitCode } : {}),
+    ...(signal !== undefined ? { signal } : {}),
+    ...(progressPct !== undefined ? { progressPct } : {}),
+    ...(streamChannel ? { streamChannel } : {}),
+    ...(boundedString(raw.excerpt ?? payload.excerpt, 600)
+      ? { excerpt: boundedString(raw.excerpt ?? payload.excerpt, 600) }
+      : {}),
+    ...(boundedString(raw.errorSignature ?? payload.errorSignature, 240)
+      ? { errorSignature: boundedString(raw.errorSignature ?? payload.errorSignature, 240) }
+      : {})
+  };
+}
+
+export function extractStreamEnrichmentMeta(
+  payload: Record<string, unknown>
+): StreamEnrichmentMeta | undefined {
+  const rawTask = asPlainObject(payload.taskStream);
+  const raw = asPlainObject(payload.enrichment) ?? asPlainObject(rawTask?.enrichment);
+  if (!raw) return undefined;
+  const digest = boundedString(raw.digest, 128);
+  if (!digest) return undefined;
+  return {
+    applied: Boolean(raw.applied ?? true),
+    sourceSeq: finiteNonNegInt(raw.sourceSeq) ?? 0,
+    digest,
+    ...(finiteNonNegInt(raw.lessonsCount) !== undefined ? { lessonsCount: finiteNonNegInt(raw.lessonsCount) } : {}),
+    ...(finiteNonNegInt(raw.directivesCount) !== undefined
+      ? { directivesCount: finiteNonNegInt(raw.directivesCount) }
+      : {}),
+    ...(finiteNonNegInt(raw.decisionsCount) !== undefined
+      ? { decisionsCount: finiteNonNegInt(raw.decisionsCount) }
+      : {}),
+    ...(finiteNonNegInt(raw.activeAgentsCount) !== undefined
+      ? { activeAgentsCount: finiteNonNegInt(raw.activeAgentsCount) }
+      : {}),
+    ...(finiteNonNegInt(raw.activeTaskStreamsCount) !== undefined
+      ? { activeTaskStreamsCount: finiteNonNegInt(raw.activeTaskStreamsCount) }
+      : {})
+  };
+}
+
 /**
  * Plans non-blocking, idempotent ingestion of one or more Number One stream events into a RepoStream.
  * Verifies upstream Number One SHA-256 hashes and sequential prevHash linkage.
@@ -904,6 +1280,8 @@ export function planIngestStreamEvents(
         },
         harness: item.harness,
         sessionId: item.sessionId ?? `session-${id.slice(0, 10)}`,
+        ...(item.causationId ? { causationId: item.causationId } : {}),
+        ...(item.correlationId ? { correlationId: item.correlationId } : {}),
         summary: item.summary,
         tags: Array.from(new Set(item.tags)).sort(),
         affectedPaths: Array.from(new Set(item.affectedPaths)).sort(),
@@ -938,6 +1316,20 @@ export function planIngestStreamEvents(
           ? sourceEvent.payload.kpiScore
           : undefined;
 
+    const agentMeta = extractStreamAgentMeta(sourceEvent.payload, sourceEvent.type);
+    const taskMeta = extractStreamTaskMeta(
+      sourceEvent.payload,
+      sourceEvent.type,
+      sourceEvent.summary,
+      sourceEvent.correlationId,
+      agentMeta
+    );
+    const enrichmentMeta = extractStreamEnrichmentMeta(sourceEvent.payload);
+    const command = boundedString(sourceEvent.payload.command, 400);
+    const pid = finiteNonNegInt(sourceEvent.payload.pid);
+    const exitCode = parseExitCode(sourceEvent.payload.exitCode);
+    const durationMs = finiteNonNegInt(sourceEvent.payload.durationMs);
+
     events.push({
       type: 'stream.event.ingested',
       actorId: actor.principalId,
@@ -945,7 +1337,7 @@ export function planIngestStreamEvents(
       groupId: repo.groupId,
       repoId: repo.repoId,
       ownerId: repo.ownerId,
-      correlationId: sourceEvent.correlationId,
+      correlationId: sourceEvent.correlationId ?? taskMeta?.id,
       causationId: sourceEvent.causationId,
       payload: {
         repoId: repo.repoId,
@@ -969,7 +1361,14 @@ export function planIngestStreamEvents(
         chainStatus,
         issueId,
         officerRole,
-        kpiScore
+        kpiScore,
+        ...(agentMeta ? { agent: agentMeta } : {}),
+        ...(taskMeta ? { taskStream: taskMeta } : {}),
+        ...(enrichmentMeta ? { enrichment: enrichmentMeta } : {}),
+        ...(command ? { command } : {}),
+        ...(pid && pid > 0 ? { pid } : {}),
+        ...(exitCode !== undefined ? { exitCode } : {}),
+        ...(durationMs !== undefined ? { durationMs } : {})
       }
     });
   }
