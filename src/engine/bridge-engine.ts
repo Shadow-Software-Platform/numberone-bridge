@@ -36,7 +36,7 @@ import {
   planGrantRepoRole,
   planGrantTenantRole,
   planIngestStreamEvents,
-  planIssueApiToken,
+  planPrincipalGrant,
   planMergeRepo,
   planMoveRepo,
   planRegisterDeviceKey,
@@ -517,7 +517,7 @@ export class BridgeEngine {
 
   public async issueApiToken(actor: AuthenticatedPrincipal, input: unknown) {
     return this.commandQueue.enqueue(async () => {
-      const planned = planIssueApiToken(this.projection, actor, input);
+      const planned = planPrincipalGrant(this.projection, actor, input);
       const events = await this.commitPlannedEvents(planned.events);
       return {
         tokenId: planned.tokenId,

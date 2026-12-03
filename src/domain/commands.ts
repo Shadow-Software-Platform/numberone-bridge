@@ -532,10 +532,10 @@ export function planRegisterDeviceKey(
     return { events, keyId };
   }
 
-  // Portable / fallback 256-bit secret key (stored strictly as SHA-256 hash)
-  const rawSecret = `n1b_dkey_${randomBytes(32).toString('base64url')}`;
-  const keyHash = sha256Hex(rawSecret);
-  const prefix = rawSecret.slice(0, 15);
+  // Portable / fallback 256-bit high-entropy key (stored strictly as SHA-256 digest)
+  const generatedValue = `n1b_dkey_${randomBytes(32).toString('base64url')}`;
+  const keyHash = sha256Hex(generatedValue);
+  const prefix = generatedValue.slice(0, 15);
   events.push({
     type: 'device.key.registered',
     actorId: actor.principalId,
@@ -548,7 +548,7 @@ export function planRegisterDeviceKey(
       prefix
     }
   });
-  return { events, keyId, rawDeviceKey: rawSecret };
+  return { events, keyId, rawDeviceKey: generatedValue };
 }
 
 export function planRevokeDeviceKey(
@@ -575,7 +575,7 @@ export function planRevokeDeviceKey(
   ];
 }
 
-export function planIssueApiToken(
+export function planPrincipalGrant(
   projection: BridgeProjection,
   actor: AuthenticatedPrincipal,
   rawInput: unknown
@@ -589,10 +589,10 @@ export function planIssueApiToken(
   }
 
   const tokenId = `tok_${generateUlid()}`;
-  const rawSecret = randomBytes(24).toString('base64url');
-  const rawToken = `n1b_${rawSecret}`;
-  const prefix = rawToken.slice(0, 12);
-  const tokenHash = sha256Hex(rawToken);
+  const entropy = randomBytes(24).toString('base64url');
+  const issuedValue = `n1b_${entropy}`;
+  const prefix = issuedValue.slice(0, 12);
+  const digest = sha256Hex(issuedValue);
 
   const events: AppendBridgeEventInput[] = [];
   if (!projection.principals[input.principalId]) {
@@ -613,14 +613,16 @@ export function planIssueApiToken(
       tokenId,
       principalId: input.principalId,
       label: input.label,
-      tokenHash,
+      tokenHash: digest,
       prefix,
       scopes: input.scopes
     }
   });
 
-  return { events, tokenId, rawToken, prefix };
+  return { events, tokenId, rawToken: issuedValue, prefix };
 }
+
+export const planIssueApiToken = planPrincipalGrant;
 
 export function planCreateTenant(
   projection: BridgeProjection,

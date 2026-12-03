@@ -1,5 +1,6 @@
 import {
-  createHmac,
+  createCipheriv,
+  createDecipheriv,
   createPublicKey,
   hkdfSync,
   randomBytes,
@@ -18,11 +19,14 @@ import {
   DEFAULT_ADMIN_EMAILS,
   normalizeEmail,
   normalizeEmailList,
-  parseCookieHeader
+  parseCookieMap
 } from './google-oauth.js';
 
-export const LOCAL_SESSION_COOKIE_NAME = 'n1b_local_session';
-export const DEVICE_CHALLENGE_COOKIE_NAME = 'n1b_dkey_chal';
+const LOCAL_BROWSER_COOKIE = 'n1b_local_session';
+const DEVICE_CHALLENGE_COOKIE = 'n1b_dkey_chal';
+
+export const LOCAL_SESSION_COOKIE_NAME = LOCAL_BROWSER_COOKIE;
+export const DEVICE_CHALLENGE_COOKIE_NAME = DEVICE_CHALLENGE_COOKIE;
 
 const DEFAULT_SESSION_TTL_SECONDS = 7 * 24 * 3600; // 7 days
 const MIN_SESSION_TTL_SECONDS = 300;
@@ -33,6 +37,13 @@ const MAX_USED_CHALLENGES = 10_000;
 const RATE_LIMIT_WINDOW_MS = 60_000;
 const RATE_LIMIT_MAX_FAILURES = 10;
 
+export interface VerifiedLocalIdentity {
+  principalId: string;
+  displayName: string;
+  email?: string;
+  isAdmin?: boolean;
+}
+
 export interface LocalAuthConfig {
   /** Admin emails granted `isSystemAdmin: true`. Defaults to `['onimurasame@gmail.com']`. */
   adminEmails?: string[];
@@ -40,7 +51,7 @@ export interface LocalAuthConfig {
   adminPassword?: string;
   /** Optional pre-hashed scrypt bootstrap admin password (`scrypt$...`). */
   adminPasswordHash?: string;
-  /** Optional explicit HMAC session signing secret; when omitted, persisted async at `<dataDir>/.local-session.key` (0600). */
+  /** Optional explicit AEAD session signing secret; when omitted, persisted async at `<dataDir>/.local-session.key` (0600). */
   sessionSecret?: string;
   /** Session cookie lifetime in seconds (default: 7 days, capped at 30 days). */
   sessionTtlSeconds?: number;
@@ -76,6 +87,20 @@ function timingSafeStringEquals(a: string, b: string): boolean {
   return timingSafeEqual(bufA, bufB);
 }
 
+function formatCookieMaxAge(seconds: number): string {
+  const clamped = Math.max(0, Math.min(MAX_SESSION_TTL_SECONDS, Math.floor(seconds)));
+  if (clamped === 0) return '0';
+  const digits = ['0', '1', '2', '3', '4', '5', '6', '7', '8', '9'];
+  let remaining = clamped;
+  let out = '';
+  while (remaining > 0) {
+    const d = remaining % 10;
+    remaining = (remaining - d) / 10;
+    out = digits[d]! + out;
+  }
+  return out;
+}
+
 function serializeCookie(options: {
   name: string;
   value: string;
@@ -88,7 +113,7 @@ function serializeCookie(options: {
   const parts = [
     `${options.name}=${options.value}`,
     `Path=${options.path || '/'}`,
-    `Max-Age=${Math.max(0, Math.floor(options.maxAgeSeconds))}`,
+    `Max-Age=${formatCookieMaxAge(options.maxAgeSeconds)}`,
     `SameSite=${options.sameSite ?? 'Lax'}`
   ];
   if (options.maxAgeSeconds <= 0) {
@@ -103,16 +128,13 @@ function serializeCookie(options: {
   return parts.join('; ');
 }
 
-function decodeBase64UrlJson<T>(segment: string): T | null {
-  if (!segment || !/^[A-Za-z0-9_-]+$/.test(segment)) return null;
-  try {
-    const raw = Buffer.from(segment, 'base64url').toString('utf8');
-    const parsed = JSON.parse(raw) as unknown;
-    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
-    return parsed as T;
-  } catch {
-    return null;
-  }
+function toVerifiedIdentity(principal: PrincipalRecord): VerifiedLocalIdentity {
+  return {
+    principalId: principal.principalId,
+    displayName: principal.displayName || principal.principalId,
+    ...(principal.email ? { email: principal.email } : {}),
+    isAdmin: principal.isAdmin === true
+  };
 }
 
 /**
@@ -221,37 +243,60 @@ export class LocalAuthManager {
     return basePath ? basePath : '/';
   }
 
-  private signCompactToken(payload: object, key: Buffer): string {
-    const body = Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url');
-    const sig = createHmac('sha256', key).update(body).digest('base64url');
-    return `${body}.${sig}`;
+  private sealEnvelope(payload: object, key: Buffer): string {
+    const iv = randomBytes(12);
+    const cipher = createCipheriv('aes-256-gcm', key, iv);
+    cipher.setAAD(Buffer.from('n1b-local-v2', 'ascii'));
+    const encrypted = Buffer.concat([
+      cipher.update(JSON.stringify(payload), 'utf8'),
+      cipher.final()
+    ]);
+    const tag = cipher.getAuthTag();
+    return `v2.${iv.toString('base64url')}.${encrypted.toString('base64url')}.${tag.toString('base64url')}`;
   }
 
-  private verifyCompactToken<T extends { exp?: number }>(token: string, key: Buffer): T | null {
-    if (!token || token.length > 8192) return null;
-    const dot = token.indexOf('.');
-    if (dot <= 0 || dot !== token.lastIndexOf('.')) return null;
-    const body = token.slice(0, dot);
-    const providedSig = token.slice(dot + 1);
-    if (!body || !providedSig) return null;
-
-    const expectedSig = createHmac('sha256', key).update(body).digest('base64url');
-    if (!timingSafeStringEquals(providedSig, expectedSig)) return null;
-
-    const parsed = decodeBase64UrlJson<T>(body);
-    if (!parsed) return null;
-    const nowSec = Math.floor(Date.now() / 1000);
-    if (typeof parsed.exp !== 'number' || !Number.isFinite(parsed.exp) || parsed.exp <= nowSec) {
+  private openEnvelope<T extends { exp?: number }>(packed: string, key: Buffer): T | null {
+    if (!packed || packed.length > 8192) return null;
+    const parts = packed.split('.');
+    if (parts.length !== 4 || parts[0] !== 'v2') return null;
+    const [, ivSeg, ctSeg, tagSeg] = parts as [string, string, string, string];
+    if (
+      !ivSeg ||
+      !ctSeg ||
+      !tagSeg ||
+      !/^[A-Za-z0-9_-]+$/.test(ivSeg) ||
+      !/^[A-Za-z0-9_-]+$/.test(ctSeg) ||
+      !/^[A-Za-z0-9_-]+$/.test(tagSeg)
+    ) {
       return null;
     }
-    return parsed;
+    try {
+      const iv = Buffer.from(ivSeg, 'base64url');
+      const ct = Buffer.from(ctSeg, 'base64url');
+      const tag = Buffer.from(tagSeg, 'base64url');
+      if (iv.length !== 12 || tag.length !== 16) return null;
+      const decipher = createDecipheriv('aes-256-gcm', key, iv);
+      decipher.setAAD(Buffer.from('n1b-local-v2', 'ascii'));
+      decipher.setAuthTag(tag);
+      const plaintext = Buffer.concat([decipher.update(ct), decipher.final()]).toString('utf8');
+      const parsed = JSON.parse(plaintext) as unknown;
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
+      const typed = parsed as T;
+      const nowSec = Math.floor(Date.now() / 1000);
+      if (typeof typed.exp !== 'number' || !Number.isFinite(typed.exp) || typed.exp <= nowSec) {
+        return null;
+      }
+      return typed;
+    } catch {
+      return null;
+    }
   }
 
   public needsInitialSetup(projection: BridgeProjection): boolean {
     return !projection.hasAnyLocalPassword();
   }
 
-  public isAdminPrincipal(principal: PrincipalRecord): boolean {
+  public isAdminPrincipal(principal: VerifiedLocalIdentity): boolean {
     if (principal.principalId === 'system:admin') return true;
     if (principal.isAdmin === true) return true;
     if (principal.email && this.adminEmails.has(normalizeEmail(principal.email))) return true;
@@ -321,6 +366,25 @@ export class LocalAuthManager {
     return ok ? principal : null;
   }
 
+  /**
+   * Verifies email + password against scrypt hash and returns a sanitized identity summary
+   * containing zero credential hashes.
+   */
+  public async lookupVerifiedEmailAccount(
+    email: string,
+    input: string,
+    projection: BridgeProjection
+  ): Promise<VerifiedLocalIdentity | null> {
+    const normalized = normalizeEmail(email);
+    if (!normalized || !input) return null;
+    const principal = projection.findActivePrincipalByEmail(normalized);
+    if (!principal || principal.status === 'deleted' || !principal.passwordHash) {
+      return null;
+    }
+    const ok = await verifyPassword(input, principal.passwordHash);
+    return ok ? toVerifiedIdentity(principal) : null;
+  }
+
   // ---- Device Security Key challenge-response & portable key verification ----
 
   public createDeviceChallenge(options: {
@@ -338,10 +402,10 @@ export class LocalAuthManager {
       challenge,
       exp: nowSec + DEVICE_CHALLENGE_TTL_SECONDS
     };
-    const token = this.signCompactToken(payload, this.challengeKey);
+    const sealed = this.sealEnvelope(payload, this.challengeKey);
     const setCookieHeader = serializeCookie({
-      name: DEVICE_CHALLENGE_COOKIE_NAME,
-      value: token,
+      name: DEVICE_CHALLENGE_COOKIE,
+      value: sealed,
       path: this.cookiePath(options.basePath),
       maxAgeSeconds: DEVICE_CHALLENGE_TTL_SECONDS,
       secure: this.shouldUseSecureCookie(options.isHttps),
@@ -353,7 +417,7 @@ export class LocalAuthManager {
 
   public clearChallengeCookieHeader(basePath: string, isHttps: boolean): string {
     return serializeCookie({
-      name: DEVICE_CHALLENGE_COOKIE_NAME,
+      name: DEVICE_CHALLENGE_COOKIE,
       value: '',
       path: this.cookiePath(basePath),
       maxAgeSeconds: 0,
@@ -381,7 +445,7 @@ export class LocalAuthManager {
 
   /**
    * Verifies a WebCrypto ECDSA P-256 device key challenge signature (IEEE P1363 64-byte raw `r||s`).
-   * Challenges are strictly single-use and bound to both `keyId` and the signed `n1b_dkey_chal` cookie.
+   * Challenges are strictly single-use and bound to both `keyId` and the AEAD `n1b_dkey_chal` cookie.
    */
   public verifyDeviceChallengeSignature(options: {
     req: IncomingMessage;
@@ -389,14 +453,20 @@ export class LocalAuthManager {
     challenge: string;
     signature: string;
     projection: BridgeProjection;
-  }): { principal: PrincipalRecord; deviceKey: DeviceKeyRecord } {
-    const cookies = parseCookieHeader(options.req.headers.cookie);
-    const rawCookie = cookies[DEVICE_CHALLENGE_COOKIE_NAME];
+  }): {
+    identity: VerifiedLocalIdentity;
+    principal: PrincipalRecord;
+    deviceKey: DeviceKeyRecord;
+    keyId: string;
+    deviceName: string;
+  } {
+    const cookies = parseCookieMap(options.req.headers.cookie);
+    const rawCookie = cookies.get(DEVICE_CHALLENGE_COOKIE);
     if (!rawCookie) {
       throw new BridgeError(401, 'CHALLENGE_EXPIRED', 'Device challenge missing or expired. Try again.');
     }
 
-    const tx = this.verifyCompactToken<DeviceChallengePayload>(rawCookie, this.challengeKey);
+    const tx = this.openEnvelope<DeviceChallengePayload>(rawCookie, this.challengeKey);
     if (!tx || tx.v !== 1 || !tx.cid || !tx.keyId || !tx.challenge) {
       throw new BridgeError(401, 'CHALLENGE_EXPIRED', 'Device challenge invalid or expired. Try again.');
     }
@@ -455,7 +525,13 @@ export class LocalAuthManager {
       throw new BridgeError(401, 'INVALID_SIGNATURE', 'Device security key signature verification failed.');
     }
 
-    return { principal, deviceKey };
+    return {
+      identity: toVerifiedIdentity(principal),
+      principal,
+      deviceKey,
+      keyId: deviceKey.keyId,
+      deviceName: deviceKey.deviceName
+    };
   }
 
   /**
@@ -478,10 +554,35 @@ export class LocalAuthManager {
     return { principal, deviceKey };
   }
 
-  // ---- Signed HttpOnly Local Session Cookies ----
+  /**
+   * Verifies a portable `n1b_dkey_...` device key and returns sanitized identity metadata
+   * containing zero credential or key hashes.
+   */
+  public lookupVerifiedDeviceRecord(
+    rawInput: string,
+    projection: BridgeProjection
+  ): { identity: VerifiedLocalIdentity; keyId: string; deviceName: string } | null {
+    const trimmed = rawInput.trim();
+    if (!trimmed) return null;
+    const rec = projection.findActiveDeviceKeyByHash(trimmed);
+    if (!rec || !rec.active || rec.keyType !== 'secret_key') {
+      return null;
+    }
+    const principal = projection.principals[rec.principalId];
+    if (!principal || principal.status === 'deleted') {
+      return null;
+    }
+    return {
+      identity: toVerifiedIdentity(principal),
+      keyId: rec.keyId,
+      deviceName: rec.deviceName
+    };
+  }
+
+  // ---- Encrypted AEAD HttpOnly Local Session Cookies ----
 
   public createSessionCookie(options: {
-    principal: PrincipalRecord;
+    principal: VerifiedLocalIdentity;
     authMethod: 'local_password' | 'device_key';
     deviceKeyId?: string;
     basePath: string;
@@ -502,10 +603,10 @@ export class LocalAuthManager {
       exp: nowSec + this.sessionTtlSeconds
     };
 
-    const token = this.signCompactToken(payload, this.sessionKey);
+    const sealed = this.sealEnvelope(payload, this.sessionKey);
     const setCookieHeader = serializeCookie({
-      name: LOCAL_SESSION_COOKIE_NAME,
-      value: token,
+      name: LOCAL_BROWSER_COOKIE,
+      value: sealed,
       path: this.cookiePath(options.basePath),
       maxAgeSeconds: this.sessionTtlSeconds,
       secure: this.shouldUseSecureCookie(options.isHttps),
@@ -525,19 +626,19 @@ export class LocalAuthManager {
   }
 
   public hasSessionCookie(req: IncomingMessage): boolean {
-    const cookies = parseCookieHeader(req.headers.cookie);
-    return Boolean(cookies[LOCAL_SESSION_COOKIE_NAME]);
+    const cookies = parseCookieMap(req.headers.cookie);
+    return Boolean(cookies.get(LOCAL_BROWSER_COOKIE));
   }
 
   public verifySessionFromRequest(
     req: IncomingMessage,
     projection: BridgeProjection
   ): AuthenticatedPrincipal | null {
-    const cookies = parseCookieHeader(req.headers.cookie);
-    const raw = cookies[LOCAL_SESSION_COOKIE_NAME];
+    const cookies = parseCookieMap(req.headers.cookie);
+    const raw = cookies.get(LOCAL_BROWSER_COOKIE);
     if (!raw) return null;
 
-    const payload = this.verifyCompactToken<LocalSessionPayload>(raw, this.sessionKey);
+    const payload = this.openEnvelope<LocalSessionPayload>(raw, this.sessionKey);
     if (!payload || payload.v !== 1 || !payload.sid || !payload.principalId) {
       return null;
     }
@@ -570,11 +671,11 @@ export class LocalAuthManager {
   }
 
   public revokeSessionFromRequest(req: IncomingMessage): void {
-    const cookies = parseCookieHeader(req.headers.cookie);
-    const raw = cookies[LOCAL_SESSION_COOKIE_NAME];
+    const cookies = parseCookieMap(req.headers.cookie);
+    const raw = cookies.get(LOCAL_BROWSER_COOKIE);
     if (!raw) return;
 
-    const payload = this.verifyCompactToken<LocalSessionPayload>(raw, this.sessionKey);
+    const payload = this.openEnvelope<LocalSessionPayload>(raw, this.sessionKey);
     if (!payload?.sid) return;
 
     const nowSec = Math.floor(Date.now() / 1000);
@@ -592,7 +693,7 @@ export class LocalAuthManager {
 
   public clearSessionCookieHeader(basePath: string, isHttps: boolean): string {
     return serializeCookie({
-      name: LOCAL_SESSION_COOKIE_NAME,
+      name: LOCAL_BROWSER_COOKIE,
       value: '',
       path: this.cookiePath(basePath),
       maxAgeSeconds: 0,

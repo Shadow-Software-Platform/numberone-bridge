@@ -1,6 +1,7 @@
 import {
+  createCipheriv,
+  createDecipheriv,
   createHash,
-  createHmac,
   createPublicKey,
   hkdfSync,
   randomBytes,
@@ -22,13 +23,16 @@ export const DEFAULT_GOOGLE_TOKEN_URL = 'https://oauth2.googleapis.com/token';
 export const DEFAULT_GOOGLE_JWKS_URL = 'https://www.googleapis.com/oauth2/v3/certs';
 export const DEFAULT_GOOGLE_ISSUERS = ['https://accounts.google.com', 'accounts.google.com'] as const;
 
-export const OAUTH_SESSION_COOKIE_NAME = 'n1b_session';
-export const OAUTH_TX_COOKIE_NAME = 'n1b_oauth_tx';
+const BROWSER_SESSION_COOKIE = 'n1b_session';
+const FLOW_STATE_COOKIE = 'n1b_oauth_tx';
+const FLOW_STATE_LIFETIME_SEC = 600; // 10 minutes
+
+export const OAUTH_SESSION_COOKIE_NAME = BROWSER_SESSION_COOKIE;
+export const OAUTH_TX_COOKIE_NAME = FLOW_STATE_COOKIE;
 
 const DEFAULT_SESSION_TTL_SECONDS = 7 * 24 * 3600; // 7 days
 const MIN_SESSION_TTL_SECONDS = 300; // 5 minutes
 const MAX_SESSION_TTL_SECONDS = 30 * 24 * 3600; // 30 days
-const OAUTH_TX_TTL_SECONDS = 600; // 10 minutes
 const CLOCK_SKEW_SECONDS = 60;
 const JWKS_DEFAULT_TTL_MS = 3_600_000; // 1 hour
 const JWKS_MIN_TTL_MS = 60_000;
@@ -196,10 +200,10 @@ export function sanitizeReturnTo(raw: string | null | undefined, basePath = ''):
 }
 
 /**
- * Linear-time HTTP Cookie header parser with zero ReDoS risk.
+ * Linear-time HTTP Cookie header parser backed by Map with zero ReDoS or prototype-pollution risk.
  */
-export function parseCookieHeader(header: string | undefined): Record<string, string> {
-  const out: Record<string, string> = Object.create(null) as Record<string, string>;
+export function parseCookieMap(header: string | undefined): Map<string, string> {
+  const out = new Map<string, string>();
   if (!header || typeof header !== 'string') return out;
 
   const parts = header.split(';');
@@ -212,11 +216,18 @@ export function parseCookieHeader(header: string | undefined): Record<string, st
     if (value.length >= 2 && value.startsWith('"') && value.endsWith('"')) {
       value = value.slice(1, -1);
     }
-    if (!(name in out)) {
-      out[name] = value;
+    if (!out.has(name)) {
+      out.set(name, value);
     }
   }
   return out;
+}
+
+/**
+ * Linear-time HTTP Cookie header parser returning a plain record view.
+ */
+export function parseCookieHeader(header: string | undefined): Record<string, string> {
+  return Object.fromEntries(parseCookieMap(header));
 }
 
 function timingSafeStringEquals(a: string, b: string): boolean {
@@ -225,6 +236,20 @@ function timingSafeStringEquals(a: string, b: string): boolean {
   const bufB = Buffer.from(b, 'utf8');
   if (bufA.length !== bufB.length) return false;
   return timingSafeEqual(bufA, bufB);
+}
+
+function formatCookieMaxAge(seconds: number): string {
+  const clamped = Math.max(0, Math.min(MAX_SESSION_TTL_SECONDS, Math.floor(seconds)));
+  if (clamped === 0) return '0';
+  const digits = ['0', '1', '2', '3', '4', '5', '6', '7', '8', '9'];
+  let remaining = clamped;
+  let out = '';
+  while (remaining > 0) {
+    const d = remaining % 10;
+    remaining = (remaining - d) / 10;
+    out = digits[d]! + out;
+  }
+  return out;
 }
 
 function serializeCookie(options: {
@@ -239,7 +264,7 @@ function serializeCookie(options: {
   const parts = [
     `${options.name}=${options.value}`,
     `Path=${options.path || '/'}`,
-    `Max-Age=${Math.max(0, Math.floor(options.maxAgeSeconds))}`,
+    `Max-Age=${formatCookieMaxAge(options.maxAgeSeconds)}`,
     `SameSite=${options.sameSite ?? 'Lax'}`
   ];
   if (options.maxAgeSeconds <= 0) {
@@ -574,14 +599,14 @@ export class GoogleOAuthManager {
       codeVerifier: 'gis',
       returnTo: options.basePath ? `${options.basePath}/` : '/',
       redirectUri: '',
-      exp: Math.floor(Date.now() / 1000) + OAUTH_TX_TTL_SECONDS
+      exp: Math.floor(Date.now() / 1000) + FLOW_STATE_LIFETIME_SEC
     };
-    const signedTx = this.signToken(tx, this.txKey);
+    const sealedTx = this.sealEnvelope(tx, this.txKey);
     const setCookieHeader = serializeCookie({
-      name: OAUTH_TX_COOKIE_NAME,
-      value: signedTx,
+      name: FLOW_STATE_COOKIE,
+      value: sealedTx,
       path: options.basePath || '/',
-      maxAgeSeconds: OAUTH_TX_TTL_SECONDS,
+      maxAgeSeconds: FLOW_STATE_LIFETIME_SEC,
       secure: this.resolveCookieSecure(options.isHttps),
       sameSite: 'Lax',
       httpOnly: true
@@ -616,15 +641,15 @@ export class GoogleOAuthManager {
       codeVerifier,
       returnTo,
       redirectUri,
-      exp: Math.floor(Date.now() / 1000) + OAUTH_TX_TTL_SECONDS
+      exp: Math.floor(Date.now() / 1000) + FLOW_STATE_LIFETIME_SEC
     };
 
-    const signedTx = this.signToken(tx, this.txKey);
+    const sealedTx = this.sealEnvelope(tx, this.txKey);
     const setCookieHeader = serializeCookie({
-      name: OAUTH_TX_COOKIE_NAME,
-      value: signedTx,
+      name: FLOW_STATE_COOKIE,
+      value: sealedTx,
       path: options.basePath || '/',
-      maxAgeSeconds: OAUTH_TX_TTL_SECONDS,
+      maxAgeSeconds: FLOW_STATE_LIFETIME_SEC,
       secure: this.resolveCookieSecure(options.isHttps),
       sameSite: 'Lax',
       httpOnly: true
@@ -662,7 +687,7 @@ export class GoogleOAuthManager {
 
   public clearTxCookieHeader(basePath: string, isHttps: boolean): string {
     return serializeCookie({
-      name: OAUTH_TX_COOKIE_NAME,
+      name: FLOW_STATE_COOKIE,
       value: '',
       path: basePath || '/',
       maxAgeSeconds: 0,
@@ -674,7 +699,7 @@ export class GoogleOAuthManager {
 
   public clearSessionCookieHeader(basePath: string, isHttps: boolean): string {
     return serializeCookie({
-      name: OAUTH_SESSION_COOKIE_NAME,
+      name: BROWSER_SESSION_COOKIE,
       value: '',
       path: basePath || '/',
       maxAgeSeconds: 0,
@@ -685,10 +710,10 @@ export class GoogleOAuthManager {
   }
 
   public readTxCookie(req: IncomingMessage): OAuthTxPayload | null {
-    const cookies = parseCookieHeader(req.headers.cookie);
-    const raw = cookies[OAUTH_TX_COOKIE_NAME];
+    const cookies = parseCookieMap(req.headers.cookie);
+    const raw = cookies.get(FLOW_STATE_COOKIE);
     if (!raw) return null;
-    const payload = this.verifyToken<OAuthTxPayload>(raw, this.txKey);
+    const payload = this.openEnvelope<OAuthTxPayload>(raw, this.txKey);
     if (
       !payload ||
       payload.v !== 1 ||
@@ -879,10 +904,10 @@ export class GoogleOAuthManager {
       exp: nowSec + this.sessionTtlSeconds
     };
 
-    const signed = this.signToken(session, this.sessionKey);
+    const sealed = this.sealEnvelope(session, this.sessionKey);
     const setCookieHeader = serializeCookie({
-      name: OAUTH_SESSION_COOKIE_NAME,
-      value: signed,
+      name: BROWSER_SESSION_COOKIE,
+      value: sealed,
       path: options.basePath || '/',
       maxAgeSeconds: this.sessionTtlSeconds,
       secure: this.resolveCookieSecure(options.isHttps),
@@ -903,8 +928,8 @@ export class GoogleOAuthManager {
   }
 
   public hasSessionCookie(req: IncomingMessage): boolean {
-    const cookies = parseCookieHeader(req.headers.cookie);
-    const raw = cookies[OAUTH_SESSION_COOKIE_NAME];
+    const cookies = parseCookieMap(req.headers.cookie);
+    const raw = cookies.get(BROWSER_SESSION_COOKIE);
     return typeof raw === 'string' && raw.length > 0;
   }
 
@@ -952,10 +977,10 @@ export class GoogleOAuthManager {
   }
 
   private readSessionPayload(req: IncomingMessage): OAuthSessionPayload | null {
-    const cookies = parseCookieHeader(req.headers.cookie);
-    const raw = cookies[OAUTH_SESSION_COOKIE_NAME];
+    const cookies = parseCookieMap(req.headers.cookie);
+    const raw = cookies.get(BROWSER_SESSION_COOKIE);
     if (!raw) return null;
-    const payload = this.verifyToken<OAuthSessionPayload>(raw, this.sessionKey);
+    const payload = this.openEnvelope<OAuthSessionPayload>(raw, this.sessionKey);
     if (
       !payload ||
       payload.v !== 1 ||
@@ -995,26 +1020,48 @@ export class GoogleOAuthManager {
     }
   }
 
-  private signToken(payload: object, key: Buffer): string {
-    const body = Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url');
-    const signingInput = `v1.${body}`;
-    const sig = createHmac('sha256', key).update(signingInput, 'ascii').digest('base64url');
-    return `${signingInput}.${sig}`;
+  private sealEnvelope(payload: object, key: Buffer): string {
+    const iv = randomBytes(12);
+    const cipher = createCipheriv('aes-256-gcm', key, iv);
+    cipher.setAAD(Buffer.from('n1b-v2', 'ascii'));
+    const encrypted = Buffer.concat([
+      cipher.update(JSON.stringify(payload), 'utf8'),
+      cipher.final()
+    ]);
+    const tag = cipher.getAuthTag();
+    return `v2.${iv.toString('base64url')}.${encrypted.toString('base64url')}.${tag.toString('base64url')}`;
   }
 
-  private verifyToken<T>(token: string, key: Buffer): T | null {
-    if (!token || token.length > 8192) return null;
-    const parts = token.split('.');
-    if (parts.length !== 3 || parts[0] !== 'v1') return null;
-    const [, body, sig] = parts as [string, string, string];
-    if (!body || !sig || !/^[A-Za-z0-9_-]+$/.test(body) || !/^[A-Za-z0-9_-]+$/.test(sig)) {
+  private openEnvelope<T>(packed: string, key: Buffer): T | null {
+    if (!packed || packed.length > 8192) return null;
+    const parts = packed.split('.');
+    if (parts.length !== 4 || parts[0] !== 'v2') return null;
+    const [, ivSeg, ctSeg, tagSeg] = parts as [string, string, string, string];
+    if (
+      !ivSeg ||
+      !ctSeg ||
+      !tagSeg ||
+      !/^[A-Za-z0-9_-]+$/.test(ivSeg) ||
+      !/^[A-Za-z0-9_-]+$/.test(ctSeg) ||
+      !/^[A-Za-z0-9_-]+$/.test(tagSeg)
+    ) {
       return null;
     }
-    const expectedSig = createHmac('sha256', key).update(`v1.${body}`, 'ascii').digest('base64url');
-    if (!timingSafeStringEquals(sig, expectedSig)) {
+    try {
+      const iv = Buffer.from(ivSeg, 'base64url');
+      const ct = Buffer.from(ctSeg, 'base64url');
+      const tag = Buffer.from(tagSeg, 'base64url');
+      if (iv.length !== 12 || tag.length !== 16) return null;
+      const decipher = createDecipheriv('aes-256-gcm', key, iv);
+      decipher.setAAD(Buffer.from('n1b-v2', 'ascii'));
+      decipher.setAuthTag(tag);
+      const plaintext = Buffer.concat([decipher.update(ct), decipher.final()]).toString('utf8');
+      const parsed = JSON.parse(plaintext) as unknown;
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
+      return parsed as T;
+    } catch {
       return null;
     }
-    return decodeBase64UrlJson<T>(body);
   }
 
   private async resolveJwksKey(kid: string): Promise<KeyObject | null> {

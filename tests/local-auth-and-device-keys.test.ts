@@ -171,8 +171,18 @@ describe('Local Email + Password & Device Security Key Authentication (Zero Clou
 
     const setCookies = extractSetCookies(setupRes);
     const sessionCookie = cookiePairFromSetCookies(setCookies, LOCAL_SESSION_COOKIE_NAME);
-    expect(sessionCookie).toContain(`${LOCAL_SESSION_COOKIE_NAME}=`);
+    expect(sessionCookie).toContain(`${LOCAL_SESSION_COOKIE_NAME}=v2.`);
     expect(setCookies.some((c) => c.includes('HttpOnly') && c.includes('SameSite=Lax'))).toBe(true);
+    // AES-256-GCM AEAD cookie MUST NOT expose email or principalId in cleartext or base64url JSON
+    const cookieVal = sessionCookie.slice(sessionCookie.indexOf('=') + 1);
+    const cookieSegments = cookieVal.split('.');
+    expect(cookieSegments.length).toBe(4);
+    for (const seg of cookieSegments.slice(1)) {
+      expect(Buffer.from(seg, 'base64url').toString('utf8')).not.toContain('onimurasame@gmail.com');
+    }
+    const tamperedCookie = `${LOCAL_SESSION_COOKIE_NAME}=${cookieSegments[0]}.${cookieSegments[1]}.${cookieSegments[2]}X.${cookieSegments[3]}`;
+    const tamperedRes = await fetch(`${url}/api/v1/me`, { headers: { Cookie: tamperedCookie } });
+    expect(tamperedRes.status).toBe(401);
 
     // Verify random 256-bit local session key file was persisted asynchronously with 0600 permissions
     const keyStat = await fsp.stat(path.join(dataDir, '.local-session.key'));

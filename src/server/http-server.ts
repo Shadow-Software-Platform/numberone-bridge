@@ -8,9 +8,7 @@ import { ZodError } from 'zod';
 import { verifyPassword } from '../core/password.js';
 import {
   AggregationGroupBy,
-  DeviceKeyRecord,
   GroupRole,
-  PrincipalRecord,
   RepoRole,
   TenantRole
 } from '../core/types.js';
@@ -32,6 +30,7 @@ import {
   resolveAuthConfig,
   tryAuthenticateRequest
 } from './auth.js';
+import type { VerifiedLocalIdentity } from './local-auth.js';
 import { assertCookieCsrfSafe } from './google-oauth.js';
 
 const MODULE_DIR = path.dirname(fileURLToPath(import.meta.url));
@@ -650,27 +649,27 @@ export class BridgeHttpServer {
     }
 
     if (method === 'GET' && pathname === '/api/v1/auth/google/nonce') {
-      const oauth = this.auth.googleOAuth;
-      if (!oauth) {
+      const google = this.auth.googleProvider;
+      if (!google) {
         throw new BridgeError(
           404,
           'OAUTH_NOT_CONFIGURED',
           'Google OAuth is not configured on this Bridge instance.'
         );
       }
-      const { nonce, setCookieHeader } = oauth.createNonceCookie({
+      const { nonce, setCookieHeader } = google.createNonceCookie({
         basePath: this.basePath,
         isHttps
       });
       res.setHeader('Set-Cookie', setCookieHeader);
       res.setHeader('Cache-Control', 'no-store');
-      sendJson(res, 200, { nonce, clientId: oauth.clientId });
+      sendJson(res, 200, { nonce, clientId: google.clientId });
       return;
     }
 
     if (method === 'POST' && pathname === '/api/v1/auth/google/id-token') {
-      const oauth = this.auth.googleOAuth;
-      if (!oauth) {
+      const google = this.auth.googleProvider;
+      if (!google) {
         throw new BridgeError(
           404,
           'OAUTH_NOT_CONFIGURED',
@@ -692,20 +691,20 @@ export class BridgeHttpServer {
         throw new BridgeError(400, 'MISSING_CREDENTIAL', 'Missing Google ID token credential.');
       }
 
-      const clearTxCookie = oauth.clearTxCookieHeader(this.basePath, isHttps);
-      const tx = oauth.readTxCookie(req);
+      const clearTxCookie = google.clearTxCookieHeader(this.basePath, isHttps);
+      const tx = google.readTxCookie(req);
       const expectedNonce = tx && tx.state === 'gis' ? tx.nonce : undefined;
 
       let identity;
       try {
-        identity = await oauth.verifyIdToken(rawCredential, expectedNonce);
+        identity = await google.verifyIdToken(rawCredential, expectedNonce);
       } catch (err) {
         res.setHeader('Set-Cookie', clearTxCookie);
         throw err;
       }
 
-      if (!oauth.isEmailAuthorized(identity.email, identity.hostedDomain, this.engine.projection)) {
-        const clearSessionCookie = oauth.clearSessionCookieHeader(this.basePath, isHttps);
+      if (!google.isEmailAuthorized(identity.email, identity.hostedDomain, this.engine.projection)) {
+        const clearSessionCookie = google.clearSessionCookieHeader(this.basePath, isHttps);
         res.setHeader('Set-Cookie', [clearTxCookie, clearSessionCookie]);
         throw new BridgeError(
           403,
@@ -714,26 +713,26 @@ export class BridgeHttpServer {
         );
       }
 
-      const { actor: oauthActor, setCookieHeader } = oauth.createSessionCookie(identity, {
+      const { actor: googleActor, setCookieHeader } = google.createSessionCookie(identity, {
         basePath: this.basePath,
         isHttps,
         projection: this.engine.projection
       });
 
-      const existingPrincipal = this.engine.projection.principals[oauthActor.principalId];
+      const existingPrincipal = this.engine.projection.principals[googleActor.principalId];
       if (
         !existingPrincipal ||
         existingPrincipal.status === 'deleted' ||
-        existingPrincipal.displayName !== oauthActor.displayName ||
-        existingPrincipal.email !== oauthActor.email ||
-        (oauthActor.isSystemAdmin && existingPrincipal.isAdmin !== true)
+        existingPrincipal.displayName !== googleActor.displayName ||
+        existingPrincipal.email !== googleActor.email ||
+        (googleActor.isSystemAdmin && existingPrincipal.isAdmin !== true)
       ) {
-        await this.engine.registerPrincipal(oauthActor, {
-          principalId: oauthActor.principalId,
-          displayName: oauthActor.displayName,
+        await this.engine.registerPrincipal(googleActor, {
+          principalId: googleActor.principalId,
+          displayName: googleActor.displayName,
           kind: 'human',
-          email: oauthActor.email,
-          ...(oauthActor.isSystemAdmin ? { isAdmin: true } : {})
+          email: googleActor.email,
+          ...(googleActor.isSystemAdmin ? { isAdmin: true } : {})
         });
       }
 
@@ -741,21 +740,21 @@ export class BridgeHttpServer {
       res.setHeader('Cache-Control', 'no-store');
       sendJson(res, 200, {
         authenticated: true,
-        actor: oauthActor
+        actor: googleActor
       });
       return;
     }
 
     if (method === 'GET' && pathname === '/api/v1/auth/google/login') {
-      const oauth = this.auth.googleOAuth;
-      if (!oauth) {
+      const google = this.auth.googleProvider;
+      if (!google) {
         throw new BridgeError(
           404,
           'OAUTH_NOT_CONFIGURED',
           'Google OAuth is not configured on this Bridge instance.'
         );
       }
-      const { authorizationUrl, setCookieHeader } = oauth.createLoginTransaction({
+      const { authorizationUrl, setCookieHeader } = google.createLoginTransaction({
         requestOrigin,
         basePath: this.basePath,
         returnTo: url.searchParams.get('returnTo'),
@@ -766,15 +765,15 @@ export class BridgeHttpServer {
     }
 
     if (method === 'GET' && pathname === '/api/v1/auth/google/callback') {
-      const oauth = this.auth.googleOAuth;
-      if (!oauth) {
+      const google = this.auth.googleProvider;
+      if (!google) {
         throw new BridgeError(
           404,
           'OAUTH_NOT_CONFIGURED',
           'Google OAuth is not configured on this Bridge instance.'
         );
       }
-      const clearTxCookie = oauth.clearTxCookieHeader(this.basePath, isHttps);
+      const clearTxCookie = google.clearTxCookieHeader(this.basePath, isHttps);
       const homeBase = this.basePath ? `${this.basePath}/` : '/';
 
       const oauthError = url.searchParams.get('error');
@@ -785,9 +784,9 @@ export class BridgeHttpServer {
 
       const code = url.searchParams.get('code')?.trim() ?? '';
       const state = url.searchParams.get('state')?.trim() ?? '';
-      const tx = oauth.readTxCookie(req);
+      const tx = google.readTxCookie(req);
 
-      if (!code || !state || !tx || !oauth.validateCallbackState(tx, state)) {
+      if (!code || !state || !tx || !google.validateCallbackState(tx, state)) {
         res.setHeader('Set-Cookie', clearTxCookie);
         throw new BridgeError(
           400,
@@ -798,14 +797,14 @@ export class BridgeHttpServer {
 
       let identity;
       try {
-        identity = await oauth.exchangeCodeAndVerifyIdentity(code, tx);
+        identity = await google.exchangeCodeAndVerifyIdentity(code, tx);
       } catch (err) {
         res.setHeader('Set-Cookie', clearTxCookie);
         throw err;
       }
 
-      if (!oauth.isEmailAuthorized(identity.email, identity.hostedDomain, this.engine.projection)) {
-        const clearSessionCookie = oauth.clearSessionCookieHeader(this.basePath, isHttps);
+      if (!google.isEmailAuthorized(identity.email, identity.hostedDomain, this.engine.projection)) {
+        const clearSessionCookie = google.clearSessionCookieHeader(this.basePath, isHttps);
         sendRedirect(res, `${homeBase}?authError=email_not_allowed`, [
           clearTxCookie,
           clearSessionCookie
@@ -813,26 +812,26 @@ export class BridgeHttpServer {
         return;
       }
 
-      const { actor: oauthActor, setCookieHeader } = oauth.createSessionCookie(identity, {
+      const { actor: googleActor, setCookieHeader } = google.createSessionCookie(identity, {
         basePath: this.basePath,
         isHttps,
         projection: this.engine.projection
       });
 
-      const existingPrincipal = this.engine.projection.principals[oauthActor.principalId];
+      const existingPrincipal = this.engine.projection.principals[googleActor.principalId];
       if (
         !existingPrincipal ||
         existingPrincipal.status === 'deleted' ||
-        existingPrincipal.displayName !== oauthActor.displayName ||
-        existingPrincipal.email !== oauthActor.email ||
-        (oauthActor.isSystemAdmin && existingPrincipal.isAdmin !== true)
+        existingPrincipal.displayName !== googleActor.displayName ||
+        existingPrincipal.email !== googleActor.email ||
+        (googleActor.isSystemAdmin && existingPrincipal.isAdmin !== true)
       ) {
-        await this.engine.registerPrincipal(oauthActor, {
-          principalId: oauthActor.principalId,
-          displayName: oauthActor.displayName,
+        await this.engine.registerPrincipal(googleActor, {
+          principalId: googleActor.principalId,
+          displayName: googleActor.displayName,
           kind: 'human',
-          email: oauthActor.email,
-          ...(oauthActor.isSystemAdmin ? { isAdmin: true } : {})
+          email: googleActor.email,
+          ...(googleActor.isSystemAdmin ? { isAdmin: true } : {})
         });
       }
 
@@ -842,7 +841,7 @@ export class BridgeHttpServer {
 
     // ---- Local Email+Password & Device Security Key Auth (Zero Cloud Required) ----
     if (method === 'POST' && pathname === '/api/v1/auth/local/setup') {
-      const local = this.auth.localAuth;
+      const local = this.auth.localProvider;
       if (!local) {
         throw new BridgeError(
           404,
@@ -880,9 +879,15 @@ export class BridgeHttpServer {
         displayName: typeof body.displayName === 'string' ? body.displayName : undefined,
         password: rawPassword
       });
-      const principal = this.engine.projection.findActivePrincipalByEmail(rawEmail)!;
+      const created = this.engine.projection.findActivePrincipalByEmail(rawEmail)!;
+      const sanitizedIdentity: VerifiedLocalIdentity = {
+        principalId: created.principalId,
+        displayName: created.displayName || created.principalId,
+        ...(created.email ? { email: created.email } : {}),
+        isAdmin: created.isAdmin === true
+      };
       const { actor: localActor, setCookieHeader } = local.createSessionCookie({
-        principal,
+        principal: sanitizedIdentity,
         authMethod: 'local_password',
         basePath: this.basePath,
         isHttps
@@ -897,7 +902,7 @@ export class BridgeHttpServer {
     }
 
     if (method === 'POST' && pathname === '/api/v1/auth/local/login') {
-      const local = this.auth.localAuth;
+      const local = this.auth.localProvider;
       if (!local) {
         throw new BridgeError(
           404,
@@ -918,8 +923,12 @@ export class BridgeHttpServer {
       local.checkRateLimit(ipRateKey);
       if (emailRateKey) local.checkRateLimit(emailRateKey);
 
-      const principal = await local.verifyEmailPassword(email, password, this.engine.projection);
-      if (!principal) {
+      const verifiedUser = await local.lookupVerifiedEmailAccount(
+        email,
+        password,
+        this.engine.projection
+      );
+      if (!verifiedUser) {
         local.recordFailure(ipRateKey);
         if (emailRateKey) local.recordFailure(emailRateKey);
         throw new BridgeError(401, 'INVALID_CREDENTIALS', 'Invalid email or password.');
@@ -928,7 +937,7 @@ export class BridgeHttpServer {
       if (emailRateKey) local.clearFailures(emailRateKey);
 
       const { actor: localActor, setCookieHeader } = local.createSessionCookie({
-        principal,
+        principal: verifiedUser,
         authMethod: 'local_password',
         basePath: this.basePath,
         isHttps
@@ -943,7 +952,7 @@ export class BridgeHttpServer {
     }
 
     if (method === 'POST' && pathname === '/api/v1/auth/device-key/challenge') {
-      const local = this.auth.localAuth;
+      const local = this.auth.localProvider;
       if (!local) {
         throw new BridgeError(
           404,
@@ -981,7 +990,7 @@ export class BridgeHttpServer {
     }
 
     if (method === 'POST' && pathname === '/api/v1/auth/device-key/verify') {
-      const local = this.auth.localAuth;
+      const local = this.auth.localProvider;
       if (!local) {
         throw new BridgeError(
           404,
@@ -1003,12 +1012,13 @@ export class BridgeHttpServer {
       const clearChallengeCookie = local.clearChallengeCookieHeader(this.basePath, isHttps);
 
       let matched: {
-        principal: PrincipalRecord;
-        deviceKey: DeviceKeyRecord;
+        identity: VerifiedLocalIdentity;
+        keyId: string;
+        deviceName: string;
       };
 
       if (typeof body.deviceKey === 'string' && body.deviceKey.trim().length > 0) {
-        const hit = local.verifyDeviceSecretKey(body.deviceKey, this.engine.projection);
+        const hit = local.lookupVerifiedDeviceRecord(body.deviceKey, this.engine.projection);
         if (!hit) {
           local.recordFailure(rateKey);
           res.setHeader('Set-Cookie', clearChallengeCookie);
@@ -1033,13 +1043,18 @@ export class BridgeHttpServer {
           );
         }
         try {
-          matched = local.verifyDeviceChallengeSignature({
+          const verified = local.verifyDeviceChallengeSignature({
             req,
             keyId,
             challenge,
             signature,
             projection: this.engine.projection
           });
+          matched = {
+            identity: verified.identity,
+            keyId: verified.keyId,
+            deviceName: verified.deviceName
+          };
         } catch (err) {
           local.recordFailure(rateKey);
           res.setHeader('Set-Cookie', clearChallengeCookie);
@@ -1049,9 +1064,9 @@ export class BridgeHttpServer {
 
       local.clearFailures(rateKey);
       const { actor: localActor, setCookieHeader } = local.createSessionCookie({
-        principal: matched.principal,
+        principal: matched.identity,
         authMethod: 'device_key',
-        deviceKeyId: matched.deviceKey.keyId,
+        deviceKeyId: matched.keyId,
         basePath: this.basePath,
         isHttps
       });
@@ -1060,25 +1075,25 @@ export class BridgeHttpServer {
       sendJson(res, 200, {
         authenticated: true,
         actor: localActor,
-        keyId: matched.deviceKey.keyId,
-        deviceName: matched.deviceKey.deviceName
+        keyId: matched.keyId,
+        deviceName: matched.deviceName
       });
       return;
     }
 
     if (method === 'POST' && pathname === '/api/v1/auth/logout') {
-      const oauth = this.auth.googleOAuth;
-      const local = this.auth.localAuth;
+      const google = this.auth.googleProvider;
+      const local = this.auth.localProvider;
       const hasAnyCookie = Boolean(
-        (oauth && oauth.hasSessionCookie(req)) || (local && local.hasSessionCookie(req))
+        (google && google.hasSessionCookie(req)) || (local && local.hasSessionCookie(req))
       );
       if (hasAnyCookie) {
         assertCookieCsrfSafe(req, requestOrigin, this.corsOrigin);
       }
       const clearCookies: string[] = [];
-      if (oauth) {
-        oauth.revokeSessionFromRequest(req);
-        clearCookies.push(oauth.clearSessionCookieHeader(this.basePath, isHttps));
+      if (google) {
+        google.revokeSessionFromRequest(req);
+        clearCookies.push(google.clearSessionCookieHeader(this.basePath, isHttps));
       }
       if (local) {
         local.revokeSessionFromRequest(req);
@@ -1163,31 +1178,39 @@ export class BridgeHttpServer {
         currentPassword?: unknown;
         newPassword?: unknown;
       };
-      const targetPrincipalId =
+      const requestedPrincipalId =
         typeof body.principalId === 'string' && body.principalId.trim().length > 0
           ? body.principalId.trim()
-          : actor.principalId;
+          : '';
       const newPassword = typeof body.newPassword === 'string' ? body.newPassword : '';
-      const targetRecord = this.engine.projection.principals[targetPrincipalId];
-      if (!targetRecord || targetRecord.status === 'deleted') {
-        throw new BridgeError(404, 'PRINCIPAL_NOT_FOUND', `User "${targetPrincipalId}" not found.`);
+
+      if (actor.isSystemAdmin) {
+        const targetPrincipalId = requestedPrincipalId || actor.principalId;
+        const targetRecord = this.engine.projection.principals[targetPrincipalId];
+        if (!targetRecord || targetRecord.status === 'deleted') {
+          throw new BridgeError(404, 'PRINCIPAL_NOT_FOUND', `User "${targetPrincipalId}" not found.`);
+        }
+        const result = await this.engine.setPrincipalPassword(actor, targetPrincipalId, newPassword);
+        sendJson(res, 200, { ok: true, principal: result.principal });
+        return;
       }
-      if (!actor.isSystemAdmin && targetPrincipalId !== actor.principalId) {
+
+      if (requestedPrincipalId && requestedPrincipalId !== actor.principalId) {
         throw new BridgeError(403, 'FORBIDDEN', 'Only a System Admin may change another user password.');
       }
-      if (
-        !actor.isSystemAdmin &&
-        targetRecord.passwordHash &&
-        actor.authMethod === 'local_password'
-      ) {
+      const selfRecord = this.engine.projection.principals[actor.principalId];
+      if (!selfRecord || selfRecord.status === 'deleted') {
+        throw new BridgeError(404, 'PRINCIPAL_NOT_FOUND', `User "${actor.principalId}" not found.`);
+      }
+      if (selfRecord.passwordHash && actor.authMethod === 'local_password') {
         const currentPassword =
           typeof body.currentPassword === 'string' ? body.currentPassword : '';
-        const ok = await verifyPassword(currentPassword, targetRecord.passwordHash);
+        const ok = await verifyPassword(currentPassword, selfRecord.passwordHash);
         if (!ok) {
           throw new BridgeError(401, 'INVALID_CREDENTIALS', 'Current password is incorrect.');
         }
       }
-      const result = await this.engine.setPrincipalPassword(actor, targetPrincipalId, newPassword);
+      const result = await this.engine.setPrincipalPassword(actor, actor.principalId, newPassword);
       sendJson(res, 200, { ok: true, principal: result.principal });
       return;
     }

@@ -450,7 +450,15 @@ export class BridgeProjection implements RbacReadState {
 
       case 'principal.updated': {
         const principalId = String(p.principalId ?? '');
-        if (!isSafeRecordKey(principalId)) return;
+        if (
+          !isSafeRecordKey(principalId) ||
+          principalId === '__proto__' ||
+          principalId === 'constructor' ||
+          principalId === 'prototype' ||
+          !Object.prototype.hasOwnProperty.call(this.principals, principalId)
+        ) {
+          return;
+        }
         const existing = this.principals[principalId];
         if (!existing) return;
         if (typeof p.displayName === 'string') existing.displayName = p.displayName;
@@ -471,7 +479,15 @@ export class BridgeProjection implements RbacReadState {
 
       case 'principal.deleted': {
         const principalId = String(p.principalId ?? '');
-        if (!isSafeRecordKey(principalId)) return;
+        if (
+          !isSafeRecordKey(principalId) ||
+          principalId === '__proto__' ||
+          principalId === 'constructor' ||
+          principalId === 'prototype' ||
+          !Object.prototype.hasOwnProperty.call(this.principals, principalId)
+        ) {
+          return;
+        }
         const existing = this.principals[principalId];
         if (!existing) return;
         existing.status = 'deleted';
@@ -484,7 +500,16 @@ export class BridgeProjection implements RbacReadState {
       case 'principal.password.set': {
         const principalId = String(p.principalId ?? '');
         const passwordHash = typeof p.passwordHash === 'string' ? p.passwordHash : '';
-        if (!isSafeRecordKey(principalId) || !passwordHash) return;
+        if (
+          !isSafeRecordKey(principalId) ||
+          principalId === '__proto__' ||
+          principalId === 'constructor' ||
+          principalId === 'prototype' ||
+          !passwordHash ||
+          !Object.prototype.hasOwnProperty.call(this.principals, principalId)
+        ) {
+          return;
+        }
         const existing = this.principals[principalId];
         if (!existing) return;
         existing.passwordHash = passwordHash;
@@ -1640,9 +1665,9 @@ export class BridgeProjection implements RbacReadState {
     return false;
   }
 
-  public findActiveDeviceKeyByHash(rawSecretKey: string): DeviceKeyRecord | undefined {
-    const hash = sha256Hex(rawSecretKey);
-    const hit = this.deviceKeysByHash.get(hash);
+  public findActiveDeviceKeyByHash(candidate: string): DeviceKeyRecord | undefined {
+    const digest = sha256Hex(candidate);
+    const hit = this.deviceKeysByHash.get(digest);
     if (!hit || !hit.active) return undefined;
     const owner = this.principals[hit.principalId];
     if (owner?.status === 'deleted') return undefined;
