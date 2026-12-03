@@ -14,6 +14,12 @@ import { AsyncEventStore } from '../store/async-event-store.js';
 
 export interface SseRuntimeMeta {
   devHeaderAuth: boolean;
+  localAuthEnabled?: boolean;
+  localNeedsSetup?: boolean;
+  localAdminEmail?: string | null;
+  googleOAuthEnabled?: boolean;
+  googleOAuthMode?: 'gis' | 'oauth_code' | null;
+  googleClientId?: string | null;
   simulatorAvailable: boolean;
   simulatorRunning: boolean;
   viewerName?: string;
@@ -504,12 +510,21 @@ export class SseHub {
       repoId: client.filter.repoId
     });
 
-    const allPrincipals = Object.values(this.projection.principals);
+    const allPrincipals = this.projection.listActiveSanitizedPrincipals();
     const visiblePrincipals = (
       client.actor.isSystemAdmin || meta.devHeaderAuth
         ? allPrincipals
         : allPrincipals.filter((p) => p.principalId === client.actor.principalId)
     ).sort((a, b) => a.principalId.localeCompare(b.principalId));
+
+    const visibleDeviceKeys = this.projection.listVisibleDeviceKeys(client.actor);
+
+    const archivedStreams = this.projection.listVisibleArchivedRepos(client.actor, {
+      tenantId: client.filter.tenantId,
+      groupId: client.filter.groupId,
+      ownerId: client.filter.ownerId,
+      repoId: client.filter.repoId
+    });
 
     const recentAuditEvents = this.store
       .getRecentRingEvents(300)
@@ -537,18 +552,26 @@ export class SseHub {
       bridgeHash: this.projection.lastHash,
       actor: client.actor,
       aggregated,
+      archivedStreams,
       journalBounds: this.projection.getVisibleJournalBounds(client.actor, client.filter),
       tenants: this.projection.listVisibleTenants(client.actor),
       groups: this.projection.listVisibleGroups(client.actor, client.filter.tenantId),
       principals: visiblePrincipals,
+      deviceKeys: visibleDeviceKeys,
       recentAuditEvents,
       server: {
         devHeaderAuth: meta.devHeaderAuth,
+        localAuthEnabled: meta.localAuthEnabled !== false,
+        localNeedsSetup: Boolean(meta.localNeedsSetup),
+        localAdminEmail: meta.localAdminEmail ?? null,
+        googleOAuthEnabled: Boolean(meta.googleOAuthEnabled),
+        googleOAuthMode: meta.googleOAuthMode ?? null,
+        googleClientId: meta.googleClientId ?? null,
         simulatorAvailable: meta.simulatorAvailable,
         simulatorRunning: meta.simulatorRunning,
         viewerName: meta.viewerName ?? 'bridge-main-viewer',
         platform: meta.platform ?? 'standalone',
-        version: meta.version ?? '0.1.0',
+        version: meta.version ?? '0.2.0',
         listenPort: meta.listenPort ?? 8080,
         heartbeatMs: this.heartbeatMs,
         writeQueueDepth: this.store.getWriteQueueDepth(),

@@ -204,7 +204,7 @@ export const PrincipalIdSchema = z
   .string()
   .min(2)
   .max(128)
-  .regex(/^[a-zA-Z0-9][a-zA-Z0-9:._@-]*$/, 'Invalid principal identifier');
+  .regex(/^[a-zA-Z0-9][a-zA-Z0-9:._@+-]*$/, 'Invalid principal identifier');
 
 export const EntityStatusSchema = z.enum(['active', 'archived']);
 export type EntityStatus = z.infer<typeof EntityStatusSchema>;
@@ -215,8 +215,13 @@ export type EntityStatus = z.infer<typeof EntityStatusSchema>;
  */
 export const BRIDGE_EVENT_TYPES = [
   'principal.registered',
+  'principal.updated',
+  'principal.deleted',
+  'principal.password.set',
   'principal.token.issued',
   'principal.token.revoked',
+  'device.key.registered',
+  'device.key.revoked',
   'tenant.created',
   'tenant.updated',
   'tenant.archived',
@@ -541,13 +546,34 @@ export interface StreamMetrics {
   activityStatus: ActivityStatus;
 }
 
+export const ARCHIVED_CATEGORY_SLUG = 'archived';
+export const ARCHIVED_CATEGORY_NAME = 'Archived';
+
 export interface PrincipalRecord {
   principalId: string;
   displayName: string;
   kind: 'human' | 'service' | 'system';
   email?: string;
+  isAdmin?: boolean;
+  passwordHash?: string;
+  status?: 'active' | 'deleted';
   createdAt: string;
   updatedAt: string;
+}
+
+export type DeviceKeyType = 'ecdsa_p256' | 'secret_key';
+
+export interface DeviceKeyRecord {
+  keyId: string;
+  principalId: string;
+  deviceName: string;
+  keyType: DeviceKeyType;
+  publicKeySpki?: string;
+  keyHash?: string;
+  prefix?: string;
+  createdAt: string;
+  revokedAt?: string;
+  active: boolean;
 }
 
 export interface ApiTokenRecord {
@@ -580,10 +606,18 @@ export interface GroupRecord {
   slug: string;
   name: string;
   description: string;
+  systemCategory?: 'archived';
   status: EntityStatus;
   members: Record<string, GroupRole>;
   createdAt: string;
   updatedAt: string;
+}
+
+export function isArchivedSystemGroup(
+  group?: Pick<GroupRecord, 'slug' | 'systemCategory'> | null
+): boolean {
+  if (!group) return false;
+  return group.systemCategory === 'archived' || group.slug === ARCHIVED_CATEGORY_SLUG;
 }
 
 export interface RepoStreamRecord {
@@ -709,8 +743,10 @@ export interface AggregatedView {
 export interface AuthenticatedPrincipal {
   principalId: string;
   displayName: string;
+  email?: string;
+  picture?: string;
   isSystemAdmin: boolean;
-  authMethod: 'admin_token' | 'api_token' | 'dev_header';
+  authMethod: 'admin_token' | 'api_token' | 'google_oauth' | 'local_password' | 'device_key' | 'dev_header';
 }
 
 export interface JournalBounds {

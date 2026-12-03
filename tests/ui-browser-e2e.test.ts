@@ -2,6 +2,8 @@ import { ChildProcess, spawn } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import fsp from 'node:fs/promises';
+import http, { Server } from 'node:http';
+import type { AddressInfo } from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -11,6 +13,7 @@ import { BridgeViewerWebProxy } from '../src/viewer/web-proxy.js';
 
 const tempDirs: string[] = [];
 const activeServers: BridgeHttpServer[] = [];
+const activeMockServers: Server[] = [];
 const activeProxies: BridgeViewerWebProxy[] = [];
 const activeBrowsers: Array<{ proc: ChildProcess; ws?: WebSocket }> = [];
 
@@ -100,7 +103,7 @@ class MinimalCdpClient {
     });
   }
 
-  public static async launch(url: string): Promise<MinimalCdpClient> {
+  public static async launch(url: string, initScript?: string): Promise<MinimalCdpClient> {
     const chromeBin = findChromiumBinary();
     if (!chromeBin) {
       throw new Error('No Chrome/Chromium binary available.');
@@ -210,6 +213,9 @@ class MinimalCdpClient {
     await client.send('Page.enable');
     await client.send('Runtime.enable');
     await client.send('Network.enable');
+    if (initScript) {
+      await client.send('Page.addScriptToEvaluateOnNewDocument', { source: initScript });
+    }
     await client.send('Page.navigate', { url });
     return client;
   }
@@ -492,6 +498,10 @@ afterEach(async () => {
   while (activeServers.length > 0) {
     await activeServers.pop()!.close();
   }
+  while (activeMockServers.length > 0) {
+    const srv = activeMockServers.pop()!;
+    await new Promise<void>((resolve) => srv.close(() => resolve()));
+  }
   while (tempDirs.length > 0) {
     await fsp.rm(tempDirs.pop()!, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   }
@@ -746,6 +756,785 @@ describeBrowser('Real Headless Chromium Browser E2E — Category Maintenance, Mo
     );
     expect(failedHttp).toEqual([]);
   }, 30_000);
+
+  it('completes full browser Google OAuth sign-in as admin onimurasame@gmail.com without any Bearer token, persists across reload, mints CLI token, and signs out cleanly', async () => {
+    // 1. Spin up a real local mock Google OAuth 2.0 / OIDC + RSA-2048 JWKS provider
+    const { publicKey, privateKey } = crypto.generateKeyPairSync('rsa', { modulusLength: 2048 });
+    const kid = 'e2e-google-kid-1';
+    const jwk = { ...(publicKey.export({ format: 'jwk' }) as Record<string, unknown>), kid, use: 'sig', alg: 'RS256' };
+    const issued = new Map<string, { clientId: string; redirectUri: string; nonce: string; codeChallenge: string }>();
+
+    const mockOidc = http.createServer((req, res) => {
+      void (async () => {
+        const u = new URL(req.url ?? '/', 'http://127.0.0.1');
+        if (req.method === 'GET' && u.pathname === '/jwks') {
+          res.statusCode = 200;
+          res.setHeader('Content-Type', 'application/json');
+          res.end(JSON.stringify({ keys: [jwk] }));
+          return;
+        }
+        if (req.method === 'GET' && u.pathname === '/authorize') {
+          const code = `e2e_code_${crypto.randomBytes(10).toString('base64url')}`;
+          issued.set(code, {
+            clientId: u.searchParams.get('client_id') ?? '',
+            redirectUri: u.searchParams.get('redirect_uri') ?? '',
+            nonce: u.searchParams.get('nonce') ?? '',
+            codeChallenge: u.searchParams.get('code_challenge') ?? ''
+          });
+          const cb = new URL(u.searchParams.get('redirect_uri')!);
+          cb.searchParams.set('code', code);
+          cb.searchParams.set('state', u.searchParams.get('state') ?? '');
+          res.statusCode = 302;
+          res.setHeader('Location', cb.toString());
+          res.end();
+          return;
+        }
+        if (req.method === 'POST' && u.pathname === '/token') {
+          const chunks: Buffer[] = [];
+          for await (const c of req) chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c));
+          const params = new URLSearchParams(Buffer.concat(chunks).toString('utf8'));
+          const rec = issued.get(params.get('code') ?? '');
+          if (!rec) {
+            res.statusCode = 400;
+            res.end(JSON.stringify({ error: 'invalid_grant' }));
+            return;
+          }
+          const challenge = crypto
+            .createHash('sha256')
+            .update(params.get('code_verifier') ?? '', 'ascii')
+            .digest('base64url');
+          if (challenge !== rec.codeChallenge) {
+            res.statusCode = 400;
+            res.end(JSON.stringify({ error: 'invalid_grant' }));
+            return;
+          }
+          const nowSec = Math.floor(Date.now() / 1000);
+          const hB64 = Buffer.from(JSON.stringify({ alg: 'RS256', typ: 'JWT', kid })).toString('base64url');
+          const pB64 = Buffer.from(
+            JSON.stringify({
+              iss: 'https://accounts.google.com',
+              aud: rec.clientId,
+              azp: rec.clientId,
+              sub: 'google-e2e-onimurasame',
+              email: 'onimurasame@gmail.com',
+              email_verified: true,
+              name: 'Onimurasame',
+              nonce: rec.nonce,
+              iat: nowSec - 5,
+              exp: nowSec + 3600
+            })
+          ).toString('base64url');
+          const sig = crypto.sign('RSA-SHA256', Buffer.from(`${hB64}.${pB64}`, 'ascii'), privateKey).toString('base64url');
+          res.statusCode = 200;
+          res.setHeader('Content-Type', 'application/json');
+          res.end(JSON.stringify({ access_token: 'ya29.e2e', token_type: 'Bearer', id_token: `${hB64}.${pB64}.${sig}` }));
+          return;
+        }
+        res.statusCode = 404;
+        res.end();
+      })();
+    });
+    activeMockServers.push(mockOidc);
+    await new Promise<void>((resolve) => mockOidc.listen(0, '127.0.0.1', () => resolve()));
+    const mockUrl = `http://127.0.0.1:${(mockOidc.address() as AddressInfo).port}`;
+
+    // 2. Start Bridge in production auth mode (allowDevHeaderAuth: false) with Google OAuth enabled (default admin onimurasame@gmail.com)
+    const dataDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'n1-bridge-e2e-oauth-'));
+    tempDirs.push(dataDir);
+    const engine = new BridgeEngine({ dataDir, sse: { heartbeatMs: 60_000 } });
+    const server = new BridgeHttpServer({
+      engine,
+      host: '127.0.0.1',
+      port: 0,
+      auth: {
+        adminToken: 'seed-only-token',
+        allowDevHeaderAuth: false,
+        googleOAuth: {
+          clientId: 'e2e-client.apps.googleusercontent.com',
+          clientSecret: 'GOCSPX-e2e_client_secret_1234567890',
+          authorizationEndpoint: `${mockUrl}/authorize`,
+          tokenEndpoint: `${mockUrl}/token`,
+          jwksEndpoint: `${mockUrl}/jwks`
+        }
+      }
+    });
+    activeServers.push(server);
+    const { url } = await server.listen();
+
+    // Seed one tenant + category + repo so we verify live SSE hydration post-login
+    const seedHdr = { 'Content-Type': 'application/json', Authorization: 'Bearer seed-only-token' };
+    const ten = ((await (
+      await fetch(`${url}/api/v1/tenants`, {
+        method: 'POST',
+        headers: seedHdr,
+        body: JSON.stringify({ slug: 'oauth-org', name: 'OAuth Org' })
+      })
+    ).json()) as { tenant: { tenantId: string } }).tenant;
+    const grp = ((await (
+      await fetch(`${url}/api/v1/tenants/${ten.tenantId}/groups`, {
+        method: 'POST',
+        headers: seedHdr,
+        body: JSON.stringify({ slug: 'core-ops', name: 'Core Ops' })
+      })
+    ).json()) as { group: { groupId: string } }).group;
+    const repo = ((await (
+      await fetch(`${url}/api/v1/groups/${grp.groupId}/repos`, {
+        method: 'POST',
+        headers: seedHdr,
+        body: JSON.stringify({ slug: 'bridge-svc', name: 'bridge-svc' })
+      })
+    ).json()) as { repo: { repoId: string } }).repo;
+
+    // 3. Open bridge-main-viewer unauthenticated -> Sign in with Google prompt appears
+    const browser = await MinimalCdpClient.launch(url);
+    await browser.waitForCondition(
+      `document.getElementById('auth-required-banner')?.hidden === false && document.getElementById('auth-banner-google-btn')?.hidden === false`,
+      10_000,
+      'Google Sign-In banner visible when unauthenticated'
+    );
+
+    // 4. Click "Sign in with Google" -> completes full browser redirect flow and hydrates LIVE SSE!
+    await browser.eval(`document.getElementById('auth-banner-google-btn').click()`);
+    await browser.waitForCondition(
+      `document.getElementById('auth-user-chip')?.hidden === false && document.querySelector('.stream-entry[data-repo-id="${repo.repoId}"]') !== null`,
+      12_000,
+      'signed in via Google OAuth and hydrated live stream over SSE'
+    );
+
+    const signedInInfo = await browser.eval<{
+      label: string;
+      adminVisible: boolean;
+      bannerHidden: boolean;
+      sseState: string;
+      storedToken: string | null;
+    }>(`(() => ({
+      label: document.getElementById('auth-user-label')?.textContent?.trim() || '',
+      adminVisible: document.getElementById('auth-admin-pill')?.hidden === false,
+      bannerHidden: document.getElementById('auth-required-banner')?.hidden === true,
+      sseState: document.getElementById('sse-state-label')?.textContent?.trim() || '',
+      storedToken: sessionStorage.getItem('n1b_token')
+    }))()`);
+    expect(signedInInfo.label).toBe('onimurasame@gmail.com');
+    expect(signedInInfo.adminVisible).toBe(true);
+    expect(signedInInfo.bannerHidden).toBe(true);
+    expect(signedInInfo.sseState).toBe('LIVE');
+    expect(signedInInfo.storedToken).toBeNull(); // Zero Bearer token needed!
+
+    // 5. Execute an Admin write mutation authenticated purely via HttpOnly OAuth cookie
+    await browser.eval(`document.getElementById('dash-add-category-btn').click()`);
+    await browser.waitForCondition(`document.querySelector('.cat-inline-form input[name="name"]') !== null`, 5000, 'admin add category form');
+    await browser.eval(`(() => {
+      const f = document.querySelector('.cat-inline-form');
+      const n = f.querySelector('input[name="name"]');
+      n.value = 'OAuth Verified';
+      n.dispatchEvent(new Event('input', { bubbles: true }));
+      f.querySelector('button[type="submit"]').click();
+    })()`);
+    await browser.waitForCondition(
+      `Array.from(document.querySelectorAll('.group-band .group-name')).some(el => el.textContent.trim() === 'OAuth Verified')`,
+      8000,
+      'admin category created via Google OAuth session cookie'
+    );
+
+    // 6. Open Account modal and mint a CLI API token directly from the Google OAuth session
+    await browser.eval(`document.getElementById('auth-user-chip-btn').click()`);
+    await browser.waitForCondition(
+      `document.getElementById('token-dialog')?.open === true && document.getElementById('modal-oauth-signedin')?.hidden === false`,
+      5000,
+      'account modal opened with Google OAuth identity'
+    );
+    await browser.eval(`document.getElementById('modal-issue-token-btn').click()`);
+    await browser.waitForCondition(
+      `document.getElementById('modal-issued-token-box')?.hidden === false && document.getElementById('modal-issued-token-val')?.textContent?.startsWith('n1b_') === true`,
+      5000,
+      'CLI API token minted from OAuth session'
+    );
+    await browser.eval(`document.getElementById('token-dialog').close()`);
+
+    // 7. Reload the page -> HttpOnly cookie keeps user signed in automatically!
+    await browser.send('Page.reload', {});
+    await browser.waitForCondition(
+      `document.getElementById('auth-user-chip')?.hidden === false && document.getElementById('auth-user-label')?.textContent?.trim() === 'onimurasame@gmail.com' && document.querySelector('.stream-entry[data-repo-id="${repo.repoId}"]') !== null`,
+      10_000,
+      'session persisted across full page reload'
+    );
+
+    // 8. Sign out -> clears cookie, revokes session, and restores Sign in with Google prompt
+    await browser.eval(`document.getElementById('auth-signout-btn').click()`);
+    await browser.waitForCondition(
+      `document.getElementById('auth-user-chip')?.hidden === true && document.getElementById('auth-required-banner')?.hidden === false && document.getElementById('auth-banner-google-btn')?.hidden === false`,
+      10_000,
+      'signed out cleanly back to Google Sign-In banner'
+    );
+
+    expect(browser.pageErrors).toEqual([]);
+    const forbiddenReads = browser.networkRequests.filter(
+      (r) =>
+        r.method === 'GET' &&
+        /\/api\/v1\/(aggregations|repos|events|tenants|groups|principals)/.test(r.url)
+    );
+    expect(forbiddenReads).toEqual([]);
+  }, 40_000);
+
+  it('completes Client-ID-only GIS Google login (no clientSecret), Settings Maintenance CRUD (Users/Tenants/Categories), and Persistent Archived stream hiding & restore', async () => {
+    // 1. Local mock RSA-2048 JWKS + GIS credential signer (no clientSecret!)
+    const { publicKey, privateKey } = crypto.generateKeyPairSync('rsa', { modulusLength: 2048 });
+    const jwk = publicKey.export({ format: 'jwk' }) as Record<string, unknown>;
+    const kid = 'e2e-gis-key-1';
+    const clientId = 'gis-e2e-client.apps.googleusercontent.com';
+
+    const signGisJwt = (nonce: string) => {
+      const now = Math.floor(Date.now() / 1000);
+      const hdr = Buffer.from(JSON.stringify({ alg: 'RS256', typ: 'JWT', kid })).toString('base64url');
+      const pay = Buffer.from(
+        JSON.stringify({
+          iss: 'https://accounts.google.com',
+          aud: clientId,
+          azp: clientId,
+          sub: 'gis-sub-onimurasame',
+          email: 'onimurasame@gmail.com',
+          email_verified: true,
+          name: 'Oni Murasame',
+          ...(nonce ? { nonce } : {}),
+          iat: now,
+          exp: now + 3600
+        })
+      ).toString('base64url');
+      const sig = crypto.sign('RSA-SHA256', Buffer.from(`${hdr}.${pay}`, 'ascii'), privateKey).toString('base64url');
+      return `${hdr}.${pay}.${sig}`;
+    };
+
+    const mockJwks = http.createServer((req, res) => {
+      const u = new URL(req.url ?? '/', 'http://127.0.0.1');
+      if (u.pathname === '/jwks') {
+        res.statusCode = 200;
+        res.setHeader('Content-Type', 'application/json');
+        res.end(JSON.stringify({ keys: [{ ...jwk, kid, alg: 'RS256', use: 'sig' }] }));
+        return;
+      }
+      if (u.pathname === '/sign-gis') {
+        res.statusCode = 200;
+        res.setHeader('Access-Control-Allow-Origin', '*');
+        res.setHeader('Content-Type', 'application/json');
+        res.end(JSON.stringify({ credential: signGisJwt(u.searchParams.get('nonce') ?? '') }));
+        return;
+      }
+      res.statusCode = 404;
+      res.end();
+    });
+    activeMockServers.push(mockJwks);
+    await new Promise<void>((resolve) => mockJwks.listen(0, '127.0.0.1', () => resolve()));
+    const mockUrl = `http://127.0.0.1:${(mockJwks.address() as AddressInfo).port}`;
+
+    // 2. Start Bridge in simplest Client-ID-only GIS mode (NO clientSecret!)
+    const dataDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'n1-bridge-e2e-gis-'));
+    tempDirs.push(dataDir);
+    const engine = new BridgeEngine({ dataDir, sse: { heartbeatMs: 60_000 } });
+    const server = new BridgeHttpServer({
+      engine,
+      host: '127.0.0.1',
+      port: 0,
+      auth: {
+        adminToken: 'seed-gis-token',
+        allowDevHeaderAuth: false,
+        googleOAuth: {
+          clientId,
+          jwksEndpoint: `${mockUrl}/jwks`
+        }
+      }
+    });
+    activeServers.push(server);
+    const { url } = await server.listen();
+
+    // Seed one tenant + active category + two streams
+    const seedHdr = { 'Content-Type': 'application/json', Authorization: 'Bearer seed-gis-token' };
+    const ten = ((await (
+      await fetch(`${url}/api/v1/tenants`, {
+        method: 'POST',
+        headers: seedHdr,
+        body: JSON.stringify({ slug: 'studio-hq', name: 'Studio HQ' })
+      })
+    ).json()) as { tenant: { tenantId: string } }).tenant;
+    const grp = ((await (
+      await fetch(`${url}/api/v1/tenants/${ten.tenantId}/groups`, {
+        method: 'POST',
+        headers: seedHdr,
+        body: JSON.stringify({ slug: 'active-apps', name: 'Active Apps' })
+      })
+    ).json()) as { group: { groupId: string } }).group;
+    const repoActive = ((await (
+      await fetch(`${url}/api/v1/groups/${grp.groupId}/repos`, {
+        method: 'POST',
+        headers: seedHdr,
+        body: JSON.stringify({ slug: 'live-api', name: 'live-api' })
+      })
+    ).json()) as { repo: { repoId: string } }).repo;
+    const repoRetire = ((await (
+      await fetch(`${url}/api/v1/groups/${grp.groupId}/repos`, {
+        method: 'POST',
+        headers: seedHdr,
+        body: JSON.stringify({ slug: 'legacy-app', name: 'legacy-app' })
+      })
+    ).json()) as { repo: { repoId: string } }).repo;
+
+    // 3. Inject offline mock Google Identity Services SDK before page load
+    const gisMockInitScript = `
+      window.__mockGisConfig = null;
+      window.google = {
+        accounts: {
+          id: {
+            initialize(cfg) {
+              window.__mockGisConfig = cfg;
+            },
+            renderButton(el) {
+              const btn = document.createElement('button');
+              btn.type = 'button';
+              btn.className = 'mock-gis-btn';
+              btn.textContent = 'Sign in with Google (GIS)';
+              btn.addEventListener('click', async () => {
+                const nonce = window.__mockGisConfig?.nonce || '';
+                const r = await fetch(${JSON.stringify(mockUrl)} + '/sign-gis?nonce=' + encodeURIComponent(nonce));
+                const data = await r.json();
+                window.__mockGisConfig?.callback?.({ credential: data.credential });
+              });
+              el.appendChild(btn);
+            },
+            prompt() {}
+          }
+        }
+      };
+    `;
+
+    const browser = await MinimalCdpClient.launch(url, gisMockInitScript);
+
+    // Unauthenticated GIS banner renders the Google Sign-In button inside #gis-banner-btn-slot
+    await browser.waitForCondition(
+      `document.querySelector('#gis-banner-btn-slot .mock-gis-btn') !== null`,
+      10_000,
+      'GIS button rendered in auth banner'
+    );
+
+    // Click GIS button -> posts RS256 ID token to /api/v1/auth/google/id-token -> LIVE SSE as Admin!
+    await browser.eval(`document.querySelector('#gis-banner-btn-slot .mock-gis-btn').click()`);
+    await browser.waitForCondition(
+      `document.getElementById('auth-user-chip')?.hidden === false && document.getElementById('settings-btn')?.hidden === false && document.querySelector('.stream-entry[data-repo-id="${repoRetire.repoId}"]') !== null`,
+      12_000,
+      'signed in via Client-ID-only GIS as admin and hydrated streams'
+    );
+
+    // 4. Open Settings -> Maintenance and test Users CRUD (Add -> Edit -> Delete)
+    await browser.eval(`document.getElementById('settings-btn').click()`);
+    await browser.waitForCondition(
+      `document.getElementById('settings-dialog')?.open === true && document.getElementById('settings-add-user-form') !== null`,
+      5000,
+      'Settings Maintenance modal opened on Users tab'
+    );
+
+    // Add user Alice Dev
+    await browser.eval(`(() => {
+      const f = document.getElementById('settings-add-user-form');
+      f.querySelector('input[name="displayName"]').value = 'Alice Dev';
+      f.querySelector('input[name="email"]').value = 'alice@example.com';
+      f.querySelector('input[name="isAdmin"]').checked = true;
+      f.querySelector('button[type="submit"]').click();
+    })()`);
+    await browser.waitForCondition(
+      `document.querySelector('.settings-row[data-principal-id="user:alice@example.com"]') !== null`,
+      8000,
+      'Alice Dev added live via SSE in Settings -> Users'
+    );
+
+    // Edit Alice Dev -> Alice Lead
+    await browser.eval(`document.querySelector('.settings-row[data-principal-id="user:alice@example.com"] [data-edit-btn]').click()`);
+    await browser.waitForCondition(
+      `document.querySelector('form[data-edit-user="user:alice@example.com"]') !== null`,
+      5000,
+      'Alice inline edit form open'
+    );
+    await browser.eval(`(() => {
+      const f = document.querySelector('form[data-edit-user="user:alice@example.com"]');
+      f.querySelector('input[name="displayName"]').value = 'Alice Lead';
+      f.querySelector('button[type="submit"]').click();
+    })()`);
+    await browser.waitForCondition(
+      `document.querySelector('.settings-row[data-principal-id="user:alice@example.com"]')?.textContent?.includes('Alice Lead') === true`,
+      8000,
+      'Alice updated live to Alice Lead'
+    );
+
+    // Delete Alice Lead
+    await browser.eval(`document.querySelector('.settings-row[data-principal-id="user:alice@example.com"] [data-delete-btn]').click()`);
+    await browser.waitForCondition(
+      `document.querySelector('.settings-row[data-principal-id="user:alice@example.com"]') === null`,
+      8000,
+      'Alice deleted live from Settings -> Users'
+    );
+
+    // 5. Settings -> Tenants tab CRUD (Add -> Edit -> verify persistent Archived category -> Delete)
+    await browser.eval(`document.getElementById('settings-tab-tenants').click()`);
+    await browser.waitForCondition(
+      `document.getElementById('settings-add-tenant-form') !== null`,
+      5000,
+      'Settings Tenants tab active'
+    );
+    await browser.eval(`(() => {
+      const f = document.getElementById('settings-add-tenant-form');
+      const n = f.querySelector('input[name="name"]');
+      n.value = 'Ops Hub';
+      n.dispatchEvent(new Event('input', { bubbles: true }));
+      f.querySelector('button[type="submit"]').click();
+    })()`);
+    await browser.waitForCondition(
+      `Array.from(document.querySelectorAll('#settings-tenants-list .settings-row')).some(r => r.textContent.includes('Ops Hub'))`,
+      8000,
+      'Ops Hub tenant created live'
+    );
+    await browser.eval(`(() => {
+      const row = Array.from(document.querySelectorAll('#settings-tenants-list .settings-row')).find(r => r.textContent.includes('Ops Hub'));
+      row.querySelector('[data-edit-btn]').click();
+    })()`);
+    await browser.waitForCondition(`document.querySelector('form[data-edit-tenant]') !== null`, 5000, 'Tenant inline edit open');
+    await browser.eval(`(() => {
+      const f = document.querySelector('form[data-edit-tenant]');
+      f.querySelector('input[name="name"]').value = 'Ops Hub Pro';
+      f.querySelector('button[type="submit"]').click();
+    })()`);
+    await browser.waitForCondition(
+      `Array.from(document.querySelectorAll('#settings-tenants-list .settings-row')).some(r => r.textContent.includes('Ops Hub Pro'))`,
+      8000,
+      'Tenant updated live to Ops Hub Pro'
+    );
+
+    // 6. Settings -> Categories tab: verify persistent Archived has NO delete button, and Add/Edit/Delete a custom category
+    await browser.eval(`document.getElementById('settings-tab-categories').click()`);
+    await browser.waitForCondition(
+      `document.getElementById('settings-add-category-form') !== null`,
+      5000,
+      'Settings Categories tab active'
+    );
+
+    const archivedProtection = await browser.eval<{
+      archivedRowsCount: number;
+      anyDeleteOnArchived: boolean;
+      anyEditOnArchived: boolean;
+    }>(`(() => {
+      const rows = Array.from(document.querySelectorAll('#settings-categories-list .settings-row.is-system-archived'));
+      return {
+        archivedRowsCount: rows.length,
+        anyDeleteOnArchived: rows.some(r => r.querySelector('[data-delete-btn]') !== null),
+        anyEditOnArchived: rows.some(r => r.querySelector('[data-edit-btn]') !== null)
+      };
+    })()`);
+    expect(archivedProtection.archivedRowsCount).toBe(2); // Studio HQ + Ops Hub Pro each have persistent Archived
+    expect(archivedProtection.anyDeleteOnArchived).toBe(false);
+    expect(archivedProtection.anyEditOnArchived).toBe(false);
+
+    // Add -> Edit -> Delete a custom category in Settings -> Categories
+    await browser.eval(`(() => {
+      const f = document.getElementById('settings-add-category-form');
+      const n = f.querySelector('input[name="name"]');
+      n.value = 'Temp Services';
+      n.dispatchEvent(new Event('input', { bubbles: true }));
+      f.querySelector('button[type="submit"]').click();
+    })()`);
+    await browser.waitForCondition(
+      `Array.from(document.querySelectorAll('#settings-categories-list .settings-row')).some(r => r.textContent.includes('Temp Services'))`,
+      8000,
+      'Temp Services category added'
+    );
+    await browser.eval(`(() => {
+      const row = Array.from(document.querySelectorAll('#settings-categories-list .settings-row')).find(r => r.textContent.includes('Temp Services'));
+      row.querySelector('[data-edit-btn]').click();
+    })()`);
+    await browser.waitForCondition(`document.querySelector('form[data-edit-category]') !== null`, 5000, 'Category inline edit open');
+    await browser.eval(`(() => {
+      const f = document.querySelector('form[data-edit-category]');
+      f.querySelector('input[name="name"]').value = 'Temp Renamed';
+      f.querySelector('button[type="submit"]').click();
+    })()`);
+    await browser.waitForCondition(
+      `Array.from(document.querySelectorAll('#settings-categories-list .settings-row')).some(r => r.textContent.includes('Temp Renamed'))`,
+      8000,
+      'Category renamed live'
+    );
+    await browser.eval(`(() => {
+      const row = Array.from(document.querySelectorAll('#settings-categories-list .settings-row')).find(r => r.textContent.includes('Temp Renamed'));
+      row.querySelector('[data-delete-btn]').click();
+    })()`);
+    await browser.waitForCondition(
+      `!Array.from(document.querySelectorAll('#settings-categories-list .settings-row')).some(r => r.textContent.includes('Temp Renamed'))`,
+      8000,
+      'Category deleted live'
+    );
+
+    // Delete Ops Hub Pro tenant cleanly from Settings -> Tenants
+    await browser.eval(`document.getElementById('settings-tab-tenants').click()`);
+    await browser.waitForCondition(`document.getElementById('settings-tenants-list') !== null`, 5000, 'Back on Tenants tab');
+    await browser.eval(`(() => {
+      const row = Array.from(document.querySelectorAll('#settings-tenants-list .settings-row')).find(r => r.textContent.includes('Ops Hub Pro'));
+      row.querySelector('[data-delete-btn]').click();
+    })()`);
+    await browser.waitForCondition(
+      `!Array.from(document.querySelectorAll('#settings-tenants-list .settings-row')).some(r => r.textContent.includes('Ops Hub Pro'))`,
+      8000,
+      'Ops Hub Pro tenant deleted live'
+    );
+
+    // Close Settings dialog
+    await browser.eval(`document.getElementById('settings-close-btn').click()`);
+    await browser.waitForCondition(`document.getElementById('settings-dialog')?.open === false`, 3000, 'Settings dialog closed');
+
+    // 7. Persistent 'Archived' Category workflow: Archive legacy-app -> hides from active dashboard -> toggle Archived (1) -> Restore!
+    await browser.eval(
+      `document.querySelector('.stream-entry[data-repo-id="${repoRetire.repoId}"] [data-ref="archiveBtn"]').click()`
+    );
+    await browser.waitForCondition(
+      `document.querySelector('.stream-entry[data-repo-id="${repoRetire.repoId}"]') === null && document.getElementById('archived-count-badge')?.textContent?.trim() === '1' && document.querySelector('.stream-entry[data-repo-id="${repoActive.repoId}"]') !== null`,
+      8000,
+      'legacy-app hidden in persistent Archived category and Archived badge incremented to 1'
+    );
+
+    // Toggle Archived (1) pill -> reveals persistent Archived band containing legacy-app
+    await browser.eval(`document.getElementById('toggle-archived-btn').click()`);
+    await browser.waitForCondition(
+      `document.querySelector('.group-band.is-system-archived') !== null && document.querySelector('.group-band.is-system-archived .stream-entry[data-repo-id="${repoRetire.repoId}"]') !== null`,
+      5000,
+      'persistent Archived category band and hidden legacy-app revealed'
+    );
+
+    // Restore legacy-app back to Active Apps via Move/Restore glyph
+    await browser.eval(
+      `document.querySelector('.stream-entry[data-repo-id="${repoRetire.repoId}"] [data-ref="moveBtn"]').click()`
+    );
+    await browser.waitForCondition(
+      `document.querySelector('.stream-entry[data-repo-id="${repoRetire.repoId}"] .move-cat-bar') !== null`,
+      5000,
+      'Restore bar opened on archived stream'
+    );
+    await browser.eval(`(() => {
+      const form = document.querySelector('.stream-entry[data-repo-id="${repoRetire.repoId}"] .move-cat-bar');
+      form.querySelector('select[name="targetGroupId"]').value = '${grp.groupId}';
+      form.querySelector('button[type="submit"]').click();
+    })()`);
+    await browser.waitForCondition(
+      `document.getElementById('archived-count-badge')?.textContent?.trim() === '0' && document.querySelector('.group-band:not(.is-system-archived) .stream-entry[data-repo-id="${repoRetire.repoId}"]') !== null`,
+      8000,
+      'legacy-app restored back to Active Apps category'
+    );
+
+    expect(browser.pageErrors).toEqual([]);
+    const forbiddenReads = browser.networkRequests.filter(
+      (r) =>
+        r.method === 'GET' &&
+        /\/api\/v1\/(aggregations|repos|events|tenants|groups|principals|users)/.test(r.url)
+    );
+    expect(forbiddenReads).toEqual([]);
+  }, 45_000);
+
+  it('completes zero-cloud Local Admin first-time setup, real WebCrypto ECDSA P-256 1-click Device Key login, Portable Key File login, Settings Device Keys & User password management, and revocation', async () => {
+    const dataDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'n1-bridge-e2e-local-auth-'));
+    tempDirs.push(dataDir);
+
+    const engine = new BridgeEngine({ dataDir });
+    const server = new BridgeHttpServer({
+      engine,
+      port: 0,
+      auth: {
+        allowDevHeaderAuth: false
+        // Zero Google OAuth, zero adminToken — 100% local on your machine!
+      }
+    });
+    activeServers.push(server);
+    const { url } = await server.listen();
+
+    // Capture the downloaded .n1b-device-key.json blob text in Chromium so we can feed it right back into the Key File picker!
+    const captureDownloadInitScript = `
+      window.__capturedKeyFileText = null;
+      const origCreateObjectURL = URL.createObjectURL.bind(URL);
+      URL.createObjectURL = (blob) => {
+        if (blob && typeof blob.text === 'function') {
+          blob.text().then((t) => { window.__capturedKeyFileText = t; });
+        }
+        return origCreateObjectURL(blob);
+      };
+    `;
+
+    const browser = await MinimalCdpClient.launch(url, captureDownloadInitScript);
+
+    // 1. Fresh Bridge opens with First-Time Local Setup banner (zero Google buttons!)
+    await browser.waitForCondition(
+      `document.getElementById('auth-required-banner')?.hidden === false && document.getElementById('auth-banner-local-btn')?.hidden === false && document.getElementById('auth-banner-google-btn')?.hidden === true`,
+      10_000,
+      'Local auth first-time setup banner visible'
+    );
+
+    // Click "Create Admin Password" -> opens #token-dialog on First-Time Local Admin Setup
+    await browser.eval(`document.getElementById('auth-banner-local-btn').click()`);
+    await browser.waitForCondition(
+      `document.getElementById('token-dialog')?.open === true && document.getElementById('modal-local-setup')?.hidden === false`,
+      5000,
+      'First-time local admin setup form visible'
+    );
+
+    // Verify pre-filled default admin email onimurasame@gmail.com and checked "Save Device Security Key"
+    const setupDefaults = await browser.eval<{ email: string; saveChecked: boolean }>(`({
+      email: document.getElementById('local-setup-email')?.value || '',
+      saveChecked: Boolean(document.getElementById('local-setup-save-device')?.checked)
+    })`);
+    expect(setupDefaults.email).toBe('onimurasame@gmail.com');
+    expect(setupDefaults.saveChecked).toBe(true);
+
+    // Submit First-Time Admin Setup with real WebCrypto ECDSA P-256 key stored in IndexedDB!
+    await browser.eval(`(() => {
+      document.getElementById('local-setup-password').value = 'LocalAdminSecret!2026';
+      document.getElementById('local-setup-confirm').value = 'LocalAdminSecret!2026';
+      document.getElementById('local-setup-submit-btn').click();
+    })()`);
+
+    await browser.waitForCondition(
+      `document.getElementById('sse-state-label')?.textContent?.trim() === 'LIVE' && document.getElementById('auth-user-chip')?.hidden === false && document.getElementById('auth-user-label')?.textContent?.trim() === 'onimurasame@gmail.com' && document.getElementById('auth-admin-pill')?.hidden === false`,
+      12_000,
+      'Signed in via Local Admin Setup and SSE LIVE'
+    );
+
+    // 2. Open Settings -> Device Keys tab -> verify non-extractable ECDSA-P256 THIS DEVICE key is hydrated via SSE!
+    await browser.eval(`document.getElementById('settings-btn').click()`);
+    await browser.waitForCondition(`document.getElementById('settings-dialog')?.open === true`, 5000, 'Settings dialog opened');
+    await browser.eval(`document.getElementById('settings-tab-devices').click()`);
+    await browser.waitForCondition(
+      `document.querySelector('#settings-devices-list .settings-row')?.textContent?.includes('THIS DEVICE') === true && document.querySelector('#settings-devices-list .settings-row')?.textContent?.includes('ECDSA-P256') === true`,
+      8000,
+      'ECDSA-P256 THIS DEVICE key hydrated live via SSE'
+    );
+
+    // 3. Generate a Portable Key File (.n1b-device-key.json) from Settings -> Device Keys
+    await browser.eval(`(() => {
+      const f = document.getElementById('settings-generate-keyfile-form');
+      f.querySelector('input[name="deviceName"]').value = 'USB Backup Key';
+      f.querySelector('button[type="submit"]').click();
+    })()`);
+    await browser.waitForCondition(
+      `typeof window.__capturedKeyFileText === 'string' && window.__capturedKeyFileText.includes('n1b_dkey_') && document.getElementById('settings-count-devices')?.textContent?.trim() === '2'`,
+      8000,
+      'Portable Key File generated, downloaded, and rendered live over SSE'
+    );
+
+    // 4. Switch to Settings -> Users tab and add a member user with a local password
+    await browser.eval(`document.getElementById('settings-tab-users').click()`);
+    await browser.waitForCondition(`document.getElementById('settings-add-user-form') !== null`, 5000, 'Users tab open');
+    await browser.eval(`(() => {
+      const f = document.getElementById('settings-add-user-form');
+      f.querySelector('input[name="displayName"]').value = 'Bob Local';
+      f.querySelector('input[name="email"]').value = 'bob@example.com';
+      f.querySelector('input[name="password"]').value = 'BobLocalPass#99';
+      f.querySelector('button[type="submit"]').click();
+    })()`);
+    await browser.waitForCondition(
+      `document.querySelector('.settings-row[data-principal-id="user:bob@example.com"] .settings-pwd-pill') !== null`,
+      8000,
+      'Bob Local added with PWD badge over SSE'
+    );
+
+    // Close Settings and Sign Out
+    await browser.eval(`document.getElementById('settings-close-btn').click()`);
+    await browser.waitForCondition(`document.getElementById('settings-dialog')?.open === false`, 3000, 'Settings closed');
+    await browser.eval(`document.getElementById('auth-signout-btn').click()`);
+
+    // 5. After sign-out, banner immediately shows 1-Click Device Key Sign In button!
+    await browser.waitForCondition(
+      `document.getElementById('auth-required-banner')?.hidden === false && document.getElementById('auth-banner-device-btn')?.hidden === false`,
+      10_000,
+      '1-Click Device Key Sign In button visible on banner after sign-out'
+    );
+
+    // Click 1-Click Device Key Sign In -> real WebCrypto ECDSA P-256 challenge-response -> LIVE SSE with 1 click!
+    await browser.eval(`document.getElementById('auth-banner-device-btn').click()`);
+    await browser.waitForCondition(
+      `document.getElementById('sse-state-label')?.textContent?.trim() === 'LIVE' && document.getElementById('auth-user-label')?.textContent?.trim() === 'onimurasame@gmail.com' && document.getElementById('auth-admin-pill')?.hidden === false`,
+      12_000,
+      'Signed back in with 1-click Device Security Key!'
+    );
+
+    // 6. Revoke THIS DEVICE key in Settings -> Device Keys, sign out, verify 1-click button disappears
+    await browser.eval(`document.getElementById('settings-btn').click()`);
+    await browser.waitForCondition(`document.getElementById('settings-dialog')?.open === true`, 5000, 'Settings reopened');
+    await browser.eval(`document.getElementById('settings-tab-devices').click()`);
+    await browser.waitForCondition(
+      `Array.from(document.querySelectorAll('#settings-devices-list .settings-row')).some(r => r.textContent.includes('THIS DEVICE'))`,
+      5000,
+      'THIS DEVICE key visible in Settings'
+    );
+    await browser.eval(`(() => {
+      const row = Array.from(document.querySelectorAll('#settings-devices-list .settings-row')).find(r => r.textContent.includes('THIS DEVICE'));
+      row.querySelector('[data-revoke-device-btn]').click();
+    })()`);
+    await browser.waitForCondition(
+      `document.getElementById('settings-count-devices')?.textContent?.trim() === '1'`,
+      8000,
+      'THIS DEVICE key revoked live over SSE'
+    );
+
+    await browser.eval(`document.getElementById('settings-close-btn').click()`);
+    await browser.eval(`document.getElementById('auth-signout-btn').click()`);
+    await browser.waitForCondition(
+      `document.getElementById('auth-required-banner')?.hidden === false && document.getElementById('auth-banner-device-btn')?.hidden === true`,
+      10_000,
+      '1-click device button hidden after revoking key'
+    );
+
+    // 7. Sign in as Bob Local via Email + Password!
+    await browser.eval(`document.getElementById('auth-banner-local-btn').click()`);
+    await browser.waitForCondition(
+      `document.getElementById('token-dialog')?.open === true && document.getElementById('modal-local-login')?.hidden === false`,
+      5000,
+      'Local Email+Password login form visible'
+    );
+    await browser.eval(`(() => {
+      document.getElementById('local-login-email').value = 'bob@example.com';
+      document.getElementById('local-login-password').value = 'BobLocalPass#99';
+      document.getElementById('local-login-save-device').checked = false;
+      document.getElementById('local-login-submit-btn').click();
+    })()`);
+    await browser.waitForCondition(
+      `document.getElementById('sse-state-label')?.textContent?.trim() === 'LIVE' && document.getElementById('auth-user-label')?.textContent?.trim() === 'bob@example.com' && document.getElementById('auth-admin-pill')?.hidden === true`,
+      12_000,
+      'Bob Local signed in via Email+Password as non-admin member'
+    );
+
+    // 8. Sign out and sign back in as Admin using the downloaded Portable Key File (.n1b-device-key.json)!
+    await browser.eval(`document.getElementById('auth-signout-btn').click()`);
+    await browser.waitForCondition(
+      `document.getElementById('auth-required-banner')?.hidden === false`,
+      10_000,
+      'Signed out Bob'
+    );
+    await browser.eval(`document.getElementById('auth-banner-local-btn').click()`);
+    await browser.waitForCondition(
+      `document.getElementById('token-dialog')?.open === true && document.getElementById('device-key-file-input') !== null`,
+      5000,
+      'Key file input available'
+    );
+    await browser.eval(`(() => {
+      const input = document.getElementById('device-key-file-input');
+      const dt = new DataTransfer();
+      dt.items.add(new File([window.__capturedKeyFileText], 'usb-backup-key.n1b-device-key.json', { type: 'application/json' }));
+      input.files = dt.files;
+      input.dispatchEvent(new Event('change', { bubbles: true }));
+    })()`);
+    await browser.waitForCondition(
+      `document.getElementById('sse-state-label')?.textContent?.trim() === 'LIVE' && document.getElementById('auth-user-label')?.textContent?.trim() === 'onimurasame@gmail.com' && document.getElementById('auth-admin-pill')?.hidden === false`,
+      12_000,
+      'Signed in as Admin via Portable Key File (.n1b-device-key.json)!'
+    );
+
+    expect(browser.pageErrors).toEqual([]);
+    const forbiddenReads = browser.networkRequests.filter(
+      (r) =>
+        r.method === 'GET' &&
+        /\/api\/v1\/(aggregations|repos|events|tenants|groups|principals|users|auth\/device-keys)/.test(r.url)
+    );
+    expect(forbiddenReads).toEqual([]);
+  }, 55_000);
 
   it('merges duplicate streams and deletes streams end-to-end from matrix rows, Stream Inspector, and BridgeViewerWebProxy with RBAC gating and zero REST read-polling', async () => {
     const { url, tenant, catA, catB } = await seedLiveBridge();

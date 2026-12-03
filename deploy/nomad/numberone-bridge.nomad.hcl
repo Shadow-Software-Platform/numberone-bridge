@@ -3,7 +3,7 @@
 
 variable "image" {
   type    = string
-  default = "ghcr.io/shadow-software-platform/numberone-bridge:0.1.0"
+  default = "ghcr.io/shadow-software-platform/numberone-bridge:0.2.0"
 }
 
 variable "datacenters" {

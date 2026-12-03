@@ -47,13 +47,29 @@ bridge-main-viewer --cli --url http://127.0.0.1:8080
 bridge-main-viewer --web --app-window --url https://bridge.corp.example.com:8080 --token n1b_...
 ```
 
-### Production Service Mode (Port 8080, Token Auth, Optional TLS / Reverse Proxy)
+### Production & Local Service Mode (Port 8080, Zero-Cloud Local Auth, Device Security Keys, Settings Maintenance & Persistent `Archived`)
+
+Runs **100% locally on your own machine — zero Google Cloud account or API keys required!**
+
+**Step 1 (Required on install)**: Configure your Administrator email (defaults to `onimurasame@gmail.com`) via `n1-bridge setup`, `BRIDGE_ADMIN_EMAIL`, or the Linux/Windows service installers.  
+**Step 2 (Local Password + 1-Click Device Security Key)**:
 
 ```bash
-BRIDGE_ADMIN_TOKEN="replace-with-strong-secret" \
-BRIDGE_TRUST_PROXY="true" \
+# Interactive first-time setup wizard (Step 1: Admin email, Step 2: scrypt-hashed local admin password)
+n1-bridge setup --admin-email onimurasame@gmail.com
+
+# Or run directly — on first browser visit, Bridge prompts once to create your local Admin password!
+BRIDGE_ADMIN_EMAIL="onimurasame@gmail.com" \
 node dist/cli.js serve --service --host 0.0.0.0 --port 8080 --data-dir /var/lib/numberone-bridge
 ```
+
+- **Local Email & Password Login (Default, Zero Cloud)**: Passwords are hashed asynchronously with Node.js native `scrypt` (random salt + `timingSafeEqual`), never exposed over REST/SSE, and backed by an `HttpOnly; SameSite=Lax` signed session cookie (`n1b_local_session`, persisted across restarts via `<dataDir>/.local-session.key` mode `0600`) with brute-force rate limiting and CSRF protection.
+- **Device Security Keys (1-Click Login on Your Device)**:
+  - **In-Browser Hardware-Grade Key (ECDSA P-256)**: Check *"Save a Device Security Key on this device"* when signing in (or enroll in **Settings (`⚙`) → Device Keys**). Your browser generates a **non-extractable WebCrypto ECDSA P-256 keypair** stored locally in IndexedDB; Bridge stores only the public key and authenticates 1-click sign-in via single-use cryptographic challenge-response.
+  - **Portable Key File (`.n1b-device-key.json`)**: Generate & download a portable 256-bit security key file (stored strictly as a SHA-256 hash on Bridge) to keep on a device or USB drive and sign in with **"Sign in with Portable Key File"**. Revoke any device key instantly in **Settings (`⚙`) → Device Keys**.
+- **Admin Login & Settings → Maintenance (`⚙`)**: Sign in as your Step 1 Admin (`onimurasame@gmail.com`) and open **Settings (`⚙`) → Maintenance** to **Add, Update, and Delete Users (with local passwords), Tenants, Categories, and Device Security Keys** live over SSE. Deleting a user immediately revokes all their API tokens, Device Security Keys, and active sessions.
+- **Persistent `Archived` Category**: Every Tenant automatically includes a protected, persistent **`Archived`** category (cannot be deleted or renamed). Move unused or retired streams into `Archived` (via the one-click Archive icon or Move control) to hide them from active dashboard totals and the optical stream canvas, and toggle **Archived (`N`)** whenever you want to inspect or restore them.
+- **Optional Google OAuth**: If you also want Google Sign-In on a hosted deployment, set `BRIDGE_GOOGLE_CLIENT_ID` (simplest Client-ID-only GIS mode, or add `BRIDGE_GOOGLE_CLIENT_SECRET` for redirect+PKCE). Leave it unset for 100% local authentication.
 
 Generate native service descriptors directly from the CLI:
 

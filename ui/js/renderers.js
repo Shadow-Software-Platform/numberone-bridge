@@ -131,6 +131,7 @@ export class BridgeRenderer {
     this.lastCatSig = '';
     this.lastHarnessSig = '';
     this.lastNoticeId = 0;
+    this.lastSettingsSig = '';
   }
 
   resetCaches() {
@@ -143,6 +144,7 @@ export class BridgeRenderer {
     this.lastPoiSig = '';
     this.lastCatSig = '';
     this.lastHarnessSig = '';
+    this.lastSettingsSig = '';
     const bc = $('buckets-container');
     if (bc) bc.innerHTML = '';
     const wl = $('sse-wire-list');
@@ -175,6 +177,10 @@ export class BridgeRenderer {
       this.syncHudChrome(store);
     }
 
+    if (view) {
+      this.renderArchivedToggle(view, store);
+    }
+
     if (dirty.timeRange || dirty.clock || dirty.telemetry) {
       this.renderTimeRangeChrome(store, view?.timeWindow || store.getTimeWindowBounds(nowMs));
     }
@@ -187,12 +193,19 @@ export class BridgeRenderer {
       this.renderTransportStatus(store, transportMetrics, nowMs);
     }
 
-    if (dirty.runtime) {
-      this.renderRuntimeControls(store);
+    if (dirty.runtime || dirty.transport) {
+      this.renderRuntimeControls(store, transportMetrics);
     }
 
     if (dirty.selectors) {
       this.syncSelectors(store);
+    }
+
+    if (dirty.settings || dirty.selectors || dirty.structure || dirty.runtime) {
+      const dlg = $('settings-dialog');
+      if (dlg?.open) {
+        this.renderSettingsMaintenance(store);
+      }
     }
 
     if (view && (dirty.telemetry || dirty.clock || dirty.timeRange)) {
@@ -234,6 +247,23 @@ export class BridgeRenderer {
 
     if (dirty.inspector || dirty.inspectorRebuild || ((dirty.clock || dirty.timeRange) && store.selectedRepoId)) {
       this.syncInspector(store, dirty.inspectorRebuild, nowMs);
+    }
+  }
+
+  renderArchivedToggle(view, store) {
+    const btn = $('toggle-archived-btn');
+    const badge = $('archived-count-badge');
+    const count = view?.archivedStreamCount ?? 0;
+    if (badge && badge.textContent !== String(count)) {
+      badge.textContent = String(count);
+    }
+    if (btn) {
+      btn.setAttribute('aria-pressed', String(Boolean(store.showArchived)));
+      btn.classList.toggle('is-active', Boolean(store.showArchived));
+      btn.classList.toggle('has-items', count > 0);
+      btn.title = store.showArchived
+        ? `Hide persistent Archived category (${count} hidden stream${count === 1 ? '' : 's'})`
+        : `Show persistent Archived category (${count} hidden stream${count === 1 ? '' : 's'})`;
     }
   }
 
@@ -364,6 +394,13 @@ export class BridgeRenderer {
   // ---- SSE Transport Strip & Diagnostics ----
 
   renderTransportStatus(store, tm, nowMs) {
+    const AUTH_ERROR_MESSAGES = {
+      email_not_allowed:
+        'That Google account is not authorized for this Bridge instance. Sign in with an authorized account or configure a Bearer token.',
+      oauth_cancelled: 'Google sign-in was cancelled. Click Sign in with Google to try again.',
+      oauth_failed: 'Google sign-in could not be completed. Please try again.'
+    };
+
     const dot = $('sse-dot');
     const label = $('sse-state-label');
     const seqStat = $('journal-seq-stat');
@@ -371,6 +408,47 @@ export class BridgeRenderer {
     const lagStat = $('loop-lag-stat');
     const authBanner = $('auth-required-banner');
     const authBannerMsg = $('auth-banner-msg');
+    const authBannerDeviceBtn = $('auth-banner-device-btn');
+    const authBannerDeviceLabel = $('auth-banner-device-label');
+    const authBannerLocalBtn = $('auth-banner-local-btn');
+    const authBannerGoogleBtn = $('auth-banner-google-btn');
+    const authBannerOpenBtn = $('auth-banner-open-btn');
+    const oauthEnabled = Boolean(store.server.googleOAuthEnabled || tm.serverGoogleOAuthEnabled);
+    const localAuthEnabled =
+      store.server.localAuthEnabled !== undefined
+        ? Boolean(store.server.localAuthEnabled)
+        : tm.serverLocalAuthEnabled !== undefined
+          ? Boolean(tm.serverLocalAuthEnabled)
+          : true;
+    const localNeedsSetup =
+      store.server.localNeedsSetup !== undefined
+        ? Boolean(store.server.localNeedsSetup)
+        : Boolean(tm.serverLocalNeedsSetup);
+    const storedDeviceKey = this.actions.getStoredDeviceKey?.() || null;
+
+    if (authBannerDeviceBtn) {
+      const showDeviceQuick = localAuthEnabled && !localNeedsSetup && Boolean(storedDeviceKey?.keyId);
+      authBannerDeviceBtn.hidden = !showDeviceQuick;
+      if (showDeviceQuick && authBannerDeviceLabel) {
+        authBannerDeviceLabel.textContent = `1-Click: ${storedDeviceKey.deviceName || 'Device Key'}`;
+      }
+    }
+    if (authBannerLocalBtn) {
+      authBannerLocalBtn.hidden = !localAuthEnabled;
+      authBannerLocalBtn.textContent = localNeedsSetup ? 'Create Admin Password' : 'Sign In';
+      authBannerLocalBtn.className =
+        localAuthEnabled && !localNeedsSetup && storedDeviceKey?.keyId
+          ? 'btn btn-xs btn-subtle'
+          : 'btn btn-xs btn-accent';
+    }
+    if (authBannerGoogleBtn) {
+      authBannerGoogleBtn.hidden = !oauthEnabled;
+    }
+    if (authBannerOpenBtn) {
+      authBannerOpenBtn.textContent = localAuthEnabled || oauthEnabled ? 'Token' : 'Set Token';
+      authBannerOpenBtn.className =
+        localAuthEnabled || oauthEnabled ? 'btn btn-xs btn-ghost' : 'btn btn-xs btn-accent';
+    }
 
     if (tm.state === 'live') {
       dot.className = 'status-dot connected';
@@ -381,15 +459,35 @@ export class BridgeRenderer {
       label.textContent = 'AUTH';
       if (authBanner) {
         authBanner.hidden = false;
+        const knownErr = store.authErrorCode && AUTH_ERROR_MESSAGES[store.authErrorCode];
         authBannerMsg.textContent =
-          tm.lastErrorDetail || 'Provide a valid Bearer token to open the live SSE stream.';
+          knownErr ||
+          tm.lastErrorDetail ||
+          (localAuthEnabled && localNeedsSetup
+            ? 'First-time local setup: create an Admin password to start using Bridge.'
+            : localAuthEnabled
+              ? 'Sign in with Email & Password, your saved Device Security Key, or a Bearer token.'
+              : oauthEnabled
+                ? 'Sign in with Google or provide a Bearer token to open the live SSE stream.'
+                : 'Provide a valid Bearer token to open the live SSE stream.');
+        if (oauthEnabled) {
+          this.actions.onAuthBannerVisible?.();
+        }
       }
     } else if (tm.state === 'reconnecting') {
       dot.className = 'status-dot error';
       label.textContent = 'RETRY';
+      if (authBanner && store.authErrorCode && AUTH_ERROR_MESSAGES[store.authErrorCode]) {
+        authBanner.hidden = false;
+        authBannerMsg.textContent = AUTH_ERROR_MESSAGES[store.authErrorCode];
+      }
     } else {
       dot.className = 'status-dot';
       label.textContent = 'SYNC';
+      if (authBanner && store.authErrorCode && AUTH_ERROR_MESSAGES[store.authErrorCode]) {
+        authBanner.hidden = false;
+        authBannerMsg.textContent = AUTH_ERROR_MESSAGES[store.authErrorCode];
+      }
     }
 
     seqStat.textContent = `#${store.bridgeSeq}`;
@@ -426,10 +524,18 @@ export class BridgeRenderer {
     );
   }
 
-  renderRuntimeControls(store) {
+  renderRuntimeControls(store, tm = null) {
     const switcherWrap = $('principal-switcher-wrap');
     const simControls = $('sim-controls');
     const simToggle = $('sim-toggle-btn');
+    const userChip = $('auth-user-chip');
+    const userAvatar = $('auth-user-avatar');
+    const userLabel = $('auth-user-label');
+    const adminPill = $('auth-admin-pill');
+    const topbarSigninBtn = $('topbar-signin-btn');
+    const topbarSigninLabel = $('topbar-signin-label');
+    const topbarGoogleBtn = $('topbar-google-signin-btn');
+    const settingsBtn = $('settings-btn');
 
     if (switcherWrap) switcherWrap.hidden = !store.server.devHeaderAuth;
     if (simControls) simControls.hidden = !store.server.simulatorAvailable;
@@ -440,6 +546,57 @@ export class BridgeRenderer {
       simToggle.title = store.server.simulatorRunning ? 'Pause live feed' : 'Resume live feed';
       simToggle.setAttribute('aria-pressed', String(!store.server.simulatorRunning));
       simToggle.classList.toggle('is-active', !store.server.simulatorRunning);
+    }
+
+    const oauthEnabled = Boolean(store.server.googleOAuthEnabled || tm?.serverGoogleOAuthEnabled);
+    const localAuthEnabled =
+      store.server.localAuthEnabled !== undefined
+        ? Boolean(store.server.localAuthEnabled)
+        : tm?.serverLocalAuthEnabled !== undefined
+          ? Boolean(tm.serverLocalAuthEnabled)
+          : true;
+    const localNeedsSetup =
+      store.server.localNeedsSetup !== undefined
+        ? Boolean(store.server.localNeedsSetup)
+        : Boolean(tm?.serverLocalNeedsSetup);
+    const isCookieSignedIn = Boolean(
+      store.actor &&
+        (store.actor.authMethod === 'google_oauth' ||
+          store.actor.authMethod === 'local_password' ||
+          store.actor.authMethod === 'device_key')
+    );
+
+    if (settingsBtn) {
+      settingsBtn.hidden = !store.actor;
+    }
+
+    if (userChip) {
+      userChip.hidden = !isCookieSignedIn;
+      if (isCookieSignedIn) {
+        const display = store.actor.email || store.actor.displayName || store.actor.principalId;
+        const initial = String(store.actor.displayName || store.actor.email || 'U')
+          .trim()
+          .charAt(0)
+          .toUpperCase() || 'U';
+        if (userAvatar && userAvatar.textContent !== initial) userAvatar.textContent = initial;
+        if (userLabel && userLabel.textContent !== display) userLabel.textContent = display;
+        if (adminPill) adminPill.hidden = !store.actor.isSystemAdmin;
+      }
+    }
+
+    if (topbarSigninBtn) {
+      const needsLocalSignIn =
+        localAuthEnabled && !isCookieSignedIn && !store.server.devHeaderAuth && (!store.actor || tm?.state === 'unauthorized');
+      topbarSigninBtn.hidden = !needsLocalSignIn;
+      if (needsLocalSignIn && topbarSigninLabel) {
+        topbarSigninLabel.textContent = localNeedsSetup ? 'Setup Admin' : 'Sign in';
+      }
+    }
+
+    if (topbarGoogleBtn) {
+      const needsGoogleSignIn =
+        oauthEnabled && !isCookieSignedIn && !store.server.devHeaderAuth && (!store.actor || tm?.state === 'unauthorized');
+      topbarGoogleBtn.hidden = !needsGoogleSignIn;
     }
   }
 
@@ -758,12 +915,15 @@ export class BridgeRenderer {
     }
 
     // Category maintenance glyphs on Tenant header (+) or Category/Group header (✎ / 🗑)
+    bRec.el.classList.toggle('is-system-archived', Boolean(bucket.isSystemArchived));
     if (store) {
       let desiredActionSig = 'none';
       if (bucket.groupBy === 'tenant' && store.canCreateCategory(bucket.tenantId)) {
         const isOpen =
           store.categoryAction?.mode === 'create' && store.categoryAction.tenantId === bucket.tenantId;
         desiredActionSig = `tenant-add:${bucket.tenantId}:${isOpen}`;
+      } else if (bucket.groupBy === 'group' && bucket.isSystemArchived) {
+        desiredActionSig = `group-sys-archived:${bucket.groupId}`;
       } else if (bucket.groupBy === 'group' && store.canManageCategory(bucket.groupId)) {
         const isEdit =
           store.categoryAction?.mode === 'edit' && store.categoryAction.groupId === bucket.groupId;
@@ -792,6 +952,12 @@ export class BridgeRenderer {
             store.setCategoryAction({ mode: 'create', tenantId: bucket.tenantId });
           });
           bRec.refs.catActions.appendChild(addBtn);
+        } else if (desiredActionSig.startsWith('group-sys-archived:')) {
+          const badge = document.createElement('span');
+          badge.className = 'sys-archived-pill mono-stat';
+          badge.title = 'Persistent system category for hidden or unused streams (cannot be deleted)';
+          badge.textContent = 'PERSISTENT · HIDDEN';
+          bRec.refs.catActions.appendChild(badge);
         } else if (desiredActionSig.startsWith('group-ops:')) {
           this._appendCategoryGlyphButtons(bRec.refs.catActions, bucket.groupId, bucket.label, bucket.key, store);
         }
@@ -841,7 +1007,7 @@ export class BridgeRenderer {
     const siblingIds = group
       ? store
           .getSiblingCategories(group.tenantId, groupId)
-          .filter((g) => store.canRegisterInCategory(g.groupId))
+          .filter((g) => store.canRegisterInCategory(g.groupId) || store.isArchivedGroup(g.groupId))
           .map((g) => g.groupId)
           .join(',')
       : '';
@@ -908,7 +1074,13 @@ export class BridgeRenderer {
       btn.disabled = true;
       const res = await this.actions.onCreateCategory(tenantId, { name, slug, description });
       btn.disabled = false;
-      if (res?.ok) store.setCategoryAction(null);
+      if (
+        res?.ok &&
+        store.categoryAction?.mode === 'create' &&
+        store.categoryAction.tenantId === tenantId
+      ) {
+        store.setCategoryAction(null);
+      }
     });
     queueMicrotask(() => nameIn.focus());
     return form;
@@ -938,7 +1110,13 @@ export class BridgeRenderer {
       btn.disabled = true;
       const res = await this.actions.onUpdateCategory(groupId, { name, description });
       btn.disabled = false;
-      if (res?.ok) store.setCategoryAction(null);
+      if (
+        res?.ok &&
+        store.categoryAction?.mode === 'edit' &&
+        store.categoryAction.groupId === groupId
+      ) {
+        store.setCategoryAction(null);
+      }
     });
     queueMicrotask(() => {
       nameIn.focus();
@@ -951,7 +1129,9 @@ export class BridgeRenderer {
     const group = store.groupsById.get(groupId);
     const activeStreams = Array.from(store.streamsById.values()).filter((s) => s.groupId === groupId);
     const eligibleTargets = group
-      ? store.getSiblingCategories(group.tenantId, groupId).filter((g) => store.canRegisterInCategory(g.groupId))
+      ? store
+          .getSiblingCategories(group.tenantId, groupId)
+          .filter((g) => store.canRegisterInCategory(g.groupId) || store.isArchivedGroup(g.groupId))
       : [];
 
     const bar = document.createElement('form');
@@ -967,8 +1147,13 @@ export class BridgeRenderer {
         </div>
       `;
     } else if (eligibleTargets.length > 0) {
+      const hasArchived = eligibleTargets.some((g) => store.isArchivedGroup(g.groupId));
       const opts = eligibleTargets
-        .map((g) => `<option value="${escapeHtml(g.groupId)}">${escapeHtml(g.name)}</option>`)
+        .map((g) => {
+          const isArch = store.isArchivedGroup(g.groupId);
+          const lbl = isArch ? `${g.name} (Hidden)` : g.name;
+          return `<option value="${escapeHtml(g.groupId)}"${hasArchived && isArch ? ' selected' : ''}>${escapeHtml(lbl)}</option>`;
+        })
         .join('');
       bar.innerHTML = `
         <span class="cat-inline-badge cat-badge-danger mono-stat">${svgGlyph('trash', 'glyph glyph-xs')}ARCHIVE</span>
@@ -999,7 +1184,13 @@ export class BridgeRenderer {
       if (btn) btn.disabled = true;
       const res = await this.actions.onArchiveCategory(groupId, targetId);
       if (btn) btn.disabled = false;
-      if (res?.ok) store.setCategoryAction(null);
+      if (
+        res?.ok &&
+        store.categoryAction?.mode === 'archive' &&
+        store.categoryAction.groupId === groupId
+      ) {
+        store.setCategoryAction(null);
+      }
     });
     return bar;
   }
@@ -1048,6 +1239,7 @@ export class BridgeRenderer {
         this.subgroupCache.set(sg.groupId, sgRec);
       }
 
+      sgRec.el.classList.toggle('is-system-archived', Boolean(sg.isSystemArchived));
       sgRec.refs.name.textContent = sg.name;
       sgRec.refs.name.title = sg.description || `${sg.name} (${sg.slug})`;
       sgRec.refs.rollup.textContent = `${sg.rollup.totalEvents} · ${sg.rollup.eventsPerMinute}/m · ${formatBytes(sg.rollup.totalBytes)}`;
@@ -1057,15 +1249,25 @@ export class BridgeRenderer {
         sgRec.refs.roles.innerHTML = renderCompactRoleGlyphsHtml(sg.members);
       }
 
-      // Category edit/archive glyphs on each Category band header
-      const canManage = store.canManageCategory(sg.groupId);
-      const isEdit = store.categoryAction?.mode === 'edit' && store.categoryAction.groupId === sg.groupId;
-      const isArch = store.categoryAction?.mode === 'archive' && store.categoryAction.groupId === sg.groupId;
-      const aSig = canManage ? `${sg.groupId}:${isEdit}:${isArch}` : 'none';
+      // Category edit/archive glyphs on each Category band header (protected for persistent 'Archived')
+      const canManage = !sg.isSystemArchived && store.canManageCategory(sg.groupId);
+      const isEdit = !sg.isSystemArchived && store.categoryAction?.mode === 'edit' && store.categoryAction.groupId === sg.groupId;
+      const isArch = !sg.isSystemArchived && store.categoryAction?.mode === 'archive' && store.categoryAction.groupId === sg.groupId;
+      const aSig = sg.isSystemArchived
+        ? `sys-archived:${sg.groupId}`
+        : canManage
+          ? `${sg.groupId}:${isEdit}:${isArch}`
+          : 'none';
       if (aSig !== sgRec.actionSig) {
         sgRec.actionSig = aSig;
         sgRec.refs.catActions.innerHTML = '';
-        if (canManage) {
+        if (sg.isSystemArchived) {
+          const badge = document.createElement('span');
+          badge.className = 'sys-archived-pill mono-stat';
+          badge.title = 'Persistent system category for hidden or unused streams (cannot be deleted)';
+          badge.textContent = 'PERSISTENT · HIDDEN';
+          sgRec.refs.catActions.appendChild(badge);
+        } else if (canManage) {
           this._appendCategoryGlyphButtons(sgRec.refs.catActions, sg.groupId, sg.name, null, store);
         }
       }
@@ -1153,6 +1355,7 @@ export class BridgeRenderer {
 
         <div class="mcol-act">
           <span class="chain-glyph" data-ref="chainGlyph"></span>
+          <button type="button" class="icon-btn" data-ref="archiveBtn" hidden title="Archive stream (hide into Archived category)" aria-label="Archive stream">${svgGlyph('archive', 'glyph glyph-xs')}</button>
           <button type="button" class="icon-btn" data-ref="moveBtn" hidden title="Move stream to another category" aria-label="Move stream category">${svgGlyph('move', 'glyph glyph-xs')}</button>
           <button type="button" class="icon-btn" data-ref="mergeBtn" hidden title="Merge stream into another stream" aria-label="Merge stream">${svgGlyph('merge', 'glyph glyph-xs')}</button>
           <button type="button" class="icon-btn cat-glyph-danger" data-ref="deleteBtn" hidden title="Delete stream" aria-label="Delete stream">${svgGlyph('trash', 'glyph glyph-xs')}</button>
@@ -1179,6 +1382,7 @@ export class BridgeRenderer {
       harnesses: q('harnesses'),
       intel: q('intel'),
       chainGlyph: q('chainGlyph'),
+      archiveBtn: q('archiveBtn'),
       moveBtn: q('moveBtn'),
       mergeBtn: q('mergeBtn'),
       deleteBtn: q('deleteBtn'),
@@ -1193,6 +1397,10 @@ export class BridgeRenderer {
     refs.inspectBtn.addEventListener('click', () => this.actions.onInspectStream(stream.repoId));
     refs.pauseBtn.addEventListener('click', () => this.actions.onToggleStreamPause(stream.repoId));
     refs.focusBtn.addEventListener('click', () => this.actions.onFocusStream(stream.repoId));
+    refs.archiveBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      this.actions.onArchiveStream?.(stream.repoId);
+    });
     refs.moveBtn.addEventListener('click', (e) => {
       e.stopPropagation();
       this.actions.onOpenMoveStream?.(stream.repoId);
@@ -1240,10 +1448,12 @@ export class BridgeRenderer {
     const m = stream.windowMetrics || stream.displayMetrics;
     const liveStatus = computeActivityStatus(stream.displayMetrics?.lastActivityAt, nowMs);
     const r = rec.refs;
+    const isArchived = store.isArchivedGroup(stream.groupId);
 
     r.rowEl.classList.toggle('is-paused', stream.paused);
     r.rowEl.classList.toggle('is-focused', store.focusedRepoId === stream.repoId);
     r.rowEl.classList.toggle('is-hovered', store.hoveredRepoId === stream.repoId);
+    r.rowEl.classList.toggle('is-archived-stream', isArchived);
 
     r.beacon.className = `beacon-dot status-${stream.paused ? 'paused' : liveStatus}`;
     r.beacon.title = stream.paused ? `Paused (+${stream.pausedBuffer.length} buffered)` : liveStatus;
@@ -1312,8 +1522,15 @@ export class BridgeRenderer {
     r.chainGlyph.title = chainStatusLabel(m.chainIntegrity);
     r.chainGlyph.innerHTML = svgGlyph(chainOk ? 'shieldCheck' : 'alert', 'glyph glyph-xs');
 
-    // Stream maintenance glyphs (Move ⇄, Merge, Delete) gated by RBAC
+    // Quick Archive / Hide button (moves stream straight into Tenant's persistent 'Archived' category)
     const canManageRepo = Boolean(stream.effectiveAuthority?.canManageRepo);
+    const canArchiveHere =
+      canManageRepo &&
+      !isArchived &&
+      Boolean(store.getArchivedGroupForTenant(stream.tenantId));
+    r.archiveBtn.hidden = !canArchiveHere;
+
+    // Stream maintenance glyphs (Move ⇄ / Restore, Merge, Delete) gated by RBAC
     const moveTargets = store.getMoveTargetCategories(stream);
     const mergeTargets = store.getMergeTargetStreams(stream);
     const isMoving =
@@ -1325,6 +1542,9 @@ export class BridgeRenderer {
 
     r.moveBtn.hidden = moveTargets.length === 0;
     r.moveBtn.classList.toggle('is-active', isMoving);
+    r.moveBtn.title = isArchived
+      ? 'Restore stream to an active category'
+      : 'Move stream to another category';
     r.mergeBtn.hidden = !canManageRepo || mergeTargets.length === 0;
     r.mergeBtn.classList.toggle('is-active', isMerging);
     r.deleteBtn.hidden = !canManageRepo;
@@ -1346,11 +1566,14 @@ export class BridgeRenderer {
         const form = document.createElement('form');
         form.className = 'cat-inline-form move-cat-bar';
         const opts = moveTargets
-          .map((g) => `<option value="${escapeHtml(g.groupId)}">${escapeHtml(g.name)}</option>`)
+          .map((g) => {
+            const lbl = store.isArchivedGroup(g.groupId) ? `${g.name} (Hidden)` : g.name;
+            return `<option value="${escapeHtml(g.groupId)}">${escapeHtml(lbl)}</option>`;
+          })
           .join('');
         form.innerHTML = `
-          <span class="cat-inline-badge mono-stat">${svgGlyph('move', 'glyph glyph-xs')}MOVE</span>
-          <span class="cat-confirm-text">Move <code>${escapeHtml(stream.name)}</code> to</span>
+          <span class="cat-inline-badge mono-stat">${svgGlyph('move', 'glyph glyph-xs')}${isArchived ? 'RESTORE' : 'MOVE'}</span>
+          <span class="cat-confirm-text">${isArchived ? 'Restore' : 'Move'} <code>${escapeHtml(stream.name)}</code> to</span>
           <select name="targetGroupId" class="select-input select-xs">${opts}</select>
           <div class="cat-inline-btns">
             <button type="submit" class="icon-btn cat-confirm-btn" title="Move stream" aria-label="Confirm move stream">${svgGlyph('check', 'glyph glyph-xs')}</button>
@@ -2245,5 +2468,604 @@ export class BridgeRenderer {
       .map((s) => `<option value="${escapeHtml(s.repoId)}">${escapeHtml(s.tenantName)} / ${escapeHtml(s.name)}</option>`)
       .join('');
     this._updateSelectIfChanged('cmd-role-repo', `<option value="">Select Repo…</option>${repoOpts}`);
+  }
+
+  // ---- Settings -> Maintenance Modal (100% SSE-Hydrated Users / Tenants / Categories / Device Keys CRUD) ----
+
+  renderSettingsMaintenance(store, force = false) {
+    const body = $('settings-panel-body');
+    if (!body) return;
+
+    const users = Array.from(store.principalsById.values())
+      .filter((p) => p && p.status !== 'deleted')
+      .sort((a, b) => a.principalId.localeCompare(b.principalId));
+    const tenants = Array.from(store.tenantsById.values())
+      .filter((t) => t && t.status === 'active')
+      .sort((a, b) => a.name.localeCompare(b.name));
+    const groups = Array.from(store.groupsById.values())
+      .filter((g) => g && g.status === 'active')
+      .sort((a, b) => {
+        const ta = store.tenantsById.get(a.tenantId)?.name || a.tenantId;
+        const tb = store.tenantsById.get(b.tenantId)?.name || b.tenantId;
+        return (
+          ta.localeCompare(tb) ||
+          Number(store.isArchivedGroup(a.groupId)) - Number(store.isArchivedGroup(b.groupId)) ||
+          a.name.localeCompare(b.name)
+        );
+      });
+    const deviceKeys = Array.from(store.deviceKeysById.values())
+      .filter((dk) => dk && dk.active)
+      .sort((a, b) => String(b.createdAt || '').localeCompare(String(a.createdAt || '')));
+    const storedKey = this.actions.getStoredDeviceKey?.() || null;
+
+    const cUsers = $('settings-count-users');
+    const cTenants = $('settings-count-tenants');
+    const cCats = $('settings-count-categories');
+    const cDevices = $('settings-count-devices');
+    if (cUsers) cUsers.textContent = String(users.length);
+    if (cTenants) cTenants.textContent = String(tenants.length);
+    if (cCats) cCats.textContent = String(groups.length);
+    if (cDevices) cDevices.textContent = String(deviceKeys.length);
+
+    document.querySelectorAll('[data-settings-tab]').forEach((btn) => {
+      const active = btn.dataset.settingsTab === store.settingsTab;
+      btn.classList.toggle('active', active);
+      btn.setAttribute('aria-selected', String(active));
+    });
+
+    const streamCountsByTenant = new Map();
+    const streamCountsByGroup = new Map();
+    for (const s of store.streamsById.values()) {
+      streamCountsByTenant.set(s.tenantId, (streamCountsByTenant.get(s.tenantId) || 0) + 1);
+      streamCountsByGroup.set(s.groupId, (streamCountsByGroup.get(s.groupId) || 0) + 1);
+    }
+
+    const sig = JSON.stringify({
+      tab: store.settingsTab,
+      edit: store.settingsEdit,
+      actor: store.actor?.principalId,
+      isAdmin: Boolean(store.actor?.isSystemAdmin),
+      storedKeyId: storedKey?.keyId || null,
+      users: users.map((u) => [
+        u.principalId,
+        u.displayName,
+        u.email || '',
+        u.kind,
+        Boolean(u.isAdmin),
+        Boolean(u.hasPassword)
+      ]),
+      tenants: tenants.map((t) => [t.tenantId, t.name, t.description, streamCountsByTenant.get(t.tenantId) || 0]),
+      groups: groups.map((g) => [
+        g.groupId,
+        g.tenantId,
+        g.name,
+        g.description,
+        Boolean(g.systemCategory),
+        streamCountsByGroup.get(g.groupId) || 0
+      ]),
+      devices: deviceKeys.map((dk) => [dk.keyId, dk.principalId, dk.deviceName, dk.keyType, dk.prefix])
+    });
+    if (!force && sig === this.lastSettingsSig) return;
+    this.lastSettingsSig = sig;
+
+    body.innerHTML = '';
+    if (store.settingsTab === 'users') {
+      this._renderSettingsUsersTab(body, users, store);
+    } else if (store.settingsTab === 'tenants') {
+      this._renderSettingsTenantsTab(body, tenants, groups, streamCountsByTenant, store);
+    } else if (store.settingsTab === 'devices') {
+      this._renderSettingsDevicesTab(body, deviceKeys, storedKey, store);
+    } else {
+      this._renderSettingsCategoriesTab(body, groups, tenants, streamCountsByGroup, store);
+    }
+  }
+
+  _renderSettingsUsersTab(container, users, store) {
+    const isAdmin = Boolean(store.actor?.isSystemAdmin);
+
+    if (isAdmin) {
+      const addForm = document.createElement('form');
+      addForm.id = 'settings-add-user-form';
+      addForm.className = 'settings-add-form';
+      addForm.innerHTML = `
+        <div class="settings-section-title">Add User (Local Login &amp; RBAC)</div>
+        <div class="settings-form-grid">
+          <input name="displayName" class="text-input text-xs" placeholder="Full name (e.g. Jane Doe)" required maxlength="120" autocomplete="off" />
+          <input name="email" type="email" class="text-input text-xs" placeholder="Email (e.g. jane@example.com)" required maxlength="180" autocomplete="off" />
+          <input name="password" type="password" class="text-input text-xs" placeholder="Password (min 6 chars, optional)" minlength="6" maxlength="256" autocomplete="new-password" />
+          <select name="kind" class="select-input select-xs" aria-label="User kind">
+            <option value="human" selected>Human</option>
+            <option value="service">Service</option>
+          </select>
+          <label class="settings-check">
+            <input type="checkbox" name="isAdmin" />
+            <span>Admin</span>
+          </label>
+          <button type="submit" class="btn btn-xs btn-accent">Add User</button>
+        </div>
+      `;
+      addForm.addEventListener('submit', async (e) => {
+        e.preventDefault();
+        const fd = new FormData(addForm);
+        const password = String(fd.get('password') || '');
+        const btn = addForm.querySelector('button[type="submit"]');
+        if (btn) btn.disabled = true;
+        const res = await this.actions.onSettingsAddUser?.({
+          displayName: String(fd.get('displayName') || '').trim(),
+          email: String(fd.get('email') || '').trim(),
+          kind: String(fd.get('kind') || 'human'),
+          isAdmin: fd.get('isAdmin') === 'on',
+          ...(password ? { password } : {})
+        });
+        if (btn) btn.disabled = false;
+        if (res?.ok) addForm.reset();
+      });
+      container.appendChild(addForm);
+    } else {
+      const note = document.createElement('div');
+      note.className = 'settings-info-note';
+      note.textContent = 'Only a System Admin can add, promote, or delete users.';
+      container.appendChild(note);
+    }
+
+    const list = document.createElement('div');
+    list.className = 'settings-list';
+    list.id = 'settings-users-list';
+
+    if (users.length === 0) {
+      list.innerHTML = `<div class="dash-empty-inline">No users registered yet.</div>`;
+      container.appendChild(list);
+      return;
+    }
+
+    for (const u of users) {
+      const isEditing =
+        store.settingsEdit?.entity === 'user' && store.settingsEdit.id === u.principalId;
+      const isBuiltInAdmin = u.principalId === 'system:admin';
+      const isSelf = u.principalId === store.actor?.principalId;
+      const canDelete = isAdmin && !isBuiltInAdmin && !isSelf;
+
+      const row = document.createElement('div');
+      row.className = 'settings-row';
+      row.dataset.principalId = u.principalId;
+
+      if (isEditing && isAdmin) {
+        row.innerHTML = `
+          <form class="settings-edit-form" data-edit-user="${escapeHtml(u.principalId)}">
+            <input name="displayName" class="text-input text-xs" value="${escapeHtml(u.displayName)}" placeholder="Display name" required maxlength="120" />
+            <input name="email" type="email" class="text-input text-xs" value="${escapeHtml(u.email || '')}" placeholder="Email" maxlength="180" />
+            <input name="password" type="password" class="text-input text-xs" placeholder="New password (optional)" minlength="6" maxlength="256" autocomplete="new-password" />
+            <select name="kind" class="select-input select-xs">
+              <option value="human"${u.kind === 'human' ? ' selected' : ''}>Human</option>
+              <option value="service"${u.kind === 'service' ? ' selected' : ''}>Service</option>
+              ${u.kind === 'system' ? '<option value="system" selected>System</option>' : ''}
+            </select>
+            <label class="settings-check">
+              <input type="checkbox" name="isAdmin"${u.isAdmin || isBuiltInAdmin ? ' checked' : ''}${isBuiltInAdmin ? ' disabled' : ''} />
+              <span>Admin</span>
+            </label>
+            <div class="settings-row-actions">
+              <button type="submit" class="btn btn-xs btn-accent">Save</button>
+              <button type="button" class="btn btn-xs btn-ghost" data-settings-cancel="1">Cancel</button>
+            </div>
+          </form>
+        `;
+        const form = row.querySelector('form');
+        form.querySelector('[data-settings-cancel]')?.addEventListener('click', () => store.setSettingsEdit(null));
+        form.addEventListener('submit', async (e) => {
+          e.preventDefault();
+          const fd = new FormData(form);
+          const newPassword = String(fd.get('password') || '');
+          const payload = {
+            displayName: String(fd.get('displayName') || '').trim(),
+            email: String(fd.get('email') || '').trim() || null,
+            kind: String(fd.get('kind') || u.kind),
+            ...(newPassword ? { password: newPassword } : {})
+          };
+          if (!isBuiltInAdmin) {
+            payload.isAdmin = fd.get('isAdmin') === 'on';
+          }
+          const res = await this.actions.onSettingsUpdateUser?.(u.principalId, payload);
+          if (res?.ok) store.setSettingsEdit(null);
+        });
+      } else {
+        const badgeHtml =
+          u.isAdmin || isBuiltInAdmin
+            ? `<span class="auth-admin-pill mono-stat">ADMIN</span>`
+            : `<span class="settings-role-pill mono-stat">${escapeHtml(u.kind.toUpperCase())}</span>`;
+        const pwdPill = u.hasPassword
+          ? `<span class="settings-pwd-pill mono-stat" title="Local email+password login enabled">PWD</span>`
+          : '';
+        row.innerHTML = `
+          <div class="settings-row-main">
+            <div class="settings-row-title">
+              <strong>${escapeHtml(u.displayName)}</strong>
+              ${badgeHtml}
+              ${pwdPill}
+              ${isSelf ? '<span class="settings-self-pill mono-stat">YOU</span>' : ''}
+            </div>
+            <div class="settings-row-meta mono-stat">
+              ${u.email ? `<span>${escapeHtml(u.email)}</span><span>·</span>` : ''}
+              <span>${escapeHtml(u.principalId)}</span>
+            </div>
+          </div>
+          <div class="settings-row-actions">
+            ${isAdmin ? `<button type="button" class="btn btn-xs btn-ghost" data-edit-btn="1">Edit</button>` : ''}
+            ${canDelete ? `<button type="button" class="btn btn-xs btn-danger-subtle" data-delete-btn="1">Delete</button>` : ''}
+          </div>
+        `;
+        row.querySelector('[data-edit-btn]')?.addEventListener('click', () => {
+          store.setSettingsEdit({ entity: 'user', id: u.principalId });
+        });
+        row.querySelector('[data-delete-btn]')?.addEventListener('click', async (e) => {
+          const btn = e.currentTarget;
+          btn.disabled = true;
+          await this.actions.onSettingsDeleteUser?.(u.principalId, u.displayName);
+          btn.disabled = false;
+        });
+      }
+
+      list.appendChild(row);
+    }
+
+    container.appendChild(list);
+  }
+
+  _renderSettingsDevicesTab(container, deviceKeys, storedKey, store) {
+    const suggestedName = this.actions.getSuggestedDeviceName?.() || 'This Device';
+    const currentDeviceRegistered = Boolean(
+      storedKey?.keyId && deviceKeys.some((dk) => dk.keyId === storedKey.keyId)
+    );
+
+    const enrollForm = document.createElement('form');
+    enrollForm.id = 'settings-enroll-device-form';
+    enrollForm.className = 'settings-add-form';
+    enrollForm.innerHTML = `
+      <div class="settings-section-title">
+        Save Security Key on This Device
+        <span class="settings-hint">${
+          currentDeviceRegistered
+            ? `Active key stored (${escapeHtml(storedKey.deviceName || storedKey.keyId)}) — enroll again to replace it`
+            : 'Stores a non-extractable ECDSA P-256 key in this browser for 1-click sign-in'
+        }</span>
+      </div>
+      <div class="settings-form-grid">
+        <input name="deviceName" class="text-input text-xs" value="${escapeHtml(suggestedName)}" placeholder="Device label (e.g. My Laptop)" required maxlength="120" autocomplete="off" />
+        <button type="submit" class="btn btn-xs btn-accent">${currentDeviceRegistered ? 'Rotate This Device Key' : 'Save Key on This Device'}</button>
+      </div>
+    `;
+    enrollForm.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const fd = new FormData(enrollForm);
+      const deviceName = String(fd.get('deviceName') || '').trim();
+      const btn = enrollForm.querySelector('button[type="submit"]');
+      if (btn) btn.disabled = true;
+      await this.actions.onSettingsEnrollThisDevice?.(deviceName);
+      if (btn) btn.disabled = false;
+    });
+    container.appendChild(enrollForm);
+
+    const fileForm = document.createElement('form');
+    fileForm.id = 'settings-generate-keyfile-form';
+    fileForm.className = 'settings-add-form';
+    fileForm.innerHTML = `
+      <div class="settings-section-title">
+        Portable Device Security Key File
+        <span class="settings-hint">Download a <code>.n1b-device-key.json</code> file to keep on a device or USB drive (stored strictly as a SHA-256 hash on Bridge)</span>
+      </div>
+      <div class="settings-form-grid">
+        <input name="deviceName" class="text-input text-xs" placeholder="Portable key label (e.g. USB Backup Key)" required maxlength="120" autocomplete="off" />
+        <button type="submit" class="btn btn-xs btn-subtle">Generate &amp; Download Key File</button>
+      </div>
+    `;
+    fileForm.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const fd = new FormData(fileForm);
+      const deviceName = String(fd.get('deviceName') || '').trim();
+      const btn = fileForm.querySelector('button[type="submit"]');
+      if (btn) btn.disabled = true;
+      const res = await this.actions.onSettingsGeneratePortableKey?.(deviceName);
+      if (btn) btn.disabled = false;
+      if (res?.ok) fileForm.reset();
+    });
+    container.appendChild(fileForm);
+
+    const list = document.createElement('div');
+    list.className = 'settings-list';
+    list.id = 'settings-devices-list';
+
+    if (deviceKeys.length === 0) {
+      list.innerHTML = `<div class="dash-empty-inline">No Device Security Keys registered yet. Save a key above for 1-click sign-in on this device.</div>`;
+      container.appendChild(list);
+      return;
+    }
+
+    for (const dk of deviceKeys) {
+      const isThisDevice = Boolean(storedKey?.keyId && storedKey.keyId === dk.keyId);
+      const owner = store.principalsById.get(dk.principalId);
+      const ownerLabel = owner?.email || owner?.displayName || dk.principalId;
+      const typePill =
+        dk.keyType === 'ecdsa_p256'
+          ? '<span class="settings-pwd-pill mono-stat" title="Non-extractable WebCrypto ECDSA P-256 key">ECDSA-P256</span>'
+          : '<span class="settings-role-pill mono-stat" title="Portable SHA-256 hashed secret key">KEY FILE</span>';
+
+      const row = document.createElement('div');
+      row.className = 'settings-row';
+      row.dataset.deviceKeyId = dk.keyId;
+      row.innerHTML = `
+        <div class="settings-row-main">
+          <div class="settings-row-title">
+            <strong>${escapeHtml(dk.deviceName)}</strong>
+            ${typePill}
+            ${isThisDevice ? '<span class="auth-admin-pill mono-stat">THIS DEVICE</span>' : ''}
+          </div>
+          <div class="settings-row-meta mono-stat">
+            <span>${escapeHtml(ownerLabel)}</span>
+            <span>·</span>
+            <span>${escapeHtml(dk.prefix)}</span>
+            <span>·</span>
+            <span>${escapeHtml((dk.createdAt || '').slice(0, 10))}</span>
+          </div>
+        </div>
+        <div class="settings-row-actions">
+          <button type="button" class="btn btn-xs btn-danger-subtle" data-revoke-device-btn="1">Revoke</button>
+        </div>
+      `;
+      row.querySelector('[data-revoke-device-btn]')?.addEventListener('click', async (e) => {
+        const btn = e.currentTarget;
+        btn.disabled = true;
+        await this.actions.onSettingsRevokeDeviceKey?.(dk.keyId, dk.deviceName, isThisDevice);
+        btn.disabled = false;
+      });
+      list.appendChild(row);
+    }
+
+    container.appendChild(list);
+  }
+
+  _renderSettingsTenantsTab(container, tenants, groups, streamCountsByTenant, store) {
+    const addForm = document.createElement('form');
+    addForm.id = 'settings-add-tenant-form';
+    addForm.className = 'settings-add-form';
+    addForm.innerHTML = `
+      <div class="settings-section-title">Add Tenant <span class="settings-hint">(auto-creates persistent Archived category)</span></div>
+      <div class="settings-form-grid">
+        <input name="name" class="text-input text-xs" placeholder="Tenant name (e.g. Shadow Ops)" required maxlength="120" autocomplete="off" />
+        <input name="slug" class="text-input text-xs mono-stat" placeholder="auto-slug" maxlength="64" autocomplete="off" />
+        <input name="description" class="text-input text-xs" placeholder="Description (optional)" maxlength="240" autocomplete="off" />
+        <button type="submit" class="btn btn-xs btn-accent">Add Tenant</button>
+      </div>
+    `;
+    const nameIn = addForm.querySelector('[name="name"]');
+    const slugIn = addForm.querySelector('[name="slug"]');
+    let slugTouched = false;
+    slugIn.addEventListener('input', () => {
+      slugTouched = slugIn.value.trim().length > 0;
+    });
+    nameIn.addEventListener('input', () => {
+      if (!slugTouched) slugIn.value = slugifyCategoryName(nameIn.value);
+    });
+    addForm.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const name = nameIn.value.trim();
+      const slug = slugifyCategoryName(slugIn.value.trim() || name);
+      const description = addForm.querySelector('[name="description"]').value.trim();
+      const btn = addForm.querySelector('button[type="submit"]');
+      if (btn) btn.disabled = true;
+      const res = await this.actions.onSettingsAddTenant?.({ name, slug, description });
+      if (btn) btn.disabled = false;
+      if (res?.ok) {
+        addForm.reset();
+        slugTouched = false;
+      }
+    });
+    container.appendChild(addForm);
+
+    const list = document.createElement('div');
+    list.className = 'settings-list';
+    list.id = 'settings-tenants-list';
+
+    if (tenants.length === 0) {
+      list.innerHTML = `<div class="dash-empty-inline">No active tenants yet.</div>`;
+      container.appendChild(list);
+      return;
+    }
+
+    for (const t of tenants) {
+      const canManage = store.canCreateCategory(t.tenantId);
+      const isEditing = store.settingsEdit?.entity === 'tenant' && store.settingsEdit.id === t.tenantId;
+      const catCount = groups.filter((g) => g.tenantId === t.tenantId).length;
+      const streamCount = streamCountsByTenant.get(t.tenantId) || 0;
+
+      const row = document.createElement('div');
+      row.className = 'settings-row';
+      row.dataset.tenantId = t.tenantId;
+
+      if (isEditing && canManage) {
+        row.innerHTML = `
+          <form class="settings-edit-form" data-edit-tenant="${escapeHtml(t.tenantId)}">
+            <input name="name" class="text-input text-xs" value="${escapeHtml(t.name)}" placeholder="Tenant name" required maxlength="120" />
+            <input name="description" class="text-input text-xs" value="${escapeHtml(t.description || '')}" placeholder="Description" maxlength="240" />
+            <div class="settings-row-actions">
+              <button type="submit" class="btn btn-xs btn-accent">Save</button>
+              <button type="button" class="btn btn-xs btn-ghost" data-settings-cancel="1">Cancel</button>
+            </div>
+          </form>
+        `;
+        const form = row.querySelector('form');
+        form.querySelector('[data-settings-cancel]')?.addEventListener('click', () => store.setSettingsEdit(null));
+        form.addEventListener('submit', async (e) => {
+          e.preventDefault();
+          const fd = new FormData(form);
+          const res = await this.actions.onSettingsUpdateTenant?.(t.tenantId, {
+            name: String(fd.get('name') || '').trim(),
+            description: String(fd.get('description') || '').trim()
+          });
+          if (res?.ok) store.setSettingsEdit(null);
+        });
+      } else {
+        row.innerHTML = `
+          <div class="settings-row-main">
+            <div class="settings-row-title">
+              <strong>${escapeHtml(t.name)}</strong>
+              <span class="settings-role-pill mono-stat">${escapeHtml(t.slug)}</span>
+            </div>
+            <div class="settings-row-meta mono-stat">
+              <span>${catCount} categor${catCount === 1 ? 'y' : 'ies'}</span>
+              <span>·</span>
+              <span>${streamCount} stream${streamCount === 1 ? '' : 's'}</span>
+              ${t.description ? `<span>·</span><span>${escapeHtml(t.description)}</span>` : ''}
+            </div>
+          </div>
+          <div class="settings-row-actions">
+            ${canManage ? `<button type="button" class="btn btn-xs btn-ghost" data-edit-btn="1">Edit</button>` : ''}
+            ${canManage ? `<button type="button" class="btn btn-xs btn-danger-subtle" data-delete-btn="1">Delete</button>` : ''}
+          </div>
+        `;
+        row.querySelector('[data-edit-btn]')?.addEventListener('click', () => {
+          store.setSettingsEdit({ entity: 'tenant', id: t.tenantId });
+        });
+        row.querySelector('[data-delete-btn]')?.addEventListener('click', async (e) => {
+          const btn = e.currentTarget;
+          btn.disabled = true;
+          await this.actions.onSettingsDeleteTenant?.(t.tenantId, t.name);
+          btn.disabled = false;
+        });
+      }
+      list.appendChild(row);
+    }
+
+    container.appendChild(list);
+  }
+
+  _renderSettingsCategoriesTab(container, groups, tenants, streamCountsByGroup, store) {
+    const ownedTenants = tenants.filter((t) => store.canCreateCategory(t.tenantId));
+
+    if (ownedTenants.length > 0) {
+      const addForm = document.createElement('form');
+      addForm.id = 'settings-add-category-form';
+      addForm.className = 'settings-add-form';
+      const tenantOpts = ownedTenants
+        .map((t) => `<option value="${escapeHtml(t.tenantId)}">${escapeHtml(t.name)}</option>`)
+        .join('');
+      addForm.innerHTML = `
+        <div class="settings-section-title">Add Category</div>
+        <div class="settings-form-grid">
+          <select name="tenantId" class="select-input select-xs" aria-label="Tenant" required>${tenantOpts}</select>
+          <input name="name" class="text-input text-xs" placeholder="Category name (e.g. Core APIs)" required maxlength="120" autocomplete="off" />
+          <input name="slug" class="text-input text-xs mono-stat" placeholder="auto-slug" maxlength="64" autocomplete="off" />
+          <input name="description" class="text-input text-xs" placeholder="Description (optional)" maxlength="240" autocomplete="off" />
+          <button type="submit" class="btn btn-xs btn-accent">Add Category</button>
+        </div>
+      `;
+      const nameIn = addForm.querySelector('[name="name"]');
+      const slugIn = addForm.querySelector('[name="slug"]');
+      let slugTouched = false;
+      slugIn.addEventListener('input', () => {
+        slugTouched = slugIn.value.trim().length > 0;
+      });
+      nameIn.addEventListener('input', () => {
+        if (!slugTouched) slugIn.value = slugifyCategoryName(nameIn.value);
+      });
+      addForm.addEventListener('submit', async (e) => {
+        e.preventDefault();
+        const tenantId = addForm.querySelector('[name="tenantId"]').value;
+        const name = nameIn.value.trim();
+        const slug = slugifyCategoryName(slugIn.value.trim() || name);
+        const description = addForm.querySelector('[name="description"]').value.trim();
+        const btn = addForm.querySelector('button[type="submit"]');
+        if (btn) btn.disabled = true;
+        const res = await this.actions.onSettingsAddCategory?.(tenantId, { name, slug, description });
+        if (btn) btn.disabled = false;
+        if (res?.ok) {
+          addForm.reset();
+          slugTouched = false;
+        }
+      });
+      container.appendChild(addForm);
+    }
+
+    const list = document.createElement('div');
+    list.className = 'settings-list';
+    list.id = 'settings-categories-list';
+
+    if (groups.length === 0) {
+      list.innerHTML = `<div class="dash-empty-inline">No categories yet. Create a Tenant first.</div>`;
+      container.appendChild(list);
+      return;
+    }
+
+    for (const g of groups) {
+      const isSysArchived = store.isArchivedGroup(g.groupId);
+      const canManage = !isSysArchived && store.canManageCategory(g.groupId);
+      const isEditing =
+        !isSysArchived &&
+        store.settingsEdit?.entity === 'category' &&
+        store.settingsEdit.id === g.groupId;
+      const tenantName = store.tenantsById.get(g.tenantId)?.name || g.tenantId;
+      const streamCount = streamCountsByGroup.get(g.groupId) || 0;
+
+      const row = document.createElement('div');
+      row.className = `settings-row${isSysArchived ? ' is-system-archived' : ''}`;
+      row.dataset.groupId = g.groupId;
+
+      if (isEditing && canManage) {
+        row.innerHTML = `
+          <form class="settings-edit-form" data-edit-category="${escapeHtml(g.groupId)}">
+            <input name="name" class="text-input text-xs" value="${escapeHtml(g.name)}" placeholder="Category name" required maxlength="120" />
+            <input name="description" class="text-input text-xs" value="${escapeHtml(g.description || '')}" placeholder="Description" maxlength="240" />
+            <div class="settings-row-actions">
+              <button type="submit" class="btn btn-xs btn-accent">Save</button>
+              <button type="button" class="btn btn-xs btn-ghost" data-settings-cancel="1">Cancel</button>
+            </div>
+          </form>
+        `;
+        const form = row.querySelector('form');
+        form.querySelector('[data-settings-cancel]')?.addEventListener('click', () => store.setSettingsEdit(null));
+        form.addEventListener('submit', async (e) => {
+          e.preventDefault();
+          const fd = new FormData(form);
+          const res = await this.actions.onSettingsUpdateCategory?.(g.groupId, {
+            name: String(fd.get('name') || '').trim(),
+            description: String(fd.get('description') || '').trim()
+          });
+          if (res?.ok) store.setSettingsEdit(null);
+        });
+      } else {
+        row.innerHTML = `
+          <div class="settings-row-main">
+            <div class="settings-row-title">
+              <strong>${escapeHtml(g.name)}</strong>
+              <span class="settings-tenant-tag mono-stat">${escapeHtml(tenantName)}</span>
+              ${isSysArchived ? '<span class="sys-archived-pill mono-stat">PERSISTENT · HIDDEN</span>' : ''}
+            </div>
+            <div class="settings-row-meta mono-stat">
+              <span>${escapeHtml(g.slug)}</span>
+              <span>·</span>
+              <span>${streamCount} stream${streamCount === 1 ? '' : 's'}</span>
+              ${g.description ? `<span>·</span><span>${escapeHtml(g.description)}</span>` : ''}
+            </div>
+          </div>
+          <div class="settings-row-actions">
+            ${canManage ? `<button type="button" class="btn btn-xs btn-ghost" data-edit-btn="1">Edit</button>` : ''}
+            ${canManage ? `<button type="button" class="btn btn-xs btn-danger-subtle" data-delete-btn="1">Delete</button>` : ''}
+          </div>
+        `;
+        row.querySelector('[data-edit-btn]')?.addEventListener('click', () => {
+          store.setSettingsEdit({ entity: 'category', id: g.groupId });
+        });
+        row.querySelector('[data-delete-btn]')?.addEventListener('click', async (e) => {
+          const btn = e.currentTarget;
+          btn.disabled = true;
+          const archivedFallback = store.getArchivedGroupForTenant(g.tenantId);
+          const reassignToId = streamCount > 0 ? archivedFallback?.groupId || '' : '';
+          await this.actions.onSettingsDeleteCategory?.(g.groupId, g.name, reassignToId);
+          btn.disabled = false;
+        });
+      }
+      list.appendChild(row);
+    }
+
+    container.appendChild(list);
   }
 }

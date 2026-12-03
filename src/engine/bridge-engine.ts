@@ -1,10 +1,21 @@
 import { AsyncWriteQueue } from '../core/async-queue.js';
 import {
+  hashPassword,
+  isPasswordHash,
+  MAX_LOCAL_PASSWORD_LENGTH,
+  MIN_LOCAL_PASSWORD_LENGTH,
+  sanitizePrincipal,
+  type SanitizedPrincipalRecord
+} from '../core/password.js';
+import {
   AggregatedView,
   AggregationGroupBy,
   AppendBridgeEventInput,
+  ARCHIVED_CATEGORY_NAME,
+  ARCHIVED_CATEGORY_SLUG,
   AuthenticatedPrincipal,
   BridgeEvent,
+  DeviceKeyRecord,
   GroupRole,
   JournalHead,
   JournalIntegrityReport,
@@ -12,6 +23,7 @@ import {
   RepoStreamSummaryView,
   TenantRole
 } from '../core/types.js';
+import { generateUlid } from '../core/ulid.js';
 import {
   BridgeError,
   planArchiveGroup,
@@ -19,20 +31,25 @@ import {
   planArchiveTenant,
   planCreateGroup,
   planCreateTenant,
+  planDeletePrincipal,
   planGrantGroupRole,
   planGrantRepoRole,
   planGrantTenantRole,
   planIngestStreamEvents,
-  planIssueApiToken,
+  planPrincipalGrant,
   planMergeRepo,
   planMoveRepo,
+  planRegisterDeviceKey,
   planRegisterPrincipal,
   planRegisterRepo,
+  planRevokeDeviceKey,
   planRevokeGroupRole,
   planRevokeRepoRole,
   planRevokeTenantRole,
+  planUpdatePrincipalHash,
   planTransferRepoOwnership,
   planUpdateGroup,
+  planUpdatePrincipal,
   planUpdateRepo,
   planUpdateTenant
 } from '../domain/commands.js';
@@ -87,9 +104,45 @@ export class BridgeEngine {
     if (this.started) return this.store.getHead();
     const head = await this.store.open();
     await this.hydrateProjection();
+    await this.ensureArchivedCategoriesForActiveTenants();
     this.sseHub.start();
     this.started = true;
-    return head;
+    return this.store.getHead() ?? head;
+  }
+
+  /**
+   * Ensures every active Tenant (including those from upgraded pre-existing journals)
+   * has a persistent `Archived` category for hiding unused streams.
+   */
+  public async ensureArchivedCategoriesForActiveTenants(): Promise<void> {
+    await this.commandQueue.enqueue(async () => {
+      const missing: AppendBridgeEventInput[] = [];
+      for (const tenant of Object.values(this.projection.tenants)) {
+        if (tenant.status !== 'active') continue;
+        if (!this.projection.findArchivedGroupForTenant(tenant.tenantId)) {
+          const groupId = `grp_${generateUlid()}`;
+          missing.push({
+            type: 'group.created',
+            actorId: 'system:admin',
+            tenantId: tenant.tenantId,
+            groupId,
+            ownerId: tenant.ownerId,
+            payload: {
+              groupId,
+              tenantId: tenant.tenantId,
+              slug: ARCHIVED_CATEGORY_SLUG,
+              name: ARCHIVED_CATEGORY_NAME,
+              description: 'Persistent category for hidden and unused streams',
+              systemCategory: 'archived',
+              ownerId: tenant.ownerId
+            }
+          });
+        }
+      }
+      if (missing.length > 0) {
+        await this.commitPlannedEvents(missing);
+      }
+    });
   }
 
   public async stop(): Promise<void> {
@@ -209,12 +262,254 @@ export class BridgeEngine {
 
   // ---- Event-Sourced Commands ----
 
+  private async resolveOptionalPasswordHash(input: unknown): Promise<string | undefined> {
+    if (!input || typeof input !== 'object' || Array.isArray(input)) return undefined;
+    const obj = input as Record<string, unknown>;
+    if (typeof obj.passwordHash === 'string' && obj.passwordHash.trim().length > 0) {
+      const hash = obj.passwordHash.trim();
+      if (!isPasswordHash(hash)) {
+        throw new BridgeError(400, 'INVALID_PASSWORD_HASH', 'Invalid scrypt password hash format.');
+      }
+      return hash;
+    }
+    if (typeof obj.password === 'string' && obj.password.length > 0) {
+      if (obj.password.length < MIN_LOCAL_PASSWORD_LENGTH) {
+        throw new BridgeError(
+          400,
+          'PASSWORD_TOO_SHORT',
+          `Password must be at least ${MIN_LOCAL_PASSWORD_LENGTH} characters.`
+        );
+      }
+      if (obj.password.length > MAX_LOCAL_PASSWORD_LENGTH) {
+        throw new BridgeError(
+          400,
+          'PASSWORD_TOO_LONG',
+          `Password must not exceed ${MAX_LOCAL_PASSWORD_LENGTH} characters.`
+        );
+      }
+      return hashPassword(obj.password);
+    }
+    return undefined;
+  }
+
   public async registerPrincipal(actor: AuthenticatedPrincipal, input: unknown) {
+    const computedPasswordHash = await this.resolveOptionalPasswordHash(input);
     return this.commandQueue.enqueue(async () => {
       const planned = planRegisterPrincipal(this.projection, actor, input);
-      const events = await this.commitPlannedEvents(planned.events);
+      const toCommit: AppendBridgeEventInput[] = [...planned.events];
+      if (computedPasswordHash) {
+        toCommit.push({
+          type: 'principal.password.set',
+          actorId: actor.principalId,
+          payload: {
+            principalId: planned.principalId,
+            passwordHash: computedPasswordHash
+          }
+        });
+      }
+      const events = await this.commitPlannedEvents(toCommit);
       return {
-        principal: this.projection.principals[planned.principalId]!,
+        principal: sanitizePrincipal(this.projection.principals[planned.principalId]!),
+        events
+      };
+    });
+  }
+
+  public async updatePrincipal(
+    actor: AuthenticatedPrincipal,
+    principalId: string,
+    input: unknown
+  ) {
+    const computedPasswordHash = await this.resolveOptionalPasswordHash(input);
+    return this.commandQueue.enqueue(async () => {
+      const planned = planUpdatePrincipal(this.projection, actor, principalId, input);
+      const toCommit: AppendBridgeEventInput[] = [...planned];
+      if (computedPasswordHash) {
+        toCommit.push(
+          ...planUpdatePrincipalHash(this.projection, actor, principalId, computedPasswordHash)
+        );
+      }
+      const events = await this.commitPlannedEvents(toCommit);
+      return {
+        principal: sanitizePrincipal(this.projection.principals[principalId]!),
+        events
+      };
+    });
+  }
+
+  public async setPrincipalPassword(
+    actor: AuthenticatedPrincipal,
+    principalId: string,
+    password: string
+  ) {
+    if (typeof password !== 'string' || password.length < MIN_LOCAL_PASSWORD_LENGTH) {
+      throw new BridgeError(
+        400,
+        'PASSWORD_TOO_SHORT',
+        `Password must be at least ${MIN_LOCAL_PASSWORD_LENGTH} characters.`
+      );
+    }
+    if (password.length > MAX_LOCAL_PASSWORD_LENGTH) {
+      throw new BridgeError(
+        400,
+        'PASSWORD_TOO_LONG',
+        `Password must not exceed ${MAX_LOCAL_PASSWORD_LENGTH} characters.`
+      );
+    }
+    const passwordHash = await hashPassword(password);
+    return this.setPrincipalPasswordHash(actor, principalId, passwordHash);
+  }
+
+  public async setPrincipalPasswordHash(
+    actor: AuthenticatedPrincipal,
+    principalId: string,
+    passwordHash: string
+  ) {
+    return this.commandQueue.enqueue(async () => {
+      const planned = planUpdatePrincipalHash(this.projection, actor, principalId, passwordHash);
+      const events = await this.commitPlannedEvents(planned);
+      return {
+        principal: sanitizePrincipal(this.projection.principals[principalId]!),
+        events
+      };
+    });
+  }
+
+  public async registerDeviceKey(
+    actor: AuthenticatedPrincipal,
+    input: unknown
+  ): Promise<{
+    deviceKey: Omit<DeviceKeyRecord, 'keyHash'>;
+    rawDeviceKey?: string;
+    events: BridgeEvent[];
+  }> {
+    return this.commandQueue.enqueue(async () => {
+      const planned = planRegisterDeviceKey(this.projection, actor, input);
+      const events = await this.commitPlannedEvents(planned.events);
+      const stored = this.projection.deviceKeys[planned.keyId]!;
+      const { keyHash: _redacted, ...deviceKey } = stored;
+      return {
+        deviceKey,
+        ...(planned.rawDeviceKey ? { rawDeviceKey: planned.rawDeviceKey } : {}),
+        events
+      };
+    });
+  }
+
+  public async revokeDeviceKey(actor: AuthenticatedPrincipal, keyId: string) {
+    return this.commandQueue.enqueue(async () => {
+      const planned = planRevokeDeviceKey(this.projection, actor, keyId);
+      const events = await this.commitPlannedEvents(planned);
+      return {
+        keyId,
+        revoked: true,
+        events
+      };
+    });
+  }
+
+  /**
+   * Idempotently bootstraps a local admin account with a password when configured via
+   * setup/env (`BRIDGE_ADMIN_EMAIL` + `BRIDGE_ADMIN_PASSWORD` / `BRIDGE_ADMIN_PASSWORD_HASH`).
+   * Never overwrites an already-configured password on restart.
+   */
+  public async bootstrapLocalAdmin(options: {
+    adminEmail: string;
+    displayName?: string;
+    password?: string;
+    passwordHash?: string;
+  }): Promise<{ bootstrapped: boolean; principal: SanitizedPrincipalRecord; events: BridgeEvent[] }> {
+    const email = options.adminEmail.trim().toLowerCase();
+    if (!email || !email.includes('@')) {
+      throw new BridgeError(400, 'INVALID_ADMIN_EMAIL', 'Admin email must be a valid email address.');
+    }
+
+    let computedHash: string | undefined;
+    if (options.passwordHash && options.passwordHash.trim().length > 0) {
+      const h = options.passwordHash.trim();
+      if (!isPasswordHash(h)) {
+        throw new BridgeError(400, 'INVALID_PASSWORD_HASH', 'Configured adminPasswordHash is not a valid scrypt hash.');
+      }
+      computedHash = h;
+    } else if (options.password && options.password.length > 0) {
+      if (options.password.length < MIN_LOCAL_PASSWORD_LENGTH) {
+        throw new BridgeError(
+          400,
+          'PASSWORD_TOO_SHORT',
+          `Admin password must be at least ${MIN_LOCAL_PASSWORD_LENGTH} characters.`
+        );
+      }
+      computedHash = await hashPassword(options.password);
+    }
+
+    return this.commandQueue.enqueue(async () => {
+      const existing =
+        this.projection.findActivePrincipalByEmail(email) ??
+        this.projection.principals[`user:${email}`];
+      const principalId = existing && existing.status !== 'deleted' ? existing.principalId : `user:${email}`;
+      const displayName =
+        options.displayName?.trim() ||
+        existing?.displayName ||
+        email.split('@')[0] ||
+        email;
+
+      const toCommit: AppendBridgeEventInput[] = [];
+      if (!existing || existing.status === 'deleted') {
+        toCommit.push({
+          type: 'principal.registered',
+          actorId: 'system:admin',
+          payload: {
+            principalId,
+            displayName,
+            kind: 'human',
+            email,
+            isAdmin: true
+          }
+        });
+      } else if (existing.isAdmin !== true) {
+        toCommit.push({
+          type: 'principal.updated',
+          actorId: 'system:admin',
+          payload: {
+            principalId,
+            isAdmin: true
+          }
+        });
+      }
+
+      const alreadyHasPassword = Boolean(
+        existing &&
+          existing.status !== 'deleted' &&
+          existing.passwordHash &&
+          isPasswordHash(existing.passwordHash)
+      );
+      if (computedHash && !alreadyHasPassword) {
+        toCommit.push({
+          type: 'principal.password.set',
+          actorId: 'system:admin',
+          payload: {
+            principalId,
+            passwordHash: computedHash
+          }
+        });
+      }
+
+      const events = await this.commitPlannedEvents(toCommit);
+      return {
+        bootstrapped: toCommit.length > 0,
+        principal: sanitizePrincipal(this.projection.principals[principalId]!),
+        events
+      };
+    });
+  }
+
+  public async deletePrincipal(actor: AuthenticatedPrincipal, principalId: string) {
+    return this.commandQueue.enqueue(async () => {
+      const planned = planDeletePrincipal(this.projection, actor, principalId);
+      const events = await this.commitPlannedEvents(planned);
+      return {
+        principalId,
+        deleted: true,
         events
       };
     });
@@ -222,7 +517,7 @@ export class BridgeEngine {
 
   public async issueApiToken(actor: AuthenticatedPrincipal, input: unknown) {
     return this.commandQueue.enqueue(async () => {
-      const planned = planIssueApiToken(this.projection, actor, input);
+      const planned = planPrincipalGrant(this.projection, actor, input);
       const events = await this.commitPlannedEvents(planned.events);
       return {
         tokenId: planned.tokenId,
@@ -239,6 +534,7 @@ export class BridgeEngine {
       const events = await this.commitPlannedEvents(planned.events);
       return {
         tenant: this.projection.tenants[planned.tenantId]!,
+        archivedGroup: this.projection.groups[planned.archivedGroupId]!,
         events
       };
     });
@@ -477,6 +773,7 @@ export class BridgeEngine {
       ownerId?: string;
       repoId?: string;
       search?: string;
+      includeArchived?: boolean;
     }
   ): AggregatedView {
     return this.projection.buildAggregatedView(actor, options);

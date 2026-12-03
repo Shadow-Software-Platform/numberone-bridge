@@ -65,7 +65,7 @@ export function sha256Hex(input: string | Buffer): string {
 }
 
 export function hashObject(value: unknown): string {
-  return sha256Hex(canonicalJson(value));
+  return createHash('sha256').update(canonicalJson(value)).digest('hex');
 }
 
 export function timingSafeHexEquals(a: string, b: string): boolean {
@@ -74,6 +74,22 @@ export function timingSafeHexEquals(a: string, b: string): boolean {
   const bufB = Buffer.from(b, 'utf8');
   if (bufA.length !== bufB.length) return false;
   return timingSafeEqual(bufA, bufB);
+}
+
+/**
+ * Constant-time UTF-8 string comparison using equal-length padded buffers so length differences
+ * do not short-circuit timingSafeEqual and no intermediate fast hash is required.
+ */
+export function timingSafeUtf8Equals(a: string, b: string): boolean {
+  const bufA = Buffer.from(a, 'utf8');
+  const bufB = Buffer.from(b, 'utf8');
+  const maxLen = Math.max(bufA.length, bufB.length, 32);
+  const paddedA = Buffer.alloc(maxLen);
+  const paddedB = Buffer.alloc(maxLen);
+  bufA.copy(paddedA);
+  bufB.copy(paddedB);
+  const equalBytes = timingSafeEqual(paddedA, paddedB);
+  return equalBytes && bufA.length === bufB.length && bufA.length > 0;
 }
 
 export const GENESIS_HASH = '0'.repeat(64);

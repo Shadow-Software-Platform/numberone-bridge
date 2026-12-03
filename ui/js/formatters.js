@@ -140,7 +140,10 @@ const GLYPH_PATHS = {
   history: '<path d="M2.8 8a5.2 5.2 0 1 0 1.5-3.7L2.5 6"/><path d="M2.5 2.8V6h3.2M8 5.2V8l2.1 1.3"/>',
   reset: '<path d="M3.2 8a4.8 4.8 0 1 1 1.3 3.3"/><path d="M3.2 5.2V8H6"/>',
   terminal: '<rect x="2" y="3" width="12" height="10" rx="1.4"/><path d="M4.6 6.2L6.8 8l-2.2 1.8M8.2 9.8h3"/>',
-  subtask: '<circle cx="4" cy="3.8" r="1.4"/><circle cx="11.5" cy="6.8" r="1.4"/><circle cx="11.5" cy="12.2" r="1.4"/><path d="M4 5.2v5.4c0 1 .6 1.6 1.6 1.6h4.5M4 6.8h6.1"/>'
+  subtask: '<circle cx="4" cy="3.8" r="1.4"/><circle cx="11.5" cy="6.8" r="1.4"/><circle cx="11.5" cy="12.2" r="1.4"/><path d="M4 5.2v5.4c0 1 .6 1.6 1.6 1.6h4.5M4 6.8h6.1"/>',
+  archive: '<rect x="2" y="2.6" width="12" height="3" rx="0.8"/><path d="M3.2 5.6v6.8a1 1 0 0 0 1 1h7.6a1 1 0 0 0 1-1V5.6"/><path d="M6.4 8.6h3.2"/>',
+  restore: '<path d="M3.2 8a4.8 4.8 0 1 0 1.4-3.4L2.8 6.4"/><path d="M2.8 3.2v3.2H6"/>',
+  settings: '<circle cx="8" cy="8" r="2.2"/><path d="M8 2.1v1.4M8 12.5v1.4M2.1 8h1.4M12.5 8h1.4M3.8 3.8l1 1M11.2 11.2l1 1M12.2 3.8l-1 1M4.8 11.2l-1 1"/>'
 };
 
 export function svgGlyph(name, cls = 'glyph') {

@@ -18,6 +18,13 @@ param(
   [string]$HostAddress = '0.0.0.0',
   [int]$Port = 8080,
   [string]$AdminToken = $env:BRIDGE_ADMIN_TOKEN,
+  [string]$AdminEmail = $env:BRIDGE_ADMIN_EMAIL,
+  [string]$AdminEmails = $env:BRIDGE_ADMIN_EMAILS,
+  [string]$AdminPassword = $env:BRIDGE_ADMIN_PASSWORD,
+  [string]$AdminPasswordHash = $env:BRIDGE_ADMIN_PASSWORD_HASH,
+  [string]$GoogleClientId = $env:BRIDGE_GOOGLE_CLIENT_ID,
+  [string]$GoogleClientSecret = $env:BRIDGE_GOOGLE_CLIENT_SECRET,
+  [string]$GoogleRedirectUri = $env:BRIDGE_GOOGLE_REDIRECT_URI,
   [string]$NodeExe = '',
   [ValidateSet('auto', 'winsw', 'nssm', 'task')]
   [string]$ServiceWrapper = 'auto',
@@ -30,6 +37,61 @@ param(
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
+
+# ---- STEP 1 (REQUIRED): Administrator Email ----
+$EnvConfigPath = Join-Path (Split-Path $DataDir -Parent) 'bridge.config.json'
+$effectiveAdminRaw = if (-not [string]::IsNullOrWhiteSpace($AdminEmails)) { $AdminEmails } else { $AdminEmail }
+if ([string]::IsNullOrWhiteSpace($effectiveAdminRaw) -and (Test-Path $EnvConfigPath)) {
+  try {
+    $existingCfg = Get-Content -Path $EnvConfigPath -Raw | ConvertFrom-Json
+    if ($existingCfg.localAuth -and $existingCfg.localAuth.adminEmails) {
+      $effectiveAdminRaw = ($existingCfg.localAuth.adminEmails -join ',')
+    } elseif ($existingCfg.googleOAuth -and $existingCfg.googleOAuth.adminEmails) {
+      $effectiveAdminRaw = ($existingCfg.googleOAuth.adminEmails -join ',')
+    } elseif ($existingCfg.adminEmails) {
+      $effectiveAdminRaw = ($existingCfg.adminEmails -join ',')
+    }
+  } catch { }
+}
+
+if ([string]::IsNullOrWhiteSpace($effectiveAdminRaw)) {
+  if ([Environment]::UserInteractive) {
+    Write-Host '=== Step 1 (Required): Administrator Email (Zero Cloud Required) ===' -ForegroundColor Cyan
+    $promptVal = Read-Host 'Enter Admin email [onimurasame@gmail.com]'
+    $effectiveAdminRaw = if ([string]::IsNullOrWhiteSpace($promptVal)) { 'onimurasame@gmail.com' } else { $promptVal.Trim() }
+  } else {
+    throw 'Step 1 Error: -AdminEmail (or BRIDGE_ADMIN_EMAIL / -AdminEmails) is required as the first step of installation (e.g. -AdminEmail onimurasame@gmail.com).'
+  }
+}
+
+$adminEmailList = @($effectiveAdminRaw -split '[,;\s]+' | ForEach-Object { $_.Trim().ToLowerInvariant() } | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+if ($adminEmailList.Count -eq 0) {
+  throw 'Step 1 Error: At least one valid Admin email is required (e.g. onimurasame@gmail.com).'
+}
+foreach ($em in $adminEmailList) {
+  if ($em -notmatch '^[^\s@]+@[^\s@]+\.[^\s@]+$') {
+    throw "Step 1 Error: Invalid admin email address '$em'."
+  }
+}
+Write-Host "[n1-bridge] Step 1 complete - Admin email(s): $($adminEmailList -join ', ')" -ForegroundColor Green
+
+# ---- STEP 2: Local Admin Password (Optional at install - or set in browser on first visit) ----
+if ([string]::IsNullOrWhiteSpace($AdminPassword) -and [string]::IsNullOrWhiteSpace($AdminPasswordHash) -and -not (Test-Path $EnvConfigPath) -and [Environment]::UserInteractive) {
+  Write-Host '=== Step 2: Local Admin Password (Device Security Keys enabled automatically) ===' -ForegroundColor Cyan
+  $securePw = Read-Host 'Enter Local Admin password (min 6 chars, or Enter to set in browser on first visit)' -AsSecureString
+  if ($securePw -and $securePw.Length -gt 0) {
+    $bstr = [Runtime.InteropServices.Marshal]::SecureStringToBSTR($securePw)
+    try {
+      $plainPw = [Runtime.InteropServices.Marshal]::PtrToStringBSTR($bstr)
+    } finally {
+      [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($bstr)
+    }
+    if ($plainPw.Length -lt 6) {
+      throw 'Step 2 Error: Local Admin password must be at least 6 characters.'
+    }
+    $AdminPassword = $plainPw
+  }
+}
 
 function Assert-Administrator {
   $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
@@ -52,6 +114,21 @@ if ([string]::IsNullOrWhiteSpace($NodeExe)) {
 $nodeMajor = [int]((& $NodeExe -p "process.versions.node.split('.')[0]").Trim())
 if ($nodeMajor -lt 22) {
   throw "Node.js >= 22 is required (found v$nodeMajor at $NodeExe)."
+}
+
+# Hash plaintext AdminPassword with Node scrypt so plaintext is never written to bridge.config.json
+if (-not [string]::IsNullOrWhiteSpace($AdminPassword) -and [string]::IsNullOrWhiteSpace($AdminPasswordHash)) {
+  if ($AdminPassword.Length -lt 6) {
+    throw 'Step 2 Error: Local Admin password must be at least 6 characters.'
+  }
+  $prevPwEnv = $env:BRIDGE_PW_INPUT
+  $env:BRIDGE_PW_INPUT = $AdminPassword
+  try {
+    $AdminPasswordHash = (& $NodeExe -e "const c=require('node:crypto');const s=c.randomBytes(16);const d=c.scryptSync(process.env.BRIDGE_PW_INPUT||'',s,64,{N:16384,r:8,p:1,maxmem:64*1024*1024});process.stdout.write('scrypt$16384$8$1$'+s.toString('hex')+'$'+d.toString('hex'));").Trim()
+  } finally {
+    $env:BRIDGE_PW_INPUT = $prevPwEnv
+  }
+  $AdminPassword = ''
 }
 
 $RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot '..\..')).Path
@@ -82,7 +159,6 @@ if (-not (Test-Path $CliEntry)) {
 }
 
 # Generate a strong admin token if none provided and not demo mode
-$EnvConfigPath = Join-Path (Split-Path $DataDir -Parent) 'bridge.config.json'
 if ([string]::IsNullOrWhiteSpace($AdminToken) -and -not $EnableDemo) {
   $bytes = New-Object byte[] 32
   [Security.Cryptography.RandomNumberGenerator]::Create().GetBytes($bytes)
@@ -90,10 +166,20 @@ if ([string]::IsNullOrWhiteSpace($AdminToken) -and -not $EnableDemo) {
   Write-Warning "Generated BRIDGE_ADMIN_TOKEN and stored in $EnvConfigPath (restrict ACLs accordingly)."
 }
 
+$localCfg = [ordered]@{
+  enabled     = $true
+  adminEmails = $adminEmailList
+}
+if (-not [string]::IsNullOrWhiteSpace($AdminPasswordHash)) {
+  $localCfg.adminPasswordHash = $AdminPasswordHash.Trim()
+}
+
 $configObj = [ordered]@{
   host               = $HostAddress
   port               = $Port
   dataDir            = $DataDir
+  adminEmails        = $adminEmailList
+  localAuth          = $localCfg
   adminToken         = $AdminToken
   allowDevHeaderAuth = [bool]$EnableDemo
   serveUi            = $true
@@ -103,7 +189,23 @@ $configObj = [ordered]@{
   logFile            = (Join-Path $LogDir 'numberone-bridge.log')
   shutdownDrainMs    = 2000
 }
-$configObj | ConvertTo-Json -Depth 4 | Set-Content -Path $EnvConfigPath -Encoding UTF8
+if (-not [string]::IsNullOrWhiteSpace($AdminPasswordHash)) {
+  $configObj.adminPasswordHash = $AdminPasswordHash.Trim()
+}
+if (-not [string]::IsNullOrWhiteSpace($GoogleClientId)) {
+  $googleCfg = [ordered]@{
+    clientId    = $GoogleClientId.Trim()
+    adminEmails = $adminEmailList
+  }
+  if (-not [string]::IsNullOrWhiteSpace($GoogleClientSecret)) {
+    $googleCfg.clientSecret = $GoogleClientSecret.Trim()
+  }
+  if (-not [string]::IsNullOrWhiteSpace($GoogleRedirectUri)) {
+    $googleCfg.redirectUri = $GoogleRedirectUri.Trim()
+  }
+  $configObj.googleOAuth = $googleCfg
+}
+$configObj | ConvertTo-Json -Depth 5 | Set-Content -Path $EnvConfigPath -Encoding UTF8
 
 # Restrict ACLs on ProgramData folder (SYSTEM + Administrators + NetworkService)
 & icacls (Split-Path $DataDir -Parent) /inheritance:r /grant:r "SYSTEM:(OI)(CI)F" "Administrators:(OI)(CI)F" "NETWORK SERVICE:(OI)(CI)M" | Out-Null

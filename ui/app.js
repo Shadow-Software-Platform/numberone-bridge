@@ -1,3 +1,13 @@
+import {
+  clearStoredDeviceKey,
+  createPortableKeyFilePayload,
+  downloadPortableKeyFile,
+  enrollCurrentDeviceKey,
+  getStoredDeviceKeyMeta,
+  parsePortableKeyFileText,
+  signInWithStoredDeviceKey,
+  suggestDeviceName
+} from './js/device-keys.js';
 import { svgGlyph } from './js/formatters.js';
 import { KarenStreamCanvas } from './js/karen-canvas.js';
 import { BridgeRenderer } from './js/renderers.js';
@@ -57,8 +67,17 @@ const authState = {
   principal: 'system:admin'
 };
 
+function getSafeApiBase() {
+  return authState.baseUrl === defaultBasePath
+    ? defaultBasePath
+    : sanitizeRemoteEndpoint(authState.baseUrl) || defaultBasePath;
+}
+
 function commandHeaders() {
-  const headers = { 'Content-Type': 'application/json' };
+  const headers = {
+    'Content-Type': 'application/json',
+    'X-Requested-With': 'numberone-bridge'
+  };
   if (authState.token) {
     headers.Authorization = `Bearer ${authState.token}`;
   } else if (store.server.devHeaderAuth && authState.principal) {
@@ -75,14 +94,13 @@ async function sendCommand(apiPath, method, bodyObj = {}) {
   if (typeof apiPath !== 'string' || !apiPath.startsWith('/api/v1/')) {
     throw new Error('Invalid Bridge API command path.');
   }
-  const safeBase =
-    authState.baseUrl === defaultBasePath
-      ? defaultBasePath
-      : sanitizeRemoteEndpoint(authState.baseUrl) || defaultBasePath;
+  const safeBase = getSafeApiBase();
+  const isCrossOrigin = safeBase.startsWith('http://') || safeBase.startsWith('https://');
   const targetUrl = `${safeBase}${apiPath}`;
   const init = {
     method,
-    headers: commandHeaders()
+    headers: commandHeaders(),
+    credentials: isCrossOrigin ? 'include' : 'same-origin'
   };
   if (method !== 'DELETE' || (bodyObj && Object.keys(bodyObj).length > 0)) {
     init.body = JSON.stringify(bodyObj);
@@ -97,6 +115,289 @@ async function sendCommand(apiPath, method, bodyObj = {}) {
   return data;
 }
 
+function getLocalAuthMeta() {
+  const tm = typeof transport !== 'undefined' ? transport.getMetrics() : null;
+  const enabled =
+    store?.server?.localAuthEnabled !== undefined
+      ? Boolean(store.server.localAuthEnabled)
+      : tm?.serverLocalAuthEnabled !== undefined
+        ? Boolean(tm.serverLocalAuthEnabled)
+        : viewerConfig.localAuthEnabled !== undefined
+          ? Boolean(viewerConfig.localAuthEnabled)
+          : true;
+  const needsSetup =
+    store?.server?.localNeedsSetup !== undefined
+      ? Boolean(store.server.localNeedsSetup)
+      : tm?.serverLocalNeedsSetup !== undefined
+        ? Boolean(tm.serverLocalNeedsSetup)
+        : Boolean(viewerConfig.localNeedsSetup);
+  const adminEmail =
+    store?.server?.localAdminEmail ??
+    tm?.serverLocalAdminEmail ??
+    viewerConfig.localAdminEmail ??
+    'onimurasame@gmail.com';
+  return { enabled, needsSetup, adminEmail };
+}
+
+function getGoogleOAuthMeta() {
+  const tm = typeof transport !== 'undefined' ? transport.getMetrics() : null;
+  const enabled = Boolean(
+    store?.server?.googleOAuthEnabled ||
+      tm?.serverGoogleOAuthEnabled ||
+      viewerConfig.googleOAuthEnabled
+  );
+  const mode =
+    store?.server?.googleOAuthMode ||
+    tm?.serverGoogleOAuthMode ||
+    viewerConfig.googleOAuthMode ||
+    (enabled ? 'oauth_code' : null);
+  const clientId =
+    store?.server?.googleClientId ||
+    tm?.serverGoogleClientId ||
+    viewerConfig.googleClientId ||
+    null;
+  return { enabled, mode, clientId };
+}
+
+let gisScriptPromise = null;
+let gisInitInFlight = null;
+let gisInitializedClientId = null;
+
+function ensureGisScriptLoaded() {
+  if (typeof window !== 'undefined' && window.google?.accounts?.id) {
+    return Promise.resolve(true);
+  }
+  if (gisScriptPromise) return gisScriptPromise;
+  gisScriptPromise = new Promise((resolve) => {
+    const existing = document.querySelector('script[data-n1b-gis="1"]');
+    if (existing) {
+      existing.addEventListener('load', () => resolve(Boolean(window.google?.accounts?.id)), { once: true });
+      existing.addEventListener('error', () => resolve(false), { once: true });
+      return;
+    }
+    const script = document.createElement('script');
+    script.src = 'https://accounts.google.com/gsi/client';
+    script.async = true;
+    script.defer = true;
+    script.dataset.n1bGis = '1';
+    script.onload = () => resolve(Boolean(window.google?.accounts?.id));
+    script.onerror = () => resolve(false);
+    document.head.appendChild(script);
+  });
+  return gisScriptPromise;
+}
+
+async function handleGisCredentialResponse(response) {
+  const credential = typeof response?.credential === 'string' ? response.credential.trim() : '';
+  if (!credential) {
+    store.setAuthError('oauth_failed');
+    return;
+  }
+  const modalFb = $('modal-oauth-feedback');
+  if (modalFb) modalFb.hidden = true;
+  try {
+    await sendCommand('/api/v1/auth/google/id-token', 'POST', { credential });
+    const dlg = $('token-dialog');
+    if (dlg?.open) dlg.close();
+    gisInitializedClientId = null;
+    store.setAuthError(null);
+    renderer.resetCaches();
+    store.resetForPrincipalSwitch();
+    connectActiveSse({ resumeCursor: false });
+  } catch (err) {
+    const msg = err?.message || 'Google sign-in failed.';
+    if (/not authorized|email/i.test(msg)) {
+      store.setAuthError('email_not_allowed');
+    } else {
+      store.setAuthError('oauth_failed');
+    }
+    const bannerMsg = $('auth-banner-msg');
+    if (bannerMsg) bannerMsg.textContent = msg;
+    if (modalFb) {
+      modalFb.hidden = false;
+      modalFb.className = 'cmd-feedback err';
+      modalFb.textContent = msg;
+    }
+  }
+}
+
+async function renderGisButtons({ forceRefresh = false } = {}) {
+  const { enabled, mode, clientId } = getGoogleOAuthMeta();
+  if (!enabled || mode !== 'gis' || !clientId) return false;
+  if (gisInitInFlight) return gisInitInFlight;
+
+  gisInitInFlight = (async () => {
+    const loaded = await ensureGisScriptLoaded();
+    if (!loaded || !window.google?.accounts?.id) return false;
+
+    const safeBase = getSafeApiBase();
+    const isCrossOrigin = safeBase.startsWith('http://') || safeBase.startsWith('https://');
+    let nonce;
+    if (forceRefresh || gisInitializedClientId !== clientId) {
+      try {
+        const res = await fetch(`${safeBase}/api/v1/auth/google/nonce`, {
+          cache: 'no-store',
+          credentials: isCrossOrigin ? 'include' : 'same-origin'
+        });
+        if (res.ok) {
+          const data = await res.json();
+          if (typeof data?.nonce === 'string' && data.nonce) nonce = data.nonce;
+        }
+      } catch {
+        // Proceed cleanly even if nonce endpoint had transient network issue
+      }
+
+      window.google.accounts.id.initialize({
+        client_id: clientId,
+        ...(nonce ? { nonce } : {}),
+        callback: (resp) => {
+          void handleGisCredentialResponse(resp);
+        },
+        auto_select: false,
+        ux_mode: 'popup'
+      });
+      gisInitializedClientId = clientId;
+    }
+
+    const theme = document.documentElement.dataset.theme === 'light' ? 'outline' : 'filled_black';
+    const slots = [
+      { slotId: 'gis-banner-btn-slot', fallbackId: 'auth-banner-google-btn', size: 'medium', width: 200 },
+      { slotId: 'gis-modal-btn-slot', fallbackId: 'modal-google-login-btn', size: 'large', width: 320 }
+    ];
+    for (const s of slots) {
+      const slot = $(s.slotId);
+      const fallback = $(s.fallbackId);
+      if (!slot) continue;
+      slot.hidden = false;
+      if (forceRefresh || slot.childElementCount === 0) {
+        slot.innerHTML = '';
+        window.google.accounts.id.renderButton(slot, {
+          type: 'standard',
+          theme,
+          size: s.size,
+          text: 'signin_with',
+          shape: 'rectangular',
+          width: s.width
+        });
+      }
+      if (fallback && slot.childElementCount > 0) {
+        fallback.hidden = true;
+      }
+    }
+    return true;
+  })().finally(() => {
+    gisInitInFlight = null;
+  });
+
+  return gisInitInFlight;
+}
+
+function startGoogleLogin() {
+  const { mode } = getGoogleOAuthMeta();
+  if (mode === 'gis') {
+    void (async () => {
+      const ok = await renderGisButtons({ forceRefresh: true });
+      if (ok && typeof window.google?.accounts?.id?.prompt === 'function') {
+        window.google.accounts.id.prompt();
+      }
+      const dlg = $('token-dialog');
+      if (dlg && !dlg.open) {
+        $('auth-token-btn')?.click();
+      }
+    })();
+    return;
+  }
+  const safeBase = getSafeApiBase();
+  const returnTo = `${window.location.pathname}${window.location.search}`;
+  const loginUrl = `${safeBase}/api/v1/auth/google/login?returnTo=${encodeURIComponent(returnTo)}`;
+  window.location.assign(loginUrl);
+}
+
+function showModalAuthFeedback(message, isError = false) {
+  const el = $('modal-oauth-feedback');
+  if (!el) return;
+  if (!message) {
+    el.hidden = true;
+    return;
+  }
+  el.hidden = false;
+  el.className = `cmd-feedback ${isError ? 'err' : 'ok'}`;
+  el.textContent = message;
+}
+
+function completeSessionSignIn() {
+  const dlg = $('token-dialog');
+  if (dlg?.open) dlg.close();
+  gisInitializedClientId = null;
+  store.setAuthError(null);
+  store.setLocalAuthConfig({ needsSetup: false });
+  renderer.resetCaches();
+  store.resetForPrincipalSwitch();
+  connectActiveSse({ resumeCursor: false });
+}
+
+async function handleOneClickDeviceLogin() {
+  showModalAuthFeedback('');
+  const bannerBtn = $('auth-banner-device-btn');
+  const modalBtn = $('modal-device-login-btn');
+  if (bannerBtn) bannerBtn.disabled = true;
+  if (modalBtn) modalBtn.disabled = true;
+  try {
+    await signInWithStoredDeviceKey({
+      baseUrl: getSafeApiBase(),
+      sendCommand
+    });
+    completeSessionSignIn();
+  } catch (err) {
+    const msg = err?.message || 'Device security key sign-in failed.';
+    if (/revoked|unknown|not found|no longer active/i.test(msg)) {
+      await clearStoredDeviceKey(getSafeApiBase());
+      store.markTransportDirty();
+    }
+    const bannerMsg = $('auth-banner-msg');
+    if (bannerMsg) bannerMsg.textContent = msg;
+    showModalAuthFeedback(msg, true);
+  } finally {
+    if (bannerBtn) bannerBtn.disabled = false;
+    if (modalBtn) modalBtn.disabled = false;
+  }
+}
+
+async function handleKeyFileLogin(file) {
+  if (!file) return;
+  showModalAuthFeedback('');
+  try {
+    const text = await file.text();
+    const parsed = parsePortableKeyFileText(text);
+    await sendCommand('/api/v1/auth/device-key/verify', 'POST', {
+      deviceKey: parsed.deviceKey
+    });
+    completeSessionSignIn();
+  } catch (err) {
+    const msg = err?.message || 'Portable device key sign-in failed.';
+    const bannerMsg = $('auth-banner-msg');
+    if (bannerMsg) bannerMsg.textContent = msg;
+    showModalAuthFeedback(msg, true);
+  }
+}
+
+async function signOutOAuth() {
+  try {
+    await sendCommand('/api/v1/auth/logout', 'POST', {});
+  } catch {
+    // Even if server logout returned an error, clear local session state and reconnect
+  }
+  gisInitializedClientId = null;
+  const dialog = $('token-dialog');
+  if (dialog?.open) dialog.close();
+  const settingsDialog = $('settings-dialog');
+  if (settingsDialog?.open) settingsDialog.close();
+  store.setAuthError(null);
+  renderer.resetCaches();
+  store.resetForPrincipalSwitch();
+  connectActiveSse({ resumeCursor: false });
+}
+
 function showCommandFeedback(message, isError = false) {
   const el = $('cmd-feedback');
   if (!el) return;
@@ -105,7 +406,27 @@ function showCommandFeedback(message, isError = false) {
   el.textContent = message;
 }
 
+function showSettingsFeedback(message, isError = false) {
+  const el = $('settings-feedback');
+  if (!el) return;
+  if (!message) {
+    el.hidden = true;
+    return;
+  }
+  el.hidden = false;
+  el.className = `cmd-feedback ${isError ? 'err' : 'ok'}`;
+  el.textContent = message;
+}
+
 const renderer = new BridgeRenderer({
+  getStoredDeviceKey: () => getStoredDeviceKeyMeta(getSafeApiBase()),
+  getSuggestedDeviceName: () => suggestDeviceName(),
+  onAuthBannerVisible: () => {
+    const { mode } = getGoogleOAuthMeta();
+    if (mode === 'gis') {
+      void renderGisButtons();
+    }
+  },
   onInspectStream: (repoId, taskStreamId = '') => store.selectStream(repoId, taskStreamId),
   onToggleStreamPause: (repoId) => store.toggleStreamPause(repoId),
   onToggleStreamTasks: (repoId, currentlyExpanded) =>
@@ -117,6 +438,25 @@ const renderer = new BridgeRenderer({
   onInspectorCategoryChange: (category) => store.setInspectorCategoryFilter(category),
   onInspectorTaskFilterChange: (taskStreamId) => store.setInspectorTaskFilter(taskStreamId),
   onOpenMoveStream: (repoId) => store.setCategoryAction({ mode: 'move-stream', repoId }),
+  onArchiveStream: async (repoId) => {
+    const stream = store.streamsById.get(repoId);
+    if (!stream) return { ok: false };
+    const archivedGroup = store.getArchivedGroupForTenant(stream.tenantId);
+    if (!archivedGroup) {
+      store.showCategoryNotice('Persistent Archived category not found for this tenant.', true);
+      return { ok: false };
+    }
+    try {
+      await sendCommand(`/api/v1/repos/${encodeURIComponent(repoId)}/move`, 'POST', {
+        targetGroupId: archivedGroup.groupId
+      });
+      store.showCategoryNotice(`Archived ${stream.name} (hidden in Archived)`);
+      return { ok: true };
+    } catch (err) {
+      store.showCategoryNotice(err.message, true);
+      return { ok: false, message: err.message };
+    }
+  },
   onOpenMergeStream: (repoId) => store.setCategoryAction({ mode: 'merge-stream', repoId }),
   onOpenDeleteStream: (repoId) => store.setCategoryAction({ mode: 'delete-stream', repoId }),
   onCreateCategory: async (tenantId, { name, slug, description }) => {
@@ -223,6 +563,181 @@ const renderer = new BridgeRenderer({
       return { ok: false, message: msg };
     }
   },
+  // ---- Settings -> Maintenance CRUD Actions ----
+  onSettingsAddUser: async ({ displayName, email, kind, isAdmin, password }) => {
+    try {
+      const res = await sendCommand('/api/v1/users', 'POST', {
+        displayName,
+        email,
+        kind,
+        isAdmin: Boolean(isAdmin),
+        ...(password ? { password } : {})
+      });
+      showSettingsFeedback(`User added · ${res.principal?.displayName || displayName}`);
+      return { ok: true };
+    } catch (err) {
+      showSettingsFeedback(err.message, true);
+      return { ok: false, message: err.message };
+    }
+  },
+  onSettingsUpdateUser: async (principalId, payload) => {
+    try {
+      const res = await sendCommand(`/api/v1/users/${encodeURIComponent(principalId)}`, 'PATCH', payload);
+      showSettingsFeedback(`User updated · ${res.principal?.displayName || principalId}`);
+      return { ok: true };
+    } catch (err) {
+      showSettingsFeedback(err.message, true);
+      return { ok: false, message: err.message };
+    }
+  },
+  onSettingsDeleteUser: async (principalId, displayName) => {
+    try {
+      await sendCommand(`/api/v1/users/${encodeURIComponent(principalId)}`, 'DELETE', {});
+      showSettingsFeedback(`User deleted · ${displayName || principalId}`);
+      return { ok: true };
+    } catch (err) {
+      showSettingsFeedback(err.message, true);
+      return { ok: false, message: err.message };
+    }
+  },
+  onSettingsEnrollThisDevice: async (deviceName) => {
+    try {
+      const res = await enrollCurrentDeviceKey({
+        baseUrl: getSafeApiBase(),
+        deviceName,
+        sendCommand,
+        actor: store.actor
+      });
+      showSettingsFeedback(
+        `Device Security Key saved on this device · ${res.deviceKey.deviceName} (${res.mode === 'ecdsa_p256' ? 'ECDSA P-256' : 'Secret Key'})`
+      );
+      store.markTransportDirty();
+      renderer.renderSettingsMaintenance(store, true);
+      return { ok: true };
+    } catch (err) {
+      showSettingsFeedback(err.message || 'Could not save device security key.', true);
+      return { ok: false, message: err.message };
+    }
+  },
+  onSettingsGeneratePortableKey: async (deviceName) => {
+    try {
+      const res = await sendCommand('/api/v1/auth/device-keys', 'POST', {
+        deviceName: deviceName || 'Portable Device Key',
+        keyType: 'secret_key'
+      });
+      const payload = createPortableKeyFilePayload({
+        deviceKey: res.deviceKey,
+        rawDeviceKey: res.rawDeviceKey,
+        actor: store.actor,
+        endpoint: getSafeApiBase()
+      });
+      const filename = downloadPortableKeyFile(payload);
+      showSettingsFeedback(
+        `Portable Security Key generated & downloaded (${filename}) — keep this file safe on your device or USB.`
+      );
+      return { ok: true, filename };
+    } catch (err) {
+      showSettingsFeedback(err.message || 'Could not generate portable key file.', true);
+      return { ok: false, message: err.message };
+    }
+  },
+  onSettingsRevokeDeviceKey: async (keyId, deviceName, isThisDevice) => {
+    try {
+      await sendCommand(`/api/v1/auth/device-keys/${encodeURIComponent(keyId)}`, 'DELETE', {});
+      if (isThisDevice) {
+        await clearStoredDeviceKey(getSafeApiBase());
+      }
+      showSettingsFeedback(`Device Security Key revoked · ${deviceName || keyId}`);
+      store.markTransportDirty();
+      renderer.renderSettingsMaintenance(store, true);
+      return { ok: true };
+    } catch (err) {
+      showSettingsFeedback(err.message || 'Could not revoke device key.', true);
+      return { ok: false, message: err.message };
+    }
+  },
+  onSettingsAddTenant: async ({ name, slug, description }) => {
+    try {
+      const res = await sendCommand('/api/v1/tenants', 'POST', {
+        name,
+        slug,
+        description: description || ''
+      });
+      showSettingsFeedback(`Tenant created · ${res.tenant?.name || name} (with persistent Archived category)`);
+      return { ok: true };
+    } catch (err) {
+      showSettingsFeedback(err.message, true);
+      return { ok: false, message: err.message };
+    }
+  },
+  onSettingsUpdateTenant: async (tenantId, { name, description }) => {
+    try {
+      const res = await sendCommand(`/api/v1/tenants/${encodeURIComponent(tenantId)}`, 'PATCH', {
+        name,
+        description
+      });
+      showSettingsFeedback(`Tenant updated · ${res.tenant?.name || name}`);
+      return { ok: true };
+    } catch (err) {
+      showSettingsFeedback(err.message, true);
+      return { ok: false, message: err.message };
+    }
+  },
+  onSettingsDeleteTenant: async (tenantId, name) => {
+    try {
+      await sendCommand(`/api/v1/tenants/${encodeURIComponent(tenantId)}`, 'DELETE', {});
+      showSettingsFeedback(`Tenant deleted · ${name || tenantId}`);
+      return { ok: true };
+    } catch (err) {
+      showSettingsFeedback(err.message, true);
+      return { ok: false, message: err.message };
+    }
+  },
+  onSettingsAddCategory: async (tenantId, { name, slug, description }) => {
+    try {
+      const res = await sendCommand(`/api/v1/tenants/${encodeURIComponent(tenantId)}/groups`, 'POST', {
+        name,
+        slug,
+        description: description || ''
+      });
+      showSettingsFeedback(`Category created · ${res.group?.name || name}`);
+      return { ok: true };
+    } catch (err) {
+      showSettingsFeedback(err.message, true);
+      return { ok: false, message: err.message };
+    }
+  },
+  onSettingsUpdateCategory: async (groupId, { name, description }) => {
+    try {
+      const res = await sendCommand(`/api/v1/groups/${encodeURIComponent(groupId)}`, 'PATCH', {
+        name,
+        description
+      });
+      showSettingsFeedback(`Category updated · ${res.group?.name || name}`);
+      return { ok: true };
+    } catch (err) {
+      showSettingsFeedback(err.message, true);
+      return { ok: false, message: err.message };
+    }
+  },
+  onSettingsDeleteCategory: async (groupId, name, reassignToGroupId) => {
+    try {
+      if (reassignToGroupId) {
+        const toMove = Array.from(store.streamsById.values()).filter((s) => s.groupId === groupId);
+        for (const stream of toMove) {
+          await sendCommand(`/api/v1/repos/${encodeURIComponent(stream.repoId)}/move`, 'POST', {
+            targetGroupId: reassignToGroupId
+          });
+        }
+      }
+      await sendCommand(`/api/v1/groups/${encodeURIComponent(groupId)}`, 'DELETE', {});
+      showSettingsFeedback(`Category deleted · ${name || groupId}`);
+      return { ok: true };
+    } catch (err) {
+      showSettingsFeedback(err.message, true);
+      return { ok: false, message: err.message };
+    }
+  },
   onEmitStreamEvent: async (repoId, { type, harness, summary }) => {
     try {
       await sendCommand(`/api/v1/repos/${encodeURIComponent(repoId)}/streams/events`, 'POST', {
@@ -288,7 +803,21 @@ const transport = new SseTransport({
   onHeartbeat: (payload) => store.applyHeartbeat(payload),
   onRuntimeStatus: (payload) => store.applyRuntimeStatus(payload),
   onIntegrityVerified: (report) => store.applyIntegrityReport(report),
-  onAuthRequired: () => store.markTransportDirty()
+  onAuthRequired: (_msg, info) => {
+    if (info) {
+      store.setLocalAuthConfig({
+        enabled: info.localAuthEnabled,
+        needsSetup: info.localNeedsSetup,
+        adminEmail: info.localAdminEmail
+      });
+      store.setGoogleOAuthConfig({
+        enabled: info.googleOAuthEnabled,
+        mode: info.googleOAuthMode,
+        clientId: info.googleClientId
+      });
+    }
+    store.markTransportDirty();
+  }
 });
 
 function connectActiveSse({ resumeCursor = true } = {}) {
@@ -612,12 +1141,311 @@ function wireEvents() {
   });
   $('diag-resync-btn').addEventListener('click', () => transport.reconnectFresh());
 
-  // Auth banner
-  $('auth-banner-open-btn').addEventListener('click', () => {
+  // Auth banner, topbar & modal controls (Local Auth, Device Security Keys, Optional Google OAuth, Bearer Token)
+  const openAuthDialog = () => {
+    const dialogEl = $('token-dialog');
     const ep = $('endpoint-input');
     if (ep) ep.value = authState.baseUrl === defaultBasePath ? '' : authState.baseUrl;
     $('token-input').value = authState.token;
-    $('token-dialog').showModal();
+
+    const localMeta = getLocalAuthMeta();
+    const oauthMeta = getGoogleOAuthMeta();
+    const storedKey = getStoredDeviceKeyMeta(getSafeApiBase());
+    const isCookieSignedIn = Boolean(
+      store.actor &&
+        (store.actor.authMethod === 'google_oauth' ||
+          store.actor.authMethod === 'local_password' ||
+          store.actor.authMethod === 'device_key')
+    );
+
+    const localSetupEl = $('modal-local-setup');
+    const localLoginEl = $('modal-local-login');
+    const deviceKeyCard = $('modal-device-key-card');
+    const deviceKeyDesc = $('modal-device-key-desc');
+    const oauthSec = $('modal-oauth-section');
+    const oauthDiv = $('modal-oauth-divider');
+    const signedOutEl = $('modal-oauth-signedout');
+    const signedInEl = $('modal-oauth-signedin');
+    const issuedBox = $('modal-issued-token-box');
+    const oauthFb = $('modal-oauth-feedback');
+
+    if (issuedBox) issuedBox.hidden = true;
+    if (oauthFb) oauthFb.hidden = true;
+
+    const showLocalSetup = localMeta.enabled && localMeta.needsSetup && !isCookieSignedIn;
+    const showLocalLogin = localMeta.enabled && !localMeta.needsSetup && !isCookieSignedIn;
+
+    if (localSetupEl) {
+      localSetupEl.hidden = !showLocalSetup;
+      if (showLocalSetup) {
+        const emailIn = $('local-setup-email');
+        if (emailIn && !emailIn.value) emailIn.value = localMeta.adminEmail || 'onimurasame@gmail.com';
+        const pwIn = $('local-setup-password');
+        const cfIn = $('local-setup-confirm');
+        if (pwIn) pwIn.value = '';
+        if (cfIn) cfIn.value = '';
+      }
+    }
+
+    if (localLoginEl) {
+      localLoginEl.hidden = !showLocalLogin;
+      if (showLocalLogin) {
+        const hasDeviceKey = Boolean(storedKey?.keyId);
+        if (deviceKeyCard) deviceKeyCard.hidden = !hasDeviceKey;
+        if (hasDeviceKey && deviceKeyDesc) {
+          deviceKeyDesc.textContent = `${storedKey.deviceName || 'This Device'}${storedKey.email ? ` · ${storedKey.email}` : ''}`;
+        }
+        const emailIn = $('local-login-email');
+        if (emailIn && !emailIn.value && storedKey?.email) {
+          emailIn.value = storedKey.email;
+        }
+        const pwIn = $('local-login-password');
+        if (pwIn) pwIn.value = '';
+      }
+    }
+
+    if (signedInEl) {
+      signedInEl.hidden = !isCookieSignedIn;
+      if (isCookieSignedIn) {
+        const nameEl = $('modal-oauth-name');
+        const emailEl = $('modal-oauth-email');
+        const roleEl = $('modal-oauth-role');
+        const methodEl = $('modal-auth-method-pill');
+        const switchBtn = $('modal-oauth-switch-btn');
+        const saveDevBtn = $('modal-save-device-key-btn');
+        if (nameEl) nameEl.textContent = store.actor.displayName || store.actor.principalId;
+        if (emailEl) emailEl.textContent = store.actor.email || store.actor.principalId;
+        if (roleEl) {
+          roleEl.textContent = store.actor.isSystemAdmin ? 'SYSTEM ADMIN' : 'MEMBER';
+          roleEl.classList.toggle('is-member', !store.actor.isSystemAdmin);
+        }
+        if (methodEl) {
+          methodEl.textContent =
+            store.actor.authMethod === 'device_key'
+              ? 'DEVICE KEY'
+              : store.actor.authMethod === 'google_oauth'
+                ? 'GOOGLE'
+                : 'LOCAL';
+        }
+        if (switchBtn) {
+          switchBtn.hidden = store.actor.authMethod !== 'google_oauth';
+        }
+        if (saveDevBtn) {
+          const enrolled = Boolean(storedKey?.keyId && store.deviceKeysById.has(storedKey.keyId));
+          saveDevBtn.textContent = enrolled ? 'Manage Device Keys' : 'Save Device Key';
+        }
+      }
+    }
+
+    if (oauthSec) oauthSec.hidden = !oauthMeta.enabled || isCookieSignedIn;
+    if (signedOutEl) signedOutEl.hidden = isCookieSignedIn;
+    if (oauthDiv) oauthDiv.hidden = !(localMeta.enabled || oauthMeta.enabled || isCookieSignedIn);
+
+    if (dialogEl && !dialogEl.open) {
+      dialogEl.showModal();
+    }
+    if (oauthMeta.enabled && !isCookieSignedIn && oauthMeta.mode === 'gis') {
+      void renderGisButtons();
+    }
+  };
+
+  // Settings -> Maintenance Modal controls
+  const settingsDialog = $('settings-dialog');
+  const openSettingsDialog = (initialTab = null) => {
+    if (!store.actor) return;
+    showSettingsFeedback('');
+    store.setSettingsEdit(null);
+    if (initialTab) {
+      store.setSettingsTab(initialTab);
+    }
+    renderer.renderSettingsMaintenance(store, true);
+    if (settingsDialog && !settingsDialog.open) {
+      settingsDialog.showModal();
+    }
+  };
+  $('settings-btn')?.addEventListener('click', () => openSettingsDialog());
+  $('settings-close-btn')?.addEventListener('click', () => settingsDialog?.close());
+  document.querySelectorAll('[data-settings-tab]').forEach((tabBtn) => {
+    tabBtn.addEventListener('click', () => {
+      showSettingsFeedback('');
+      store.setSettingsTab(tabBtn.dataset.settingsTab);
+      renderer.renderSettingsMaintenance(store, true);
+    });
+  });
+
+  // Persistent Archived category visibility toggle (0ms client-side, zero REST reads)
+  $('toggle-archived-btn')?.addEventListener('click', () => {
+    if (store.dashboardCollapsed) {
+      store.setDashboardCollapsed(false);
+    }
+    store.toggleShowArchived();
+  });
+
+  $('token-dialog-close-btn')?.addEventListener('click', () => $('token-dialog')?.close());
+  $('auth-banner-open-btn').addEventListener('click', openAuthDialog);
+  $('auth-banner-local-btn')?.addEventListener('click', openAuthDialog);
+  $('topbar-signin-btn')?.addEventListener('click', openAuthDialog);
+  $('auth-banner-device-btn')?.addEventListener('click', () => void handleOneClickDeviceLogin());
+  $('modal-device-login-btn')?.addEventListener('click', () => void handleOneClickDeviceLogin());
+  $('auth-banner-google-btn')?.addEventListener('click', startGoogleLogin);
+  $('topbar-google-signin-btn')?.addEventListener('click', startGoogleLogin);
+  $('auth-user-chip-btn')?.addEventListener('click', openAuthDialog);
+  $('auth-signout-btn')?.addEventListener('click', () => void signOutOAuth());
+  $('modal-google-login-btn')?.addEventListener('click', startGoogleLogin);
+  $('modal-oauth-switch-btn')?.addEventListener('click', startGoogleLogin);
+  $('modal-oauth-logout-btn')?.addEventListener('click', () => void signOutOAuth());
+
+  $('local-setup-form')?.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    showModalAuthFeedback('');
+    const email = ($('local-setup-email')?.value || '').trim();
+    const password = $('local-setup-password')?.value || '';
+    const confirm = $('local-setup-confirm')?.value || '';
+    const saveDevice = Boolean($('local-setup-save-device')?.checked);
+    if (password.length < 6) {
+      showModalAuthFeedback('Password must be at least 6 characters.', true);
+      return;
+    }
+    if (password !== confirm) {
+      showModalAuthFeedback('Passwords do not match.', true);
+      return;
+    }
+    const btn = $('local-setup-submit-btn');
+    if (btn) btn.disabled = true;
+    try {
+      const setupRes = await sendCommand('/api/v1/auth/local/setup', 'POST', { email, password });
+      if (saveDevice) {
+        try {
+          await enrollCurrentDeviceKey({
+            baseUrl: getSafeApiBase(),
+            deviceName: suggestDeviceName(),
+            sendCommand,
+            actor: setupRes.actor
+          });
+        } catch {
+          // Local setup succeeded even if browser storage restricted device key persistence
+        }
+      }
+      completeSessionSignIn();
+    } catch (err) {
+      showModalAuthFeedback(err?.message || 'Could not complete first-time admin setup.', true);
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+  });
+
+  $('local-login-form')?.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    showModalAuthFeedback('');
+    const email = ($('local-login-email')?.value || '').trim();
+    const password = $('local-login-password')?.value || '';
+    const saveDevice = Boolean($('local-login-save-device')?.checked);
+    const btn = $('local-login-submit-btn');
+    if (btn) btn.disabled = true;
+    try {
+      const loginRes = await sendCommand('/api/v1/auth/local/login', 'POST', { email, password });
+      if (saveDevice) {
+        try {
+          await enrollCurrentDeviceKey({
+            baseUrl: getSafeApiBase(),
+            deviceName: suggestDeviceName(),
+            sendCommand,
+            actor: loginRes.actor
+          });
+        } catch {
+          // Sign-in succeeded even if device key enrollment was skipped
+        }
+      }
+      completeSessionSignIn();
+    } catch (err) {
+      showModalAuthFeedback(err?.message || 'Invalid email or password.', true);
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+  });
+
+  $('modal-keyfile-login-btn')?.addEventListener('click', () => {
+    const fileInput = $('device-key-file-input');
+    if (fileInput) {
+      fileInput.value = '';
+      fileInput.click();
+    }
+  });
+  $('device-key-file-input')?.addEventListener('change', (e) => {
+    const file = e.target?.files?.[0];
+    if (file) {
+      void handleKeyFileLogin(file);
+    }
+  });
+
+  $('modal-save-device-key-btn')?.addEventListener('click', async () => {
+    const storedKey = getStoredDeviceKeyMeta(getSafeApiBase());
+    const alreadyEnrolled = Boolean(storedKey?.keyId && store.deviceKeysById.has(storedKey.keyId));
+    if (alreadyEnrolled) {
+      $('token-dialog')?.close();
+      openSettingsDialog('devices');
+      return;
+    }
+    const btn = $('modal-save-device-key-btn');
+    if (btn) btn.disabled = true;
+    try {
+      const res = await enrollCurrentDeviceKey({
+        baseUrl: getSafeApiBase(),
+        deviceName: suggestDeviceName(),
+        sendCommand,
+        actor: store.actor
+      });
+      showModalAuthFeedback(
+        `Saved Device Security Key (${res.deviceKey.deviceName}) — next time sign in with 1 click!`
+      );
+      if (btn) btn.textContent = 'Manage Device Keys';
+      store.markTransportDirty();
+    } catch (err) {
+      showModalAuthFeedback(err?.message || 'Could not save Device Security Key.', true);
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+  });
+
+  $('modal-issue-token-btn')?.addEventListener('click', async () => {
+    const fb = $('modal-oauth-feedback');
+    const box = $('modal-issued-token-box');
+    const val = $('modal-issued-token-val');
+    if (fb) fb.hidden = true;
+    try {
+      const targetPrincipal = store.actor?.isSystemAdmin
+        ? 'system:admin'
+        : store.actor?.principalId;
+      if (!targetPrincipal) throw new Error('Sign in before issuing a CLI token.');
+      const res = await sendCommand('/api/v1/tokens', 'POST', {
+        principalId: targetPrincipal,
+        label: `cli-${new Date().toISOString().slice(0, 10)}`
+      });
+      if (val) val.textContent = res.rawToken || '';
+      if (box) box.hidden = false;
+    } catch (err) {
+      if (fb) {
+        fb.hidden = false;
+        fb.className = 'cmd-feedback err';
+        fb.textContent = err.message || 'Could not issue API token.';
+      }
+    }
+  });
+  $('modal-copy-token-btn')?.addEventListener('click', async () => {
+    const val = $('modal-issued-token-val')?.textContent || '';
+    const btn = $('modal-copy-token-btn');
+    if (!val || !navigator.clipboard) return;
+    try {
+      await navigator.clipboard.writeText(val);
+      if (btn) {
+        btn.textContent = 'Copied';
+        setTimeout(() => {
+          btn.textContent = 'Copy';
+        }, 1600);
+      }
+    } catch {
+      // Clipboard unavailable in insecure contexts; token remains selectable in <code>
+    }
   });
 
   // Grouping tabs (Tenant / Category / Owner — 0ms client-side + smooth sliding indicator)
@@ -715,14 +1543,9 @@ function wireEvents() {
   $('inspector-close-btn').addEventListener('click', () => store.closeInspector());
   $('inspector-backdrop').addEventListener('click', () => store.closeInspector());
 
-  // Connection & Token modal
+  // Connection & Authentication modal
   const dialog = $('token-dialog');
-  $('auth-token-btn').addEventListener('click', () => {
-    const ep = $('endpoint-input');
-    if (ep) ep.value = authState.baseUrl === defaultBasePath ? '' : authState.baseUrl;
-    $('token-input').value = authState.token;
-    dialog.showModal();
-  });
+  $('auth-token-btn').addEventListener('click', openAuthDialog);
   $('token-clear-btn').addEventListener('click', () => {
     authState.token = '';
     authState.baseUrl = defaultBasePath;
@@ -891,6 +1714,20 @@ function bootstrap() {
   initTheme();
   wireEvents();
 
+  // Extract any allowlisted OAuth callback error code and clean the browser URL bar
+  try {
+    const curUrl = new URL(window.location.href);
+    const errCode = curUrl.searchParams.get('authError');
+    if (errCode === 'email_not_allowed' || errCode === 'oauth_cancelled' || errCode === 'oauth_failed') {
+      store.setAuthError(errCode);
+      curUrl.searchParams.delete('authError');
+      const cleaned = `${curUrl.pathname}${curUrl.searchParams.toString() ? `?${curUrl.searchParams.toString()}` : ''}${curUrl.hash}`;
+      window.history.replaceState({}, '', cleaned);
+    }
+  } catch {
+    // Ignore URL parsing issues
+  }
+
   const canvasEl = $('karen-stream-canvas');
   if (canvasEl) {
     karenCanvas = new KarenStreamCanvas(canvasEl, store, {
@@ -904,6 +1741,7 @@ function bootstrap() {
   }
 
   renderer.syncHudChrome(store);
+  renderer.renderRuntimeControls(store, transport.getMetrics());
   renderer.renderTimeRangeChrome(store, store.getTimeWindowBounds(Date.now()));
   requestAnimationFrame(() => updatePerspectiveIndicator());
   window.addEventListener('resize', () => updatePerspectiveIndicator());

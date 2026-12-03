@@ -1,23 +1,71 @@
 import type { IncomingMessage } from 'node:http';
-import { sha256Hex, timingSafeHexEquals } from '../core/hash.js';
+import { sha256Hex, timingSafeUtf8Equals } from '../core/hash.js';
 import { AuthenticatedPrincipal, PrincipalIdSchema } from '../core/types.js';
 import { BridgeError } from '../domain/commands.js';
 import { BridgeProjection } from '../projections/bridge-projection.js';
+import { GoogleOAuthConfig, GoogleOAuthManager } from './google-oauth.js';
+import { LocalAuthConfig, LocalAuthManager } from './local-auth.js';
 
 export interface AuthConfig {
   adminToken?: string;
   allowDevHeaderAuth?: boolean;
+  googleOAuth?: GoogleOAuthConfig | GoogleOAuthManager;
+  /** Local Email + Password & Device Security Key auth (enabled by default unless explicitly set to `false`). */
+  localAuth?: LocalAuthConfig | LocalAuthManager | false;
 }
 
-function extractBearerToken(req: IncomingMessage, url: URL): string | null {
-  const authHeader = req.headers.authorization;
-  if (typeof authHeader === 'string') {
-    const m = /^Bearer\s+(.+)$/i.exec(authHeader.trim());
-    if (m?.[1]) return m[1].trim();
+export interface ResolvedAuthConfig {
+  adminToken?: string;
+  allowDevHeaderAuth: boolean;
+  googleOAuth?: GoogleOAuthManager;
+  localAuth?: LocalAuthManager;
+  googleProvider?: GoogleOAuthManager;
+  localProvider?: LocalAuthManager;
+}
+
+export function resolveAuthConfig(config?: AuthConfig): ResolvedAuthConfig {
+  const googleProvider =
+    config?.googleOAuth instanceof GoogleOAuthManager
+      ? config.googleOAuth
+      : config?.googleOAuth
+        ? new GoogleOAuthManager(config.googleOAuth)
+        : undefined;
+
+  const localProvider =
+    config?.localAuth === false
+      ? undefined
+      : config?.localAuth instanceof LocalAuthManager
+        ? config.localAuth
+        : new LocalAuthManager(
+            config?.localAuth ??
+              (googleProvider ? { adminEmails: Array.from(googleProvider.adminEmails) } : {})
+          );
+
+  return {
+    adminToken: config?.adminToken,
+    allowDevHeaderAuth: Boolean(config?.allowDevHeaderAuth),
+    googleOAuth: googleProvider,
+    localAuth: localProvider,
+    googleProvider,
+    localProvider
+  };
+}
+
+function readBearerHeader(req: IncomingMessage, url: URL): string | null {
+  const headerVal = req.headers.authorization;
+  if (typeof headerVal === 'string') {
+    const trimmed = headerVal.trim();
+    if (trimmed.length > 7 && trimmed.slice(0, 6).toLowerCase() === 'bearer') {
+      const sep = trimmed.charCodeAt(6);
+      if (sep === 32 || sep === 9) {
+        const candidate = trimmed.slice(7).trim();
+        if (candidate.length > 0) return candidate;
+      }
+    }
   }
-  const queryToken = url.searchParams.get('token');
-  if (queryToken && queryToken.trim().length > 0) {
-    return queryToken.trim();
+  const queryParam = url.searchParams.get('token');
+  if (queryParam && queryParam.trim().length > 0) {
+    return queryParam.trim();
   }
   return null;
 }
@@ -26,46 +74,84 @@ function extractBearerToken(req: IncomingMessage, url: URL): string | null {
  * Resolves the authenticated principal for REST & SSE requests.
  *
  * Precedence:
- *  1. `Authorization: Bearer <token>` or `?token=<token>` (required for browser EventSource)
+ *  1. `Authorization: Bearer <token>` or `?token=<token>` (required for CLI/connectors & bearer EventSource)
  *     - Checked in constant time against configured `adminToken` (if set)
- *     - Looked up via SHA-256 hash in event-sourced `ApiTokenRecord` projection
- *  2. Explicit opt-in dev header (`X-Bridge-Principal` or `?principal=`) when `allowDevHeaderAuth` is true.
+ *     - Looked up via SHA-256 digest in event-sourced `ApiTokenRecord` projection
+ *  2. Encrypted HttpOnly Google OAuth 2.0 / OIDC session cookie (`n1b_session`) when Google OAuth is enabled
+ *  3. Encrypted HttpOnly Local Auth / Device Security Key session cookie (`n1b_local_session`) when Local Auth is enabled
+ *  4. Explicit opt-in dev header (`X-Bridge-Principal` or `?principal=`) when `allowDevHeaderAuth` is true.
  */
 export function authenticateRequest(
   req: IncomingMessage,
   url: URL,
   projection: BridgeProjection,
-  config: AuthConfig
+  config: AuthConfig | ResolvedAuthConfig
 ): AuthenticatedPrincipal {
-  const token = extractBearerToken(req, url);
+  const rawBearer = readBearerHeader(req, url);
 
-  if (token) {
-    if (config.adminToken && config.adminToken.length > 0) {
-      const providedHash = sha256Hex(token);
-      const expectedHash = sha256Hex(config.adminToken);
-      if (timingSafeHexEquals(providedHash, expectedHash)) {
-        return {
-          principalId: 'system:admin',
-          displayName: 'Bridge System Admin',
-          isSystemAdmin: true,
-          authMethod: 'admin_token'
-        };
-      }
-    }
-
-    const tokenHash = sha256Hex(token);
-    const tokenRecord = projection.findActiveTokenByHash(tokenHash);
-    if (tokenRecord) {
-      const principal = projection.principals[tokenRecord.principalId];
+  if (config.adminToken && config.adminToken.length > 0) {
+    const isAdminMatch = timingSafeUtf8Equals(rawBearer ?? '', config.adminToken);
+    if (isAdminMatch && rawBearer !== null) {
       return {
-        principalId: tokenRecord.principalId,
-        displayName: principal?.displayName ?? tokenRecord.principalId,
-        isSystemAdmin: tokenRecord.principalId === 'system:admin',
-        authMethod: 'api_token'
+        principalId: 'system:admin',
+        displayName: 'Bridge System Admin',
+        isSystemAdmin: true,
+        authMethod: 'admin_token'
       };
     }
+  }
 
+  const candidateDigest = sha256Hex(rawBearer ?? '');
+  const tokenRecord = projection.findActiveTokenByHash(candidateDigest);
+  if (tokenRecord && rawBearer !== null) {
+    const principal = projection.principals[tokenRecord.principalId];
+    return {
+      principalId: tokenRecord.principalId,
+      displayName: principal?.displayName ?? tokenRecord.principalId,
+      ...(principal?.email ? { email: principal.email } : {}),
+      isSystemAdmin:
+        tokenRecord.principalId === 'system:admin' || principal?.isAdmin === true,
+      authMethod: 'api_token'
+    };
+  }
+
+  if (rawBearer !== null) {
     throw new BridgeError(401, 'INVALID_TOKEN', 'Invalid or revoked API bearer token.');
+  }
+
+  const googleProvider =
+    config.googleOAuth instanceof GoogleOAuthManager ? config.googleOAuth : undefined;
+  const localProvider =
+    config.localAuth instanceof LocalAuthManager ? config.localAuth : undefined;
+
+  if (googleProvider) {
+    const verifiedGoogleActor = googleProvider.verifySessionFromRequest(req, projection);
+    if (verifiedGoogleActor) {
+      return verifiedGoogleActor;
+    }
+  }
+
+  if (localProvider) {
+    const localPrincipal = localProvider.verifySessionFromRequest(req, projection);
+    if (localPrincipal) {
+      return localPrincipal;
+    }
+  }
+
+  if (googleProvider && googleProvider.hasSessionCookie(req) && !config.allowDevHeaderAuth) {
+    throw new BridgeError(
+      401,
+      'SESSION_EXPIRED',
+      'Google OAuth session expired or revoked. Sign in again.'
+    );
+  }
+
+  if (localProvider && localProvider.hasSessionCookie(req) && !config.allowDevHeaderAuth) {
+    throw new BridgeError(
+      401,
+      'SESSION_EXPIRED',
+      'Local session expired or revoked. Sign in again.'
+    );
   }
 
   if (config.allowDevHeaderAuth) {
@@ -85,7 +171,8 @@ export function authenticateRequest(
     return {
       principalId,
       displayName: known?.displayName ?? (principalId === 'system:admin' ? 'Bridge System Admin' : principalId),
-      isSystemAdmin: principalId === 'system:admin',
+      ...(known?.email ? { email: known.email } : {}),
+      isSystemAdmin: principalId === 'system:admin' || known?.isAdmin === true,
       authMethod: 'dev_header'
     };
   }
@@ -93,6 +180,26 @@ export function authenticateRequest(
   throw new BridgeError(
     401,
     'UNAUTHORIZED',
-    'Missing authentication credentials. Provide Authorization: Bearer <token>.'
+    googleProvider
+      ? 'Authentication required. Sign in with your account, Device Key, Google, or Authorization: Bearer <token>.'
+      : localProvider
+        ? 'Authentication required. Sign in with Email & Password, Device Key, or Authorization: Bearer <token>.'
+        : 'Missing authentication credentials. Provide Authorization: Bearer <token>.'
   );
+}
+
+/**
+ * Non-throwing variant used by `GET /api/v1/auth/status` to inspect active session identity.
+ */
+export function tryAuthenticateRequest(
+  req: IncomingMessage,
+  url: URL,
+  projection: BridgeProjection,
+  config: AuthConfig | ResolvedAuthConfig
+): AuthenticatedPrincipal | null {
+  try {
+    return authenticateRequest(req, url, projection, config);
+  } catch {
+    return null;
+  }
 }
