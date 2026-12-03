@@ -1,5 +1,5 @@
 import type { IncomingMessage } from 'node:http';
-import { sha256Hex, timingSafeHexEquals } from '../core/hash.js';
+import { sha256Hex, timingSafeUtf8Equals } from '../core/hash.js';
 import { AuthenticatedPrincipal, PrincipalIdSchema } from '../core/types.js';
 import { BridgeError } from '../domain/commands.js';
 import { BridgeProjection } from '../projections/bridge-projection.js';
@@ -51,10 +51,10 @@ export function resolveAuthConfig(config?: AuthConfig): ResolvedAuthConfig {
   };
 }
 
-function extractBearerToken(req: IncomingMessage, url: URL): string | null {
-  const authHeader = req.headers.authorization;
-  if (typeof authHeader === 'string') {
-    const trimmed = authHeader.trim();
+function readBearerHeader(req: IncomingMessage, url: URL): string | null {
+  const headerVal = req.headers.authorization;
+  if (typeof headerVal === 'string') {
+    const trimmed = headerVal.trim();
     if (trimmed.length > 7 && trimmed.slice(0, 6).toLowerCase() === 'bearer') {
       const sep = trimmed.charCodeAt(6);
       if (sep === 32 || sep === 9) {
@@ -63,9 +63,9 @@ function extractBearerToken(req: IncomingMessage, url: URL): string | null {
       }
     }
   }
-  const queryToken = url.searchParams.get('token');
-  if (queryToken && queryToken.trim().length > 0) {
-    return queryToken.trim();
+  const queryParam = url.searchParams.get('token');
+  if (queryParam && queryParam.trim().length > 0) {
+    return queryParam.trim();
   }
   return null;
 }
@@ -76,7 +76,7 @@ function extractBearerToken(req: IncomingMessage, url: URL): string | null {
  * Precedence:
  *  1. `Authorization: Bearer <token>` or `?token=<token>` (required for CLI/connectors & bearer EventSource)
  *     - Checked in constant time against configured `adminToken` (if set)
- *     - Looked up via SHA-256 hash in event-sourced `ApiTokenRecord` projection
+ *     - Looked up via SHA-256 digest in event-sourced `ApiTokenRecord` projection
  *  2. Encrypted HttpOnly Google OAuth 2.0 / OIDC session cookie (`n1b_session`) when Google OAuth is enabled
  *  3. Encrypted HttpOnly Local Auth / Device Security Key session cookie (`n1b_local_session`) when Local Auth is enabled
  *  4. Explicit opt-in dev header (`X-Bridge-Principal` or `?principal=`) when `allowDevHeaderAuth` is true.
@@ -87,12 +87,10 @@ export function authenticateRequest(
   projection: BridgeProjection,
   config: AuthConfig | ResolvedAuthConfig
 ): AuthenticatedPrincipal {
-  const rawBearer = extractBearerToken(req, url);
-  const candidateHash = sha256Hex(rawBearer ?? '');
+  const rawBearer = readBearerHeader(req, url);
 
   if (config.adminToken && config.adminToken.length > 0) {
-    const expectedHash = sha256Hex(config.adminToken);
-    const isAdminMatch = timingSafeHexEquals(candidateHash, expectedHash);
+    const isAdminMatch = timingSafeUtf8Equals(rawBearer ?? '', config.adminToken);
     if (isAdminMatch && rawBearer !== null) {
       return {
         principalId: 'system:admin',
@@ -103,7 +101,8 @@ export function authenticateRequest(
     }
   }
 
-  const tokenRecord = projection.findActiveTokenByHash(candidateHash);
+  const candidateDigest = sha256Hex(rawBearer ?? '');
+  const tokenRecord = projection.findActiveTokenByHash(candidateDigest);
   if (tokenRecord && rawBearer !== null) {
     const principal = projection.principals[tokenRecord.principalId];
     return {

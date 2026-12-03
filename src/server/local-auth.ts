@@ -351,21 +351,6 @@ export class LocalAuthManager {
 
   // ---- Local Email + Password verification ----
 
-  public async verifyEmailPassword(
-    email: string,
-    password: string,
-    projection: BridgeProjection
-  ): Promise<PrincipalRecord | null> {
-    const normalized = normalizeEmail(email);
-    if (!normalized || !password) return null;
-    const principal = projection.findActivePrincipalByEmail(normalized);
-    if (!principal || principal.status === 'deleted' || !principal.passwordHash) {
-      return null;
-    }
-    const ok = await verifyPassword(password, principal.passwordHash);
-    return ok ? principal : null;
-  }
-
   /**
    * Verifies email + password against scrypt hash and returns a sanitized identity summary
    * containing zero credential hashes.
@@ -535,26 +520,6 @@ export class LocalAuthManager {
   }
 
   /**
-   * Verifies a portable/fallback `n1b_dkey_...` device secret key against SHA-256 hashed projection state.
-   */
-  public verifyDeviceSecretKey(
-    rawDeviceKey: string,
-    projection: BridgeProjection
-  ): { principal: PrincipalRecord; deviceKey: DeviceKeyRecord } | null {
-    const trimmed = rawDeviceKey.trim();
-    if (!trimmed) return null;
-    const deviceKey = projection.findActiveDeviceKeyByHash(trimmed);
-    if (!deviceKey || !deviceKey.active || deviceKey.keyType !== 'secret_key') {
-      return null;
-    }
-    const principal = projection.principals[deviceKey.principalId];
-    if (!principal || principal.status === 'deleted') {
-      return null;
-    }
-    return { principal, deviceKey };
-  }
-
-  /**
    * Verifies a portable `n1b_dkey_...` device key and returns sanitized identity metadata
    * containing zero credential or key hashes.
    */
@@ -563,7 +528,7 @@ export class LocalAuthManager {
     projection: BridgeProjection
   ): { identity: VerifiedLocalIdentity; keyId: string; deviceName: string } | null {
     const trimmed = rawInput.trim();
-    if (!trimmed) return null;
+    if (!trimmed || !trimmed.startsWith('n1b_dkey_')) return null;
     const rec = projection.findActiveDeviceKeyByHash(trimmed);
     if (!rec || !rec.active || rec.keyType !== 'secret_key') {
       return null;

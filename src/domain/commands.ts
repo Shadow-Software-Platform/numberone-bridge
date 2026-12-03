@@ -622,14 +622,6 @@ export function planPrincipalGrant(
   return { events, tokenId, rawToken: issuedValue, prefix };
 }
 
-export function planIssueApiToken(
-  projection: BridgeProjection,
-  actor: AuthenticatedPrincipal,
-  rawInput: unknown
-): { events: AppendBridgeEventInput[]; tokenId: string; rawToken: string; prefix: string } {
-  return planPrincipalGrant(projection, actor, rawInput);
-}
-
 export function planCreateTenant(
   projection: BridgeProjection,
   actor: AuthenticatedPrincipal,
