@@ -5,6 +5,7 @@ import { redactSecrets } from '../core/redactor.js';
 import {
   AppendBridgeEventInput,
   AuthenticatedPrincipal,
+  BridgeEvent,
   ChainIntegrityStatus,
   classifyNumberOneEvent,
   GroupRole,
@@ -125,6 +126,10 @@ export const TransferRepoOwnershipInputSchema = z.object({
 
 export const MoveRepoInputSchema = z.object({
   targetGroupId: z.string().min(2).max(120)
+});
+
+export const MergeRepoInputSchema = z.object({
+  targetRepoId: z.string().min(2).max(120)
 });
 
 export const GrantRepoRoleInputSchema = z.object({
@@ -716,6 +721,18 @@ export function planRegisterRepo(
         `Repo slug "${input.slug}" already exists in group "${group.slug}".`
       );
     }
+    if (
+      input.workspaceId &&
+      existing.tenantId === group.tenantId &&
+      existing.workspaceId === input.workspaceId &&
+      existing.status === 'active'
+    ) {
+      throw new BridgeError(
+        409,
+        'REPO_WORKSPACE_EXISTS',
+        `Workspace "${input.workspaceId}" is already registered as stream "${existing.repoId}" in this tenant.`
+      );
+    }
   }
 
   const repoId = `rep_${generateUlid()}`;
@@ -848,6 +865,146 @@ export function planMoveRepo(
       }
     }
   ];
+}
+
+export interface PlannedMergeRepoResult {
+  events: AppendBridgeEventInput[];
+  sourceRepoId: string;
+  targetRepoId: string;
+  mergedEventsCount: number;
+  duplicateEventsSkipped: number;
+}
+
+export function planMergeRepo(
+  projection: BridgeProjection,
+  actor: AuthenticatedPrincipal,
+  sourceRepoId: string,
+  rawInput: unknown,
+  sourceStreamEvents: BridgeEvent[]
+): PlannedMergeRepoResult {
+  const source = projection.repos[sourceRepoId];
+  if (!source) throw new BridgeError(404, 'REPO_NOT_FOUND', `Repository "${sourceRepoId}" not found.`);
+  const sourceAuth = evaluateRepoAuthority(projection, actor, sourceRepoId);
+  if (!sourceAuth.canManageRepo) {
+    throw new BridgeError(
+      403,
+      'FORBIDDEN',
+      'Requires Repo Owner, Group Owner, or Tenant Owner authority on the source stream to merge it.'
+    );
+  }
+  if (source.status !== 'active') {
+    if (source.mergedIntoRepoId) {
+      throw new BridgeError(
+        409,
+        'REPO_MERGED',
+        `Repository "${sourceRepoId}" has already been merged into "${source.mergedIntoRepoId}".`
+      );
+    }
+    throw new BridgeError(409, 'REPO_ARCHIVED', `Archived repository "${sourceRepoId}" cannot be merged.`);
+  }
+
+  const input = MergeRepoInputSchema.parse(rawInput);
+  if (input.targetRepoId === sourceRepoId) {
+    throw new BridgeError(409, 'SELF_MERGE_DENIED', 'Cannot merge a repository stream into itself.');
+  }
+
+  const target = projection.repos[input.targetRepoId];
+  if (!target) {
+    throw new BridgeError(404, 'REPO_NOT_FOUND', `Target repository "${input.targetRepoId}" not found.`);
+  }
+  const targetAuth = evaluateRepoAuthority(projection, actor, target.repoId);
+  if (!targetAuth.canManageRepo) {
+    throw new BridgeError(
+      403,
+      'FORBIDDEN',
+      'Requires Repo Owner, Group Owner, or Tenant Owner authority on the target stream to merge into it.'
+    );
+  }
+  if (target.status !== 'active') {
+    throw new BridgeError(
+      409,
+      'REPO_ARCHIVED',
+      `Target repository "${target.repoId}" is archived and cannot receive merged events.`
+    );
+  }
+  if (source.tenantId !== target.tenantId) {
+    throw new BridgeError(
+      409,
+      'CROSS_TENANT_MERGE_DENIED',
+      'Streams can only be merged within the same Tenant.'
+    );
+  }
+
+  const copiedEvents: AppendBridgeEventInput[] = [];
+  const seenSourceEventIds = new Set<string>();
+  let duplicateEventsSkipped = 0;
+
+  for (const ev of sourceStreamEvents) {
+    if (ev.type !== 'stream.event.ingested' || ev.repoId !== sourceRepoId) continue;
+    const rawSourceEventId = typeof ev.payload.sourceEventId === 'string' && ev.payload.sourceEventId
+      ? ev.payload.sourceEventId
+      : ev.id;
+    if (
+      projection.hasIngestedSourceEvent(target.repoId, rawSourceEventId) ||
+      seenSourceEventIds.has(rawSourceEventId)
+    ) {
+      duplicateEventsSkipped += 1;
+      continue;
+    }
+    seenSourceEventIds.add(rawSourceEventId);
+
+    copiedEvents.push({
+      type: 'stream.event.ingested',
+      actorId: actor.principalId,
+      tenantId: target.tenantId,
+      groupId: target.groupId,
+      repoId: target.repoId,
+      ownerId: target.ownerId,
+      ...(ev.correlationId ? { correlationId: ev.correlationId } : {}),
+      ...(ev.causationId ? { causationId: ev.causationId } : {}),
+      timestamp: ev.timestamp,
+      payload: {
+        ...ev.payload,
+        repoId: target.repoId,
+        sourceEventId: rawSourceEventId,
+        mergedFromRepoId: sourceRepoId
+      }
+    });
+  }
+
+  const mergedTags = Array.from(new Set([...target.tags, ...source.tags])).sort().slice(0, 24);
+  const inheritedWorkspaceId = !target.workspaceId && source.workspaceId ? source.workspaceId : undefined;
+  const inheritedRemoteUrl = !target.remoteUrl && source.remoteUrl ? source.remoteUrl : undefined;
+
+  const mergeEvent: AppendBridgeEventInput = {
+    type: 'repo.merged',
+    actorId: actor.principalId,
+    tenantId: target.tenantId,
+    groupId: target.groupId,
+    repoId: target.repoId,
+    ownerId: target.ownerId,
+    payload: {
+      sourceRepoId: source.repoId,
+      sourceSlug: source.slug,
+      sourceName: source.name,
+      sourceGroupId: source.groupId,
+      targetRepoId: target.repoId,
+      targetGroupId: target.groupId,
+      mergedEventsCount: copiedEvents.length,
+      duplicateEventsSkipped,
+      mergedTags,
+      ...(inheritedWorkspaceId ? { inheritedWorkspaceId } : {}),
+      ...(inheritedRemoteUrl ? { inheritedRemoteUrl } : {})
+    }
+  };
+
+  return {
+    events: [...copiedEvents, mergeEvent],
+    sourceRepoId: source.repoId,
+    targetRepoId: target.repoId,
+    mergedEventsCount: copiedEvents.length,
+    duplicateEventsSkipped
+  };
 }
 
 export function planTransferRepoOwnership(
@@ -1291,11 +1448,29 @@ export function planIngestStreamEvents(
 ): PlannedIngestionResult {
   const repo = projection.repos[repoId];
   if (!repo) throw new BridgeError(404, 'REPO_NOT_FOUND', `Repository "${repoId}" not found.`);
-  if (!canIngestRepo(projection, actor, repoId)) {
+  const authority = evaluateRepoAuthority(projection, actor, repoId);
+  if (!authority.canIngest) {
     throw new BridgeError(
       403,
       'FORBIDDEN',
       'Requires Repo Owner, Group Collaborator, Group Owner, or Tenant Owner authority to ingest streams.'
+    );
+  }
+  if (repo.status !== 'active') {
+    if (repo.mergedIntoRepoId) {
+      throw new BridgeError(
+        409,
+        'REPO_MERGED',
+        `Repository "${repoId}" was merged into "${repo.mergedIntoRepoId}".`
+      );
+    }
+    throw new BridgeError(409, 'REPO_ARCHIVED', `Repository "${repoId}" is archived.`);
+  }
+  if (!canIngestRepo(projection, actor, repoId)) {
+    throw new BridgeError(
+      403,
+      'FORBIDDEN',
+      'Parent category or tenant is archived; stream ingestion is disabled.'
     );
   }
 

@@ -407,6 +407,34 @@ export class SseHub {
       }
     }
 
+    // If a repo the client could read was merged into a target they cannot read (or out of their filter scope), emit resync
+    if (event.type === 'repo.merged') {
+      const sourceRepoId =
+        typeof event.payload.sourceRepoId === 'string' ? event.payload.sourceRepoId : '';
+      const sourceGroupId =
+        typeof event.payload.sourceGroupId === 'string' ? event.payload.sourceGroupId : '';
+      const targetRepoId =
+        typeof event.payload.targetRepoId === 'string'
+          ? event.payload.targetRepoId
+          : (event.repoId ?? '');
+      const targetGroupId =
+        typeof event.payload.targetGroupId === 'string'
+          ? event.payload.targetGroupId
+          : (event.groupId ?? '');
+      const canReadTarget = targetRepoId ? canReadRepo(this.projection, client.actor, targetRepoId) : false;
+      const canReadSource = sourceRepoId ? canReadRepo(this.projection, client.actor, sourceRepoId) : false;
+      const leavesFilterScope =
+        canReadSource &&
+        ((Boolean(client.filter.repoId) && client.filter.repoId === sourceRepoId) ||
+          (Boolean(client.filter.groupId) &&
+            client.filter.groupId === sourceGroupId &&
+            client.filter.groupId !== targetGroupId));
+      if ((!canReadTarget && canReadSource) || leavesFilterScope) {
+        this.sendSnapshotToClient(client, 'resync');
+        return;
+      }
+    }
+
     if (!canReadBridgeEvent(this.projection, client.actor, event)) return;
     if (!this.matchesScopeFilter(event, client.filter)) return;
 

@@ -133,6 +133,7 @@ const GLYPH_PATHS = {
   edit: '<path d="M11.3 2.7l2 2-7.6 7.6-2.7.7.7-2.7 7.6-7.6z"/>',
   trash: '<path d="M3 4.5h10M6 4.5V3.2a.7.7 0 0 1 .7-.7h2.6a.7.7 0 0 1 .7.7v1.3M4.5 4.5l.6 8.3a1 1 0 0 0 1 .9h3.8a1 1 0 0 0 1-.9l.6-8.3"/>',
   move: '<path d="M3 5.5h8.5M9 3l2.5 2.5L9 8M13 10.5H4.5M7 8l-2.5 2.5L7 13"/>',
+  merge: '<circle cx="4.5" cy="3.5" r="1.4"/><circle cx="11.5" cy="3.5" r="1.4"/><circle cx="8" cy="12.5" r="1.4"/><path d="M4.5 4.9c0 2.6 3.5 2.4 3.5 6.2M11.5 4.9c0 2.6-3.5 2.4-3.5 6.2"/>',
   check: '<path d="M3.2 8.4l3 3.1 6.6-6.8"/>',
   tag: '<path d="M2.5 8.2V3.5a1 1 0 0 1 1-1h4.7l5.3 5.3a1 1 0 0 1 0 1.4l-3.9 3.9a1 1 0 0 1-1.4 0L2.5 8.2z"/><circle cx="5.7" cy="5.7" r="0.9" fill="currentColor" stroke="none"/>',
   clock: '<circle cx="8" cy="8" r="5.6"/><path d="M8 4.6V8l2.5 1.6"/>',

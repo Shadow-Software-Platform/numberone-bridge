@@ -183,13 +183,22 @@ describe('Multi-Platform Service Runtime & Port 8080 Default Configuration', () 
       status: string;
       pid: number;
       startedAt: string;
-      capabilities: { repoMove: boolean; categoryManagement: boolean; sseHistoryWindow: boolean; subtasks: boolean };
+      capabilities: {
+        repoMove: boolean;
+        repoMerge: boolean;
+        repoDelete: boolean;
+        categoryManagement: boolean;
+        sseHistoryWindow: boolean;
+        subtasks: boolean;
+      };
     };
     expect(readyBody.status).toBe('ready');
     expect(readyBody.pid).toBe(process.pid);
     expect(typeof readyBody.startedAt).toBe('string');
     expect(readyBody.capabilities).toEqual({
       repoMove: true,
+      repoMerge: true,
+      repoDelete: true,
       categoryManagement: true,
       sseHistoryWindow: true,
       subtasks: true
@@ -203,6 +212,8 @@ describe('Multi-Platform Service Runtime & Port 8080 Default Configuration', () 
     expect(healthBody.defaultPort).toBe(8080);
     expect(healthBody.pid).toBe(process.pid);
     expect((healthBody.capabilities as Record<string, boolean>).repoMove).toBe(true);
+    expect((healthBody.capabilities as Record<string, boolean>).repoMerge).toBe(true);
+    expect((healthBody.capabilities as Record<string, boolean>).repoDelete).toBe(true);
 
     // Prometheus metrics endpoint
     const metricsRes = await fetch(`${addr.url}/api/v1/metrics`);

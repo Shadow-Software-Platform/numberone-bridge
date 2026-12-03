@@ -24,6 +24,7 @@ import {
   planGrantTenantRole,
   planIngestStreamEvents,
   planIssueApiToken,
+  planMergeRepo,
   planMoveRepo,
   planRegisterPrincipal,
   planRegisterRepo,
@@ -147,7 +148,10 @@ export class BridgeEngine {
     return this.store.verifyIntegrity();
   }
 
-  private async commitPlannedEvents(inputs: AppendBridgeEventInput[]): Promise<BridgeEvent[]> {
+  private async commitPlannedEvents(
+    inputs: AppendBridgeEventInput[],
+    options?: { coalesceSseToFinalEvent?: boolean }
+  ): Promise<BridgeEvent[]> {
     if (inputs.length === 0) return [];
     const appended =
       inputs.length === 1 ? [await this.store.append(inputs[0]!)] : await this.store.appendBatch(inputs);
@@ -162,7 +166,11 @@ export class BridgeEngine {
     }
 
     // Fan out non-blockingly to SSE clients and in-process subscribers
-    this.sseHub.publish(appended);
+    const sseBatch =
+      options?.coalesceSseToFinalEvent && appended.length > 1
+        ? [appended[appended.length - 1]!]
+        : appended;
+    this.sseHub.publish(sseBatch);
     if (this.listeners.size > 0) {
       const listeners = Array.from(this.listeners);
       setImmediate(() => {
@@ -359,6 +367,37 @@ export class BridgeEngine {
     });
   }
 
+  public async mergeRepo(actor: AuthenticatedPrincipal, sourceRepoId: string, input: unknown) {
+    return this.commandQueue.enqueue(async () => {
+      const sourceStreamEvents: BridgeEvent[] = [];
+      if (this.projection.repos[sourceRepoId]) {
+        for await (const ev of this.store.streamEvents(1)) {
+          if (ev.type === 'stream.event.ingested' && ev.repoId === sourceRepoId) {
+            sourceStreamEvents.push(ev);
+          }
+        }
+      }
+      const planned = planMergeRepo(
+        this.projection,
+        actor,
+        sourceRepoId,
+        input,
+        sourceStreamEvents
+      );
+      const events = await this.commitPlannedEvents(planned.events, {
+        coalesceSseToFinalEvent: true
+      });
+      return {
+        sourceRepoId: planned.sourceRepoId,
+        targetRepoId: planned.targetRepoId,
+        mergedEventsCount: planned.mergedEventsCount,
+        duplicateEventsSkipped: planned.duplicateEventsSkipped,
+        repo: this.projection.buildRepoStreamView(actor, planned.targetRepoId)!,
+        events
+      };
+    });
+  }
+
   public async transferRepoOwnership(
     actor: AuthenticatedPrincipal,
     repoId: string,
@@ -378,7 +417,7 @@ export class BridgeEngine {
     return this.commandQueue.enqueue(async () => {
       const planned = planArchiveRepo(this.projection, actor, repoId);
       const events = await this.commitPlannedEvents(planned);
-      return { repoId, events };
+      return { repoId, archived: true, events };
     });
   }
 

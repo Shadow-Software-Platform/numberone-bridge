@@ -106,16 +106,29 @@ function mergeEventHistory(existing, incoming) {
   const byKey = new Map();
   for (const ev of existing || []) {
     if (!ev) continue;
-    const key = ev.bridgeSeq ? `b:${ev.bridgeSeq}` : `s:${ev.sourceEventId || ev.sourceSeq}`;
+    const key = ev.sourceEventId
+      ? `s:${ev.sourceEventId}`
+      : ev.bridgeSeq
+        ? `b:${ev.bridgeSeq}`
+        : `q:${ev.sourceSeq}`;
     byKey.set(key, ev);
   }
   for (const ev of incoming || []) {
     if (!ev) continue;
-    const key = ev.bridgeSeq ? `b:${ev.bridgeSeq}` : `s:${ev.sourceEventId || ev.sourceSeq}`;
+    const key = ev.sourceEventId
+      ? `s:${ev.sourceEventId}`
+      : ev.bridgeSeq
+        ? `b:${ev.bridgeSeq}`
+        : `q:${ev.sourceSeq}`;
     byKey.set(key, ev);
   }
   const list = Array.from(byKey.values());
-  list.sort((a, b) => (a.bridgeSeq || 0) - (b.bridgeSeq || 0) || (a.sourceSeq || 0) - (b.sourceSeq || 0));
+  list.sort((a, b) => {
+    const ta = getEventTimestampMs(a);
+    const tb = getEventTimestampMs(b);
+    if (Number.isFinite(ta) && Number.isFinite(tb) && ta !== tb) return ta - tb;
+    return (a.bridgeSeq || 0) - (b.bridgeSeq || 0) || (a.sourceSeq || 0) - (b.sourceSeq || 0);
+  });
   if (list.length > MAX_EVENTS_PER_STREAM) {
     return list.slice(list.length - MAX_EVENTS_PER_STREAM);
   }
@@ -914,14 +927,19 @@ export class BridgeStreamStore {
       this.focusedRepoId = null;
     }
 
-    // Clear stale category editor if its target entity was archived/removed
+    // Clear stale category or stream maintenance editor if its target entity was archived/removed
     if (this.categoryAction) {
       const act = this.categoryAction;
       if (act.mode === 'create' && !this.tenantsById.has(act.tenantId)) this.categoryAction = null;
       if ((act.mode === 'edit' || act.mode === 'archive') && this.groupsById.get(act.groupId)?.status !== 'active') {
         this.categoryAction = null;
       }
-      if (act.mode === 'move-stream' && !this.streamsById.has(act.repoId)) this.categoryAction = null;
+      if (
+        (act.mode === 'move-stream' || act.mode === 'merge-stream' || act.mode === 'delete-stream') &&
+        !this.streamsById.has(act.repoId)
+      ) {
+        this.categoryAction = null;
+      }
     }
 
     if (Array.isArray(payload.recentAuditEvents)) {
@@ -1108,8 +1126,64 @@ export class BridgeStreamStore {
       hash: payload.bridgeHash || ''
     });
 
+    const mergedSourceId =
+      payload.type === 'repo.merged' && typeof payload.payload?.sourceRepoId === 'string'
+        ? payload.payload.sourceRepoId
+        : null;
+    const mergedTargetId =
+      payload.type === 'repo.merged'
+        ? (typeof payload.payload?.targetRepoId === 'string' ? payload.payload.targetRepoId : payload.repoId) || null
+        : null;
+    const prevMergedSource = mergedSourceId ? this.streamsById.get(mergedSourceId) : null;
+
+    if (mergedSourceId && mergedTargetId) {
+      if (this.selectedRepoId === mergedSourceId) {
+        this.selectedRepoId = mergedTargetId;
+        this.inspectorTaskFilter = '';
+        this._dirty.inspector = true;
+        this._dirty.inspectorRebuild = true;
+      }
+      if (this.focusedRepoId === mergedSourceId) {
+        this.focusedRepoId = mergedTargetId;
+      }
+      if (this.lockedPoint?.repoId === mergedSourceId) {
+        this.lockedPoint = null;
+      }
+    } else if (payload.type === 'repo.archived' && payload.repoId) {
+      if (this.selectedRepoId === payload.repoId) {
+        this.selectedRepoId = null;
+        this.inspectorTaskFilter = '';
+        this._dirty.inspector = true;
+        this._dirty.inspectorRebuild = true;
+      }
+      if (this.lockedPoint?.repoId === payload.repoId) {
+        this.lockedPoint = null;
+      }
+    }
+
     if (payload.snapshot) {
       this.applySnapshot(payload.snapshot, 'topology');
+      if (prevMergedSource?.liveEvents?.length && mergedTargetId) {
+        const targetStream = this.streamsById.get(mergedTargetId);
+        if (targetStream) {
+          const remapped = prevMergedSource.liveEvents.map((ev) => ({
+            ...ev,
+            repoId: mergedTargetId,
+            groupId: targetStream.groupId,
+            ownerId: targetStream.ownerId
+          }));
+          targetStream.liveEvents = mergeEventHistory(remapped, targetStream.liveEvents);
+          if (!targetStream.paused) {
+            targetStream.displayEvents = targetStream.liveEvents;
+          }
+          this._dirty.dirtyRepoIds.add(mergedTargetId);
+          if (this.selectedRepoId === mergedTargetId) {
+            this._dirty.inspector = true;
+            this._dirty.inspectorRebuild = true;
+          }
+          this.scheduleFlush();
+        }
+      }
     } else {
       this._dirty.transport = true;
       this.scheduleFlush();
@@ -1207,6 +1281,29 @@ export class BridgeStreamStore {
     return this.getSiblingCategories(stream.tenantId, stream.groupId).filter((g) =>
       this.canRegisterInCategory(g.groupId)
     );
+  }
+
+  getMergeTargetStreams(stream) {
+    if (!stream || !stream.effectiveAuthority?.canManageRepo) return [];
+    const srcNameLower = String(stream.name || '').trim().toLowerCase();
+    return Array.from(this.streamsById.values())
+      .filter(
+        (candidate) =>
+          candidate.repoId !== stream.repoId &&
+          candidate.tenantId === stream.tenantId &&
+          candidate.status !== 'archived' &&
+          Boolean(candidate.effectiveAuthority?.canManageRepo)
+      )
+      .sort((a, b) => {
+        const aSameName = Number(String(a.name || '').trim().toLowerCase() === srcNameLower);
+        const bSameName = Number(String(b.name || '').trim().toLowerCase() === srcNameLower);
+        if (bSameName !== aSameName) return bSameName - aSameName;
+        return (
+          a.name.localeCompare(b.name) ||
+          (a.groupName || '').localeCompare(b.groupName || '') ||
+          a.repoId.localeCompare(b.repoId)
+        );
+      });
   }
 
   setCategoryAction(action) {
