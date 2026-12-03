@@ -457,6 +457,8 @@ const renderer = new BridgeRenderer({
       return { ok: false, message: err.message };
     }
   },
+  onOpenMergeStream: (repoId) => store.setCategoryAction({ mode: 'merge-stream', repoId }),
+  onOpenDeleteStream: (repoId) => store.setCategoryAction({ mode: 'delete-stream', repoId }),
   onCreateCategory: async (tenantId, { name, slug, description }) => {
     try {
       const res = await sendCommand(`/api/v1/tenants/${encodeURIComponent(tenantId)}/groups`, 'POST', {
@@ -515,6 +517,42 @@ const renderer = new BridgeRenderer({
         targetGroupId
       });
       store.showCategoryNotice(`Moved ${streamName} → ${targetName}`);
+      return { ok: true };
+    } catch (err) {
+      const msg =
+        typeof err.message === 'string' && err.message.startsWith('Route not found:')
+          ? `${err.message} (restart numberone-bridge service to load updated backend routes)`
+          : err.message;
+      store.showCategoryNotice(msg, true);
+      return { ok: false, message: msg };
+    }
+  },
+  onMergeStream: async (sourceRepoId, targetRepoId) => {
+    try {
+      const srcName = store.streamsById.get(sourceRepoId)?.name || sourceRepoId;
+      const tgtName = store.streamsById.get(targetRepoId)?.name || targetRepoId;
+      const res = await sendCommand(`/api/v1/repos/${encodeURIComponent(sourceRepoId)}/merge`, 'POST', {
+        targetRepoId
+      });
+      const copied = typeof res.mergedEventsCount === 'number' ? res.mergedEventsCount : 0;
+      const skipped = typeof res.duplicateEventsSkipped === 'number' ? res.duplicateEventsSkipped : 0;
+      const dupSuffix = skipped > 0 ? `, ${skipped} dup skipped` : '';
+      store.showCategoryNotice(`Merged ${srcName} → ${tgtName} (+${copied} ev${dupSuffix})`);
+      return { ok: true, result: res };
+    } catch (err) {
+      const msg =
+        typeof err.message === 'string' && err.message.startsWith('Route not found:')
+          ? `${err.message} (restart numberone-bridge service to load updated backend routes)`
+          : err.message;
+      store.showCategoryNotice(msg, true);
+      return { ok: false, message: msg };
+    }
+  },
+  onDeleteStream: async (repoId) => {
+    try {
+      const streamName = store.streamsById.get(repoId)?.name || repoId;
+      await sendCommand(`/api/v1/repos/${encodeURIComponent(repoId)}`, 'DELETE', {});
+      store.showCategoryNotice(`Deleted stream · ${streamName}`);
       return { ok: true };
     } catch (err) {
       const msg =
@@ -756,7 +794,12 @@ const transport = new SseTransport({
     const applied = store.applyStreamGrowth(payload);
     if (!applied) transport.reconnectFresh();
   },
-  onTopologyChanged: (payload) => store.applyTopologyChanged(payload),
+  onTopologyChanged: (payload) => {
+    store.applyTopologyChanged(payload);
+    if (payload?.type === 'repo.merged' && store.historyStatus.hydratedSinceMs !== null) {
+      transport.reconnectWithHistory(store.getHistoryQueryForCurrentRange());
+    }
+  },
   onHeartbeat: (payload) => store.applyHeartbeat(payload),
   onRuntimeStatus: (payload) => store.applyRuntimeStatus(payload),
   onIntegrityVerified: (report) => store.applyIntegrityReport(report),

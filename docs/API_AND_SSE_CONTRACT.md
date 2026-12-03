@@ -45,8 +45,8 @@ All `/api/v1/*` endpoints except `/api/v1/health*`, `/api/v1/auth/*` (and `/api/
 | `history.batch` | `{ batchIndex, events, sinceMs, untilMs }` | Chunked (non-blocking, RBAC-isolated) historical `IngestedStreamEventView[]` frames streamed after `snapshot` when `historyMode=window`. |
 | `history.complete` | `{ sinceMs, untilMs, deliveredCount, totalMatched, truncated, journalBounds, auditEvents }` | Signals completion of historical journal replay for the active time range, including window-matched audit entries and updated `journalBounds`. |
 | `stream.growth` | `{ bridgeSeq, bridgeEventId, bridgeHash, actorId, timestamp, repoId, repoName, tenantId, tenantName, groupId, groupName, ownerId, ownerDisplayName, streamEvent, metrics, activeAgent?, activeTaskStream? }` | Emitted in real time whenever a Number One event is ingested into an authorized stream, including structured `agent`, `taskStream`, and `enrichment` lineage when present. |
-| `topology.changed` | `{ bridgeSeq, bridgeEventId, bridgeHash, timestamp, type, actorId, tenantId?, groupId?, repoId?, ownerId?, payload, snapshot }` | Emitted on User/DeviceKey/Tenant/Category/Repo (`repo.moved` included)/RBAC mutations with an updated authorized snapshot. |
-| `resync` | Same as `snapshot` | Emitted when a slow consumer overflows its backpressure queue (on drain), when the connected principal's permissions change, or when a stream moves out of the principal's authorized category. |
+| `topology.changed` | `{ bridgeSeq, bridgeEventId, bridgeHash, timestamp, type, actorId, tenantId?, groupId?, repoId?, ownerId?, payload, snapshot }` | Emitted on User/DeviceKey/Tenant/Category (Group)/Repo (`repo.moved`, `repo.merged`, `repo.archived` included)/RBAC mutations with an updated authorized snapshot. |
+| `resync` | Same as `snapshot` | Emitted when a slow consumer overflows its backpressure queue (on drain), when the connected principal's permissions change, or when a stream moves or merges out of the principal's authorized scope/filter. |
 | `runtime.status` | `{ ts, bridgeSeq, bridgeHash, simulatorAvailable, simulatorRunning, activeClients, totalFramesSent, totalDroppedFrames, writeQueueDepth, eventLoopLagMs }` | Emitted immediately when runtime feed controls (such as demo simulator start/stop) change state. |
 | `integrity.verified` | `JournalIntegrityReport` | Emitted to the requesting principal and System Admins when cryptographic SHA-256 chain verification finishes. |
 | `heartbeat` | `{ ts, bridgeSeq, bridgeHash, activeClients, totalFramesSent, totalDroppedFrames, writeQueueDepth, simulatorRunning, eventLoopLagMs }` | Keep-alive telemetry emitted every `BRIDGE_SSE_HEARTBEAT_MS` (default `15000`, `5000` in `--demo`). |
@@ -54,7 +54,7 @@ All `/api/v1/*` endpoints except `/api/v1/health*`, `/api/v1/auth/*` (and `/api/
 ## REST Endpoints (`/api/v1`)
 
 ### Health, Probes, Metrics & Identity
-- `GET /api/v1/health` — Full service health, `viewer: "bridge-main-viewer"`, `platform`, `version`, `listenPort`, journal head, SSE stats, event-loop lag, feature flags (`localAuthEnabled`, `localNeedsSetup`, `googleOAuthEnabled`, `googleOAuthMode`, `googleClientId`) (`503` while draining).
+- `GET /api/v1/health` — Full service health, `viewer: "bridge-main-viewer"`, `platform`, `version`, `listenPort`, journal head, SSE stats, event-loop lag, `capabilities: { repoMove, repoMerge, repoDelete, categoryManagement, sseHistoryWindow, subtasks }`, feature flags (`localAuthEnabled`, `localNeedsSetup`, `googleOAuthEnabled`, `googleOAuthMode`, `googleClientId`) (`503` while draining).
 - `GET /api/v1/health/live` — Fast liveness probe (`200` alive, `503` draining).
 - `GET /api/v1/health/ready` — Readiness probe for ALB / ECS / Cloud Foundry / Kubernetes / HAProxy (`200` ready, `503` starting or draining).
 - `GET /api/v1/health/startup` — Startup probe (`200` ready, `503` booting).
@@ -91,19 +91,20 @@ All `/api/v1/*` endpoints except `/api/v1/health*`, `/api/v1/auth/*` (and `/api/
 - `DELETE /api/v1/groups/:groupId/members/:principalId`
 
 ### Repositories & Number One Streams (within a Category / Group)
-- `GET /api/v1/repos`
+- `GET /api/v1/repos?tenantId=&groupId=&ownerId=&includeArchived=false` — Lists active authorized streams by default (pass `includeArchived=true` to include deleted/merged streams).
 - `GET /api/v1/groups/:groupId/repos`
-- `POST /api/v1/groups/:groupId/repos` — `{ slug, name, description?, ownerId?, remoteUrl?, workspaceId?, defaultBranch?, tags? }`
+- `POST /api/v1/groups/:groupId/repos` — `{ slug, name, description?, ownerId?, remoteUrl?, workspaceId?, defaultBranch?, tags? }`; enforces `(groupId, slug)` uniqueness (`409 REPO_SLUG_EXISTS`) and active tenant-wide `workspaceId` uniqueness (`409 REPO_WORKSPACE_EXISTS`) to prevent duplicate streams.
 - `GET /api/v1/repos/:repoId`
 - `PATCH /api/v1/repos/:repoId`
-- `POST /api/v1/repos/:repoId/move` — `{ targetGroupId }` — Event-sourced same-tenant category reassignment (`repo.moved`); requires manage permission on the repo and register permission in `targetGroupId` (any repo/group/tenant owner may move a stream into their Tenant's persistent `Archived` category to hide it)
-- `DELETE /api/v1/repos/:repoId` — Archives repo (`repo.archived`)
+- `POST /api/v1/repos/:repoId/move` — `{ targetGroupId }` — Event-sourced same-tenant category reassignment (`repo.moved`); requires manage permission on the repo and register permission in `targetGroupId` (any repo/group/tenant owner may move a stream into their Tenant's persistent `Archived` category to hide it).
+- `POST /api/v1/repos/:repoId/merge` — `{ targetRepoId }` — Event-sourced same-tenant stream merge (`repo.merged`). Atomically copies all non-duplicate `stream.event.ingested` events from source to target preserving original timestamps, deduplicates by `sourceEventId`, merges tags and missing `workspaceId`/`remoteUrl` metadata onto target, and archives source (`mergedIntoRepoId = targetRepoId`). Requires `canManageRepo` on both source and target.
+- `DELETE /api/v1/repos/:repoId` — Event-sourced stream delete/archive (`repo.archived`), removing the stream from active views and aggregations while preserving immutable audit history.
 - `POST /api/v1/repos/:repoId/transfer-ownership` — `{ newOwnerId, previousOwnerRole?: "owner" | "reader" | "none" }`
 - `PUT /api/v1/repos/:repoId/members/:principalId` — `{ role: "owner" | "reader" }`
 - `DELETE /api/v1/repos/:repoId/members/:principalId`
 
 ### Stream Ingestion & Query
-- `POST /api/v1/repos/:repoId/streams/events` (`202 Accepted`)
+- `POST /api/v1/repos/:repoId/streams/events` (`202 Accepted`; returns `409 REPO_MERGED` or `409 REPO_ARCHIVED` when ingesting into an archived or merged stream so sync clients can re-resolve the active stream)
   Accepts either:
   - A canonical `@shadow-software-platform/numberone` v1 `StreamEvent` (preserving bounded `payload.agent`, `payload.taskStream`, `payload.enrichment`, `command`, `pid`, `exitCode`, `durationMs` for live subtask/subprocess lineage projection, as well as `chat.turn` prompt traces carrying `{ promptId, input, inference, output, model?, latencyMs? }` in `payload`)
   - A batch `{ events: StreamEvent[] }` (up to 500 per request; idempotent by `sourceEventId`)

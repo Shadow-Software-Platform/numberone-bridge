@@ -1998,6 +1998,54 @@ code, pre, .mono-stat {
   padding-left: 1.65rem;
 }
 
+.merge-stream-bar select {
+  max-width: 300px;
+}
+
+.inspector-merge-form {
+  display: flex;
+  align-items: center;
+  gap: 0.42rem;
+  flex-wrap: wrap;
+}
+.inspector-merge-form select {
+  flex: 1 1 200px;
+  min-width: 0;
+}
+
+.inspector-danger-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  flex-wrap: wrap;
+  padding-top: 0.42rem;
+  border-top: 1px dashed var(--border-subtle);
+}
+
+.inspector-delete-confirm {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  flex-wrap: wrap;
+  padding: 0.44rem 0.6rem;
+  border-radius: 4px;
+  background: color-mix(in srgb, var(--accent-coral-soft) 60%, var(--bg-surface-warm));
+  border: 1px solid color-mix(in srgb, var(--accent-coral) 38%, var(--border-subtle));
+}
+
+.btn-danger {
+  color: var(--accent-coral);
+  border-color: color-mix(in srgb, var(--accent-coral) 45%, transparent);
+  background: var(--accent-coral-soft);
+}
+.btn-danger:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--accent-coral) 24%, transparent);
+  color: var(--accent-coral);
+  border-color: color-mix(in srgb, var(--accent-coral) 62%, transparent);
+}
+
 .cat-inline-badge {
   display: inline-flex;
   align-items: center;
