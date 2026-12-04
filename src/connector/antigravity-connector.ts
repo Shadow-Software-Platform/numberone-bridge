@@ -3,11 +3,13 @@ import fsp from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { AsyncWriteQueue } from '../core/async-queue.js';
+import { sha256Hex } from '../core/hash.js';
 import { redactObjectDeep, redactSecrets } from '../core/redactor.js';
 import { NumberOneActor, NumberOneEventType } from '../core/types.js';
 import type { WorkspaceConnectorTarget } from './workspace-connector.js';
 
 export interface AntigravityLightweightEvent {
+  sourceEventId: string;
   type: NumberOneEventType;
   summary: string;
   actor: NumberOneActor;
@@ -486,12 +488,18 @@ export function parseAntigravityTranscriptLine(
     preview: truncateText(redactedText || summary, MAX_PREVIEW_LENGTH)
   });
 
+  const sessionId = sanitizeSessionId(meta.conversationId);
+  const sourceEventId = `ag-${sha256Hex(
+    `${sessionId}\0${meta.lineNumber}\0${eventType}\0${timestamp}\0${summary}`
+  ).slice(0, 32)}`;
+
   return {
+    sourceEventId,
     type: eventType,
     summary,
     actor,
     harness: 'antigravity',
-    sessionId: sanitizeSessionId(meta.conversationId),
+    sessionId,
     tags,
     affectedPaths,
     payload,

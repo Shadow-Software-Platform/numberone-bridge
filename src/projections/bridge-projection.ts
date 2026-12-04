@@ -611,6 +611,24 @@ export class BridgeProjection implements RbacReadState {
         break;
       }
 
+      case 'tenant.merged': {
+        const sourceTenantId = String(p.sourceTenantId ?? '');
+        const targetTenantId = String(p.targetTenantId ?? event.tenantId ?? '');
+        const source = this.tenants[sourceTenantId];
+        const target = this.tenants[targetTenantId];
+        if (source) {
+          source.status = 'archived';
+          if (targetTenantId) {
+            source.mergedIntoTenantId = targetTenantId;
+          }
+          source.updatedAt = event.timestamp;
+        }
+        if (target) {
+          target.updatedAt = event.timestamp;
+        }
+        break;
+      }
+
       case 'tenant.archived': {
         const tenantId = String(event.tenantId ?? p.tenantId ?? '');
         const t = this.tenants[tenantId];
@@ -1405,6 +1423,21 @@ export class BridgeProjection implements RbacReadState {
     };
   }
 
+  private isGroupEffectivelyActive(group?: GroupRecord | null): boolean {
+    if (!group || group.status !== 'active') return false;
+    const tenant = this.tenants[group.tenantId];
+    return Boolean(tenant && tenant.status === 'active');
+  }
+
+  private isRepoEffectivelyActive(repo?: RepoStreamRecord | null): boolean {
+    if (!repo || repo.status !== 'active') return false;
+    const tenant = this.tenants[repo.tenantId];
+    if (!tenant || tenant.status !== 'active') return false;
+    const group = this.groups[repo.groupId];
+    if (!group || group.status !== 'active') return false;
+    return true;
+  }
+
   /**
    * Builds the RBAC-filtered multi-dimensional aggregated view grouped by Tenant, Group, or Owner.
    */
@@ -1430,7 +1463,7 @@ export class BridgeProjection implements RbacReadState {
 
     const visibleStreams: RepoStreamSummaryView[] = [];
     for (const repo of Object.values(this.repos)) {
-      if (repo.status === 'archived') continue;
+      if (!this.isRepoEffectivelyActive(repo)) continue;
       if (options.tenantId && repo.tenantId !== options.tenantId) continue;
       if (options.groupId && repo.groupId !== options.groupId) continue;
       if (options.ownerId && repo.ownerId !== options.ownerId) continue;
@@ -1482,7 +1515,7 @@ export class BridgeProjection implements RbacReadState {
 
       for (const tenantId of tenantIds) {
         const tenant = this.tenants[tenantId];
-        if (!tenant) continue;
+        if (!tenant || tenant.status !== 'active') continue;
         const tenantStreams = visibleStreams.filter((s) => s.tenantId === tenantId);
 
         const groupIds = new Set<string>(tenantStreams.map((s) => s.groupId));
@@ -1501,13 +1534,13 @@ export class BridgeProjection implements RbacReadState {
         const subgroups = Array.from(groupIds)
           .map((gid) => {
             const g = this.groups[gid];
-            if (!g) return null;
+            if (!this.isGroupEffectivelyActive(g)) return null;
             const gStreams = tenantStreams.filter((s) => s.groupId === gid);
             return {
-              groupId: g.groupId,
-              name: g.name,
-              slug: g.slug,
-              members: { ...g.members },
+              groupId: g!.groupId,
+              name: g!.name,
+              slug: g!.slug,
+              members: { ...g!.members },
               rollup: computeRollup(gStreams, nowMs),
               streams: gStreams
             };
@@ -1532,7 +1565,7 @@ export class BridgeProjection implements RbacReadState {
       const groupIds = new Set<string>(seenGroups);
       if (!needle && !options.repoId && !options.ownerId) {
         for (const g of Object.values(this.groups)) {
-          if (g.status !== 'active') continue;
+          if (!this.isGroupEffectivelyActive(g)) continue;
           if (!includeArchived && isArchivedSystemGroup(g)) continue;
           if (options.tenantId && g.tenantId !== options.tenantId) continue;
           if (options.groupId && g.groupId !== options.groupId) continue;
@@ -1546,17 +1579,17 @@ export class BridgeProjection implements RbacReadState {
 
       for (const groupId of groupIds) {
         const g = this.groups[groupId];
-        if (!g) continue;
-        const tenant = this.tenants[g.tenantId];
+        if (!this.isGroupEffectivelyActive(g)) continue;
+        const tenant = this.tenants[g!.tenantId];
         const groupStreams = visibleStreams.filter((s) => s.groupId === groupId);
         buckets.push({
           key: groupId,
           groupBy: 'group',
-          label: g.name,
-          subtitle: `${tenant?.name ?? g.tenantId} / ${g.slug}`,
-          tenantId: g.tenantId,
-          groupId: g.groupId,
-          roles: { ...g.members },
+          label: g!.name,
+          subtitle: `${tenant?.name ?? g!.tenantId} / ${g!.slug}`,
+          tenantId: g!.tenantId,
+          groupId: g!.groupId,
+          roles: { ...g!.members },
           rollup: computeRollup(groupStreams, nowMs),
           streams: groupStreams
         });
@@ -1609,6 +1642,8 @@ export class BridgeProjection implements RbacReadState {
   }
 
   public findArchivedGroupForTenant(tenantId: string): GroupRecord | undefined {
+    const tenant = this.tenants[tenantId];
+    if (!tenant || tenant.status !== 'active') return undefined;
     return Object.values(this.groups).find(
       (g) => g.tenantId === tenantId && g.status === 'active' && isArchivedSystemGroup(g)
     );
@@ -1621,7 +1656,7 @@ export class BridgeProjection implements RbacReadState {
     const nowMs = Date.now();
     const out: RepoStreamSummaryView[] = [];
     for (const r of Object.values(this.repos)) {
-      if (r.status === 'archived') continue;
+      if (!this.isRepoEffectivelyActive(r)) continue;
       if (!isArchivedSystemGroup(this.groups[r.groupId])) continue;
       if (filters.tenantId && r.tenantId !== filters.tenantId) continue;
       if (filters.groupId && r.groupId !== filters.groupId) continue;
@@ -1683,15 +1718,23 @@ export class BridgeProjection implements RbacReadState {
       .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
   }
 
-  public listVisibleTenants(actor: AuthenticatedPrincipal): TenantRecord[] {
+  public listVisibleTenants(actor: AuthenticatedPrincipal, includeArchived = false): TenantRecord[] {
     return Object.values(this.tenants)
-      .filter((t) => canReadTenant(this, actor, t.tenantId))
+      .filter((t) => (includeArchived || t.status === 'active') && canReadTenant(this, actor, t.tenantId))
       .sort((a, b) => a.name.localeCompare(b.name));
   }
 
-  public listVisibleGroups(actor: AuthenticatedPrincipal, tenantId?: string): GroupRecord[] {
+  public listVisibleGroups(
+    actor: AuthenticatedPrincipal,
+    tenantId?: string,
+    includeArchived = false
+  ): GroupRecord[] {
     return Object.values(this.groups)
-      .filter((g) => (!tenantId || g.tenantId === tenantId) && canReadGroup(this, actor, g.groupId))
+      .filter((g) => {
+        if (tenantId && g.tenantId !== tenantId) return false;
+        if (!includeArchived && !this.isGroupEffectivelyActive(g)) return false;
+        return canReadGroup(this, actor, g.groupId);
+      })
       .sort((a, b) => a.name.localeCompare(b.name));
   }
 
@@ -1702,7 +1745,7 @@ export class BridgeProjection implements RbacReadState {
     const nowMs = Date.now();
     const out: RepoStreamSummaryView[] = [];
     for (const r of Object.values(this.repos)) {
-      if (!filters.includeArchived && r.status === 'archived') continue;
+      if (!filters.includeArchived && !this.isRepoEffectivelyActive(r)) continue;
       if (filters.tenantId && r.tenantId !== filters.tenantId) continue;
       if (filters.groupId && r.groupId !== filters.groupId) continue;
       if (filters.ownerId && r.ownerId !== filters.ownerId) continue;
@@ -1727,7 +1770,7 @@ export class BridgeProjection implements RbacReadState {
     let totalStreamEvents = 0;
 
     for (const r of Object.values(this.repos)) {
-      if (r.status === 'archived') continue;
+      if (!this.isRepoEffectivelyActive(r)) continue;
       if (filters.tenantId && r.tenantId !== filters.tenantId) continue;
       if (filters.groupId && r.groupId !== filters.groupId) continue;
       if (filters.ownerId && r.ownerId !== filters.ownerId) continue;

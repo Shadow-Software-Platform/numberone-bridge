@@ -293,6 +293,10 @@ export class SseHub {
       if (ev.type === 'stream.event.ingested' && ev.repoId) {
         const repo = this.projection.repos[ev.repoId];
         if (!repo || repo.status === 'archived') continue;
+        const parentTenant = this.projection.tenants[repo.tenantId];
+        const parentGroup = this.projection.groups[repo.groupId];
+        if (!parentTenant || parentTenant.status !== 'active') continue;
+        if (!parentGroup || parentGroup.status !== 'active') continue;
         if (client.filter.repoId && repo.repoId !== client.filter.repoId) continue;
         if (client.filter.groupId && repo.groupId !== client.filter.groupId) continue;
         if (client.filter.tenantId && repo.tenantId !== client.filter.tenantId) continue;
@@ -436,6 +440,25 @@ export class SseHub {
             client.filter.groupId === sourceGroupId &&
             client.filter.groupId !== targetGroupId));
       if ((!canReadTarget && canReadSource) || leavesFilterScope) {
+        this.sendSnapshotToClient(client, 'resync');
+        return;
+      }
+    }
+
+    // If a tenant was merged, ensure any client scoped to the source tenant or without access to target receives resync
+    if (event.type === 'tenant.merged') {
+      const sourceTenantId =
+        typeof event.payload.sourceTenantId === 'string' ? event.payload.sourceTenantId : '';
+      const targetTenantId =
+        typeof event.payload.targetTenantId === 'string'
+          ? event.payload.targetTenantId
+          : (event.tenantId ?? '');
+      const leavesFilterScope =
+        Boolean(sourceTenantId) &&
+        Boolean(client.filter.tenantId) &&
+        client.filter.tenantId === sourceTenantId &&
+        client.filter.tenantId !== targetTenantId;
+      if (leavesFilterScope || (sourceTenantId && !canReadBridgeEvent(this.projection, client.actor, event))) {
         this.sendSnapshotToClient(client, 'resync');
         return;
       }

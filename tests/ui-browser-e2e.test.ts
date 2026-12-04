@@ -1781,5 +1781,203 @@ describeBrowser('Real Headless Chromium Browser E2E — Category Maintenance, Mo
     }
     expect(tenant.tenantId).toBeTruthy();
   }, 45_000);
+
+  it('prevents duplicate System Admin selector options, cascade-hides deleted tenant streams with zero ghosts, and merges duplicate tenants live from Settings over SSE', async () => {
+    const { url, tenant: mainTenant, catA, repo: mainRepo } = await seedLiveBridge();
+    const hdr = { 'Content-Type': 'application/json', Authorization: 'Bearer e2e-admin-tok' };
+
+    // Explicitly register system:admin in principals so we verify #principal-select never renders it twice
+    await fetch(`${url}/api/v1/principals`, {
+      method: 'POST',
+      headers: hdr,
+      body: JSON.stringify({ principalId: 'system:admin', displayName: 'System Admin', kind: 'system', isAdmin: true })
+    });
+
+    // Create a duplicate tenant to merge + a throwaway tenant to delete (with active category + stream)
+    const dupTenant = (
+      (await (
+        await fetch(`${url}/api/v1/tenants`, {
+          method: 'POST',
+          headers: hdr,
+          body: JSON.stringify({ slug: 'shadow-duplicate', name: 'Shadow Duplicate', ownerId: 'user:raul' })
+        })
+      ).json()) as { tenant: { tenantId: string; name: string } }
+    ).tenant;
+    const dupCat = (
+      (await (
+        await fetch(`${url}/api/v1/tenants/${dupTenant.tenantId}/groups`, {
+          method: 'POST',
+          headers: hdr,
+          body: JSON.stringify({ slug: 'alpha-ops', name: 'Alpha Ops', ownerId: 'user:raul' })
+        })
+      ).json()) as { group: { groupId: string } }
+    ).group;
+    const dupExtraRepo = (
+      (await (
+        await fetch(`${url}/api/v1/groups/${dupCat.groupId}/repos`, {
+          method: 'POST',
+          headers: hdr,
+          body: JSON.stringify({
+            slug: 'merged-extra-stream',
+            name: 'Merged Extra Stream',
+            ownerId: 'user:raul',
+            workspaceId: 'ws-e2e-merged-extra'
+          })
+        })
+      ).json()) as { repo: { repoId: string } }
+    ).repo;
+
+    const throwawayTenant = (
+      (await (
+        await fetch(`${url}/api/v1/tenants`, {
+          method: 'POST',
+          headers: hdr,
+          body: JSON.stringify({ slug: 'ghost-check-org', name: 'Ghost Check Org', ownerId: 'user:raul' })
+        })
+      ).json()) as { tenant: { tenantId: string; name: string } }
+    ).tenant;
+    const throwawayCat = (
+      (await (
+        await fetch(`${url}/api/v1/tenants/${throwawayTenant.tenantId}/groups`, {
+          method: 'POST',
+          headers: hdr,
+          body: JSON.stringify({ slug: 'ghost-cat', name: 'Ghost Cat', ownerId: 'user:raul' })
+        })
+      ).json()) as { group: { groupId: string } }
+    ).group;
+    const throwawayRepo = (
+      (await (
+        await fetch(`${url}/api/v1/groups/${throwawayCat.groupId}/repos`, {
+          method: 'POST',
+          headers: hdr,
+          body: JSON.stringify({ slug: 'ghost-stream', name: 'Ghost Stream', ownerId: 'user:raul' })
+        })
+      ).json()) as { repo: { repoId: string } }
+    ).repo;
+
+    const nowIso = new Date().toISOString();
+    await fetch(`${url}/api/v1/repos/${dupExtraRepo.repoId}/streams/events`, {
+      method: 'POST',
+      headers: hdr,
+      body: JSON.stringify({
+        events: [
+          makeHashChainedEvent('0'.repeat(64), 1, {
+            id: 'e2e-dup-tenant-ev-1',
+            timestamp: nowIso,
+            type: 'git.commit',
+            summary: 'Commit from duplicate tenant'
+          })
+        ]
+      })
+    });
+    await fetch(`${url}/api/v1/repos/${throwawayRepo.repoId}/streams/events`, {
+      method: 'POST',
+      headers: hdr,
+      body: JSON.stringify({
+        events: [
+          makeHashChainedEvent('0'.repeat(64), 1, {
+            id: 'e2e-ghost-tenant-ev-1',
+            timestamp: nowIso,
+            type: 'git.commit',
+            summary: 'Commit inside throwaway tenant'
+          })
+        ]
+      })
+    });
+
+    const browser = await MinimalCdpClient.launch(url);
+    await browser.waitForCondition(
+      `document.querySelector('.stream-entry[data-repo-id="${mainRepo.repoId}"]') !== null && document.querySelector('.stream-entry[data-repo-id="${dupExtraRepo.repoId}"]') !== null && document.querySelector('.stream-entry[data-repo-id="${throwawayRepo.repoId}"]') !== null`,
+      10_000,
+      'all three tenant streams hydrated over SSE'
+    );
+
+    // 1. Assert #principal-select has exactly ONE system:admin option (zero duplicate System Admin)
+    const sysAdminOptCount = await browser.eval<number>(
+      `document.querySelectorAll('#principal-select option[value="system:admin"]').length`
+    );
+    expect(sysAdminOptCount).toBe(1);
+
+    // 2. Open Settings -> Tenants and delete throwawayTenant -> verify zero ghost tenant, category, or stream!
+    await browser.eval(`document.getElementById('settings-btn').click()`);
+    await browser.waitForCondition(`document.getElementById('settings-dialog')?.open === true`, 5000, 'settings opened');
+    await browser.eval(`document.getElementById('settings-tab-tenants').click()`);
+    await browser.waitForCondition(
+      `document.querySelector('#settings-tenants-list .settings-row[data-tenant-id="${throwawayTenant.tenantId}"]') !== null`,
+      5000,
+      'tenants tab rendered'
+    );
+
+    await browser.eval(
+      `document.querySelector('#settings-tenants-list .settings-row[data-tenant-id="${throwawayTenant.tenantId}"] [data-delete-btn]').click()`
+    );
+    await browser.waitForCondition(
+      `document.querySelector('#settings-tenants-list .settings-row[data-tenant-id="${throwawayTenant.tenantId}"]') === null && document.querySelector('.stream-entry[data-repo-id="${throwawayRepo.repoId}"]') === null && document.querySelector('.tenant-sector[data-bucket-key="${throwawayTenant.tenantId}"]') === null`,
+      8000,
+      'throwaway tenant, category, and stream vanished cleanly over SSE with zero ghosts'
+    );
+
+    // Verify throwaway tenant's categories also vanished from Settings -> Categories tab
+    await browser.eval(`document.getElementById('settings-tab-categories').click()`);
+    await browser.waitForCondition(
+      `document.getElementById('settings-categories-list') !== null`,
+      5000,
+      'categories tab rendered'
+    );
+    const ghostCatStillVisible = await browser.eval<boolean>(
+      `document.querySelector('#settings-categories-list .settings-row[data-group-id="${throwawayCat.groupId}"]') !== null`
+    );
+    expect(ghostCatStillVisible).toBe(false);
+
+    // 3. Switch back to Settings -> Tenants and merge dupTenant into mainTenant live over SSE!
+    await browser.eval(`document.getElementById('settings-tab-tenants').click()`);
+    await browser.waitForCondition(
+      `document.querySelector('#settings-tenants-list .settings-row[data-tenant-id="${dupTenant.tenantId}"] [data-merge-tenant-btn]') !== null`,
+      5000,
+      'merge button visible for duplicate tenant'
+    );
+    await browser.eval(
+      `document.querySelector('#settings-tenants-list .settings-row[data-tenant-id="${dupTenant.tenantId}"] [data-merge-tenant-btn]').click()`
+    );
+    await browser.waitForCondition(
+      `document.querySelector('form[data-merge-tenant="${dupTenant.tenantId}"] select[name="targetTenantId"]') !== null`,
+      5000,
+      'tenant merge form opened'
+    );
+    await browser.eval(`(() => {
+      const f = document.querySelector('form[data-merge-tenant="${dupTenant.tenantId}"]');
+      f.querySelector('select[name="targetTenantId"]').value = '${mainTenant.tenantId}';
+      f.querySelector('button[type="submit"]').click();
+    })()`);
+
+    await browser.waitForCondition(
+      `document.querySelector('#settings-tenants-list .settings-row[data-tenant-id="${dupTenant.tenantId}"]') === null && document.querySelectorAll('#settings-tenants-list .settings-row').length === 1`,
+      8000,
+      'duplicate tenant merged and removed from Settings -> Tenants live over SSE'
+    );
+
+    // Close Settings and verify Merged Extra Stream now lives inside mainTenant's Alpha Ops band!
+    await browser.eval(`document.getElementById('settings-close-btn').click()`);
+    await browser.waitForCondition(
+      `document.querySelector('.tenant-sector[data-bucket-key="${dupTenant.tenantId}"]') === null && Array.from(document.querySelectorAll('.group-band[data-group-id="${catA.groupId}"] .stream-entry')).some(el => el.textContent.includes('Merged Extra Stream'))`,
+      8000,
+      'migrated stream rendered inside mainTenant Alpha Ops band and duplicate tenant sector removed'
+    );
+
+    // Zero errors & zero REST read-polling
+    expect(browser.consoleErrors).toEqual([]);
+    expect(browser.pageErrors).toEqual([]);
+    const failedHttp = browser.networkRequests.filter(
+      (r) => typeof r.status === 'number' && r.status >= 400 && !r.url.endsWith('/favicon.ico')
+    );
+    expect(failedHttp).toEqual([]);
+    const forbiddenReads = browser.networkRequests.filter(
+      (r) =>
+        r.method === 'GET' &&
+        /\/api\/v1\/(aggregations|repos|events|tenants|groups|principals)/.test(r.url)
+    );
+    expect(forbiddenReads).toEqual([]);
+  }, 45_000);
 });
+
 

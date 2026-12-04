@@ -224,6 +224,7 @@ export const BRIDGE_EVENT_TYPES = [
   'device.key.revoked',
   'tenant.created',
   'tenant.updated',
+  'tenant.merged',
   'tenant.archived',
   'tenant.role.granted',
   'tenant.role.revoked',
@@ -595,6 +596,7 @@ export interface TenantRecord {
   description: string;
   ownerId: string;
   status: EntityStatus;
+  mergedIntoTenantId?: string;
   members: Record<string, TenantRole>;
   createdAt: string;
   updatedAt: string;
