@@ -80,30 +80,45 @@ n1-bridge service print-cf        # Cloud Foundry manifest.yml
 n1-bridge service status --url http://127.0.0.1:8080
 ```
 
-### Connect a Live Local `@shadow-software-platform/numberone` Workspace
+### Sign In Once from the CLI (Survives Every `n1` & `n1-bridge` Update — Zero Manual Tokens!)
 
-Stream events non-blockingly from any folder initialized with `n1 attach .`:
+Instead of copying and pasting Bearer tokens across updates or shells, sign in **once per machine** using your browser session (**Google OAuth**, **1-Click Device Security Key**, or **Local Email + Password**) or a downloaded Portable Device Key file (`.n1b-device-key.json`):
 
 ```bash
-node dist/cli.js connect \
+# Interactive browser approval (opens ?cliAuth=XXXX-XXXX; works with Google, Device Key, or Local Auth):
+n1-bridge login --bridge-url http://127.0.0.1:8080
+# Or from @shadow-software-platform/numberone:
+n1 bridge login --bridge-url http://127.0.0.1:8080 --allow-private-hosts
+
+# Headless / SSH sign-in with a Portable Device Security Key file (no browser required):
+n1-bridge login --bridge-url http://127.0.0.1:8080 --key-file ~/my-device.n1b-device-key.json
+
+# Verify active login or sign out (revokes CLI token on Bridge):
+n1-bridge whoami
+n1-bridge logout
+```
+
+Credentials are saved atomically to **`~/.numberone/credentials.json`** (mode `0600`, outside the npm package directory) and are automatically picked up by `n1 bridge push`, `n1 bridge verify-flow`, `n1-bridge connect`, `n1-bridge connect-antigravity`, `bridge-main-viewer`, and the Linux/Windows Antigravity watcher installers without needing `--token`.
+
+### Connect a Live Local `@shadow-software-platform/numberone` Workspace
+
+Stream events non-blockingly from any folder initialized with `n1 attach .` (automatically uses `~/.numberone/credentials.json` when `--token` is omitted):
+
+```bash
+n1-bridge connect \
   --workspace /path/to/my-project \
-  --bridge-url http://127.0.0.1:8080 \
-  --repo-id rep_01... \
-  --token n1b_...
+  --repo-id rep_01...
 ```
 
 ### Stream Local Antigravity Chats (`transcript.jsonl`) Automatically
 
-Tail `~/.gemini/antigravity/brain` and `~/.gemini/jetski/brain` non-blockingly with secret redaction and persistent byte-offset checkpoints:
+Tail `~/.gemini/antigravity/brain` and `~/.gemini/jetski/brain` non-blockingly with secret redaction and persistent byte-offset checkpoints (automatically uses `~/.numberone/credentials.json` when `--token` / `BRIDGE_TOKEN` is omitted):
 
 ```bash
-n1-bridge connect-antigravity \
-  --bridge-url http://127.0.0.1:8080 \
-  --repo-id rep_01... \
-  --token n1b_...
+n1-bridge connect-antigravity --repo-id rep_01...
 
-# Or install as a background Linux systemd --user service:
-./deploy/linux/install-antigravity-watcher.sh
+# Or install as a background Linux systemd --user service (auto-reads ~/.numberone/credentials.json):
+BRIDGE_REPO_ID=rep_01... ./deploy/linux/install-antigravity-watcher.sh
 ```
 
 ### Verify Cryptographic Integrity or Rebuild Projections

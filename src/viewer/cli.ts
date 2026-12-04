@@ -4,6 +4,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { AggregationGroupBy } from '../core/types.js';
 import { BridgeEngine } from '../engine/bridge-engine.js';
+import { resolveSavedBridgeCredential } from '../runtime/cli-credentials.js';
 import { DEFAULT_BRIDGE_PORT, VIEWER_PRODUCT_NAME } from '../runtime/config.js';
 import { BridgeHttpServer } from '../server/http-server.js';
 import { BridgeStreamSimulator } from '../simulator/stream-simulator.js';
@@ -134,12 +135,14 @@ export async function runBridgeMainViewer(argv: string[]): Promise<void> {
     return;
   }
 
-  const targetUrl = strFlag(
-    flags,
-    'url',
-    process.env.BRIDGE_URL ?? `http://127.0.0.1:${process.env.BRIDGE_PORT ?? DEFAULT_BRIDGE_PORT}`
-  )!;
-  const token = strFlag(flags, 'token', process.env.BRIDGE_TOKEN);
+  const resolvedCred = await resolveSavedBridgeCredential({
+    bridgeUrl: strFlag(flags, 'url'),
+    token: strFlag(flags, 'token'),
+    profileDir: strFlag(flags, 'profile-dir'),
+    defaultBridgeUrlFallback: `http://127.0.0.1:${process.env.BRIDGE_PORT ?? DEFAULT_BRIDGE_PORT}`
+  });
+  const targetUrl = resolvedCred.bridgeUrl;
+  const token = resolvedCred.token;
   const principal = strFlag(flags, 'principal', process.env.BRIDGE_PRINCIPAL ?? 'system:admin');
   const groupByInitial = parseGroupBy(strFlag(flags, 'group-by', 'tenant'));
   const tenantId = strFlag(flags, 'tenant');

@@ -2725,3 +2725,37 @@ code, pre, .mono-stat {
   .settings-row { flex-direction: column; align-items: stretch; }
   .settings-row-actions { justify-content: flex-end; }
 }
+
+.cli-auth-code-box {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 0.25rem;
+  padding: 0.85rem 1rem;
+  border-radius: 8px;
+  border: 1px solid color-mix(in srgb, var(--accent-cyan) 42%, var(--border-subtle));
+  background: color-mix(in srgb, var(--accent-cyan) 8%, var(--bg-surface));
+  text-align: center;
+}
+.cli-auth-code-val {
+  font-size: 1.55rem;
+  font-weight: 700;
+  letter-spacing: 0.16em;
+  color: var(--text-primary);
+}
+.cli-auth-meta-grid {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  gap: 0.3rem 0.75rem;
+  font-size: 0.74rem;
+  color: var(--text-secondary);
+}
+.cli-auth-meta-grid dt {
+  color: var(--text-muted);
+}
+.cli-auth-meta-grid dd {
+  margin: 0;
+  color: var(--text-primary);
+  overflow-wrap: anywhere;
+}
+

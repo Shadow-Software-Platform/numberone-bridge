@@ -6,6 +6,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Added
+- **One-Time Browser & Headless CLI Login (`src/server/cli-auth.ts`, `src/runtime/cli-credentials.ts`, `ui/`)**:
+  - Added rate-limited, single-use CLI device-code authorization endpoints (`POST /api/v1/auth/cli/start`, `/poll`, `GET /api/v1/auth/cli/pending/:userCode`, `POST /api/v1/auth/cli/approve`, `/deny`) plus browser approval modal (`/?cliAuth=XXXX-XXXX`) working seamlessly with **Google OAuth**, **1-Click Device Security Keys**, and **Local Email + Password** sessions.
+  - Added headless CLI credential exchange (`POST /api/v1/auth/cli/exchange`) accepting Portable Device Security Keys (`.n1b-device-key.json`) or Local Email + Password, plus event-sourced token listing/revocation (`GET /api/v1/tokens`, `DELETE /api/v1/tokens/:tokenId`).
+  - Added async-only shared `~/.numberone/credentials.json` (`0o600`) storage and `n1-bridge login`, `n1-bridge whoami`, and `n1-bridge logout` commands; `n1-bridge connect`, `connect-antigravity`, `bridge-main-viewer`, and the Linux/Windows Antigravity watcher installers automatically load saved credentials without manual `--token` flags.
+
 ## [0.2.0] - 2026-12-03
 
 ### Added

@@ -1718,6 +1718,15 @@ export class BridgeProjection implements RbacReadState {
       .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
   }
 
+  public listVisibleTokens(
+    actor: AuthenticatedPrincipal
+  ): Array<Omit<ApiTokenRecord, 'tokenHash'>> {
+    return Object.values(this.tokens)
+      .filter((tok) => tok.active && (actor.isSystemAdmin || tok.principalId === actor.principalId))
+      .map(({ tokenHash: _redacted, ...rest }) => rest)
+      .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+  }
+
   public listVisibleTenants(actor: AuthenticatedPrincipal, includeArchived = false): TenantRecord[] {
     return Object.values(this.tenants)
       .filter((t) => (includeArchived || t.status === 'active') && canReadTenant(this, actor, t.tenantId))

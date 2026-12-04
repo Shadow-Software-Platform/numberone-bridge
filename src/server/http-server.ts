@@ -30,6 +30,7 @@ import {
   resolveAuthConfig,
   tryAuthenticateRequest
 } from './auth.js';
+import { CliAuthManager } from './cli-auth.js';
 import type { VerifiedLocalIdentity } from './local-auth.js';
 import { assertCookieCsrfSafe } from './google-oauth.js';
 
@@ -52,6 +53,7 @@ export interface BridgeHttpServerOptions {
   host?: string;
   port?: number;
   auth?: AuthConfig;
+  cliAuth?: CliAuthManager | { ttlSeconds?: number; pollIntervalMs?: number };
   serveUi?: boolean;
   uiDir?: string;
   corsOrigin?: string;
@@ -160,6 +162,7 @@ export class BridgeHttpServer {
   private readonly host: string;
   private readonly port: number;
   private readonly auth: ResolvedAuthConfig;
+  private readonly cliAuth: CliAuthManager;
   private readonly serveUi: boolean;
   private readonly uiDir: string;
   private readonly corsOrigin?: string;
@@ -184,6 +187,10 @@ export class BridgeHttpServer {
     this.host = options.host ?? '127.0.0.1';
     this.port = options.port ?? DEFAULT_BRIDGE_PORT;
     this.auth = resolveAuthConfig(options.auth);
+    this.cliAuth =
+      options.cliAuth instanceof CliAuthManager
+        ? options.cliAuth
+        : new CliAuthManager(options.cliAuth);
     this.serveUi = options.serveUi ?? true;
     this.uiDir = path.resolve(options.uiDir ?? DEFAULT_UI_DIR);
     this.corsOrigin = options.corsOrigin;
@@ -640,6 +647,12 @@ export class BridgeHttpServer {
             nonceUrl: oauthEnabled ? `${this.basePath}/api/v1/auth/google/nonce` : null,
             idTokenUrl: oauthEnabled ? `${this.basePath}/api/v1/auth/google/id-token` : null,
             logoutUrl: `${this.basePath}/api/v1/auth/logout`
+          },
+          cliAuth: {
+            enabled: true,
+            startUrl: `${this.basePath}/api/v1/auth/cli/start`,
+            pollUrl: `${this.basePath}/api/v1/auth/cli/poll`,
+            exchangeUrl: `${this.basePath}/api/v1/auth/cli/exchange`
           },
           bearerToken: true,
           devHeaderAuth: Boolean(this.auth.allowDevHeaderAuth)
@@ -1127,6 +1140,149 @@ export class BridgeHttpServer {
       return;
     }
 
+    // ---- CLI Device-Code Login & Headless Credential Exchange (No Static Tokens Required) ----
+    if (method === 'POST' && pathname === '/api/v1/auth/cli/start') {
+      const body = (await readJsonBody(req, this.maxBodyBytes)) as {
+        client?: unknown;
+        deviceName?: unknown;
+        hostname?: unknown;
+        label?: unknown;
+      };
+      const remoteIp = req.socket.remoteAddress ?? 'unknown';
+      const started = this.cliAuth.startRequest({
+        client: typeof body.client === 'string' ? body.client : undefined,
+        deviceName: typeof body.deviceName === 'string' ? body.deviceName : undefined,
+        hostname: typeof body.hostname === 'string' ? body.hostname : undefined,
+        label: typeof body.label === 'string' ? body.label : undefined,
+        origin: requestOrigin,
+        basePath: this.basePath,
+        rateKey: remoteIp
+      });
+      res.setHeader('Cache-Control', 'no-store');
+      sendJson(res, 201, started);
+      return;
+    }
+
+    if (method === 'POST' && pathname === '/api/v1/auth/cli/poll') {
+      const body = (await readJsonBody(req, this.maxBodyBytes)) as {
+        requestId?: unknown;
+        pollSecret?: unknown;
+      };
+      const remoteIp = req.socket.remoteAddress ?? 'unknown';
+      const polled = this.cliAuth.pollRequest({
+        requestId: typeof body.requestId === 'string' ? body.requestId : '',
+        pollSecret: typeof body.pollSecret === 'string' ? body.pollSecret : '',
+        rateKey: remoteIp
+      });
+      res.setHeader('Cache-Control', 'no-store');
+      if (polled.status === 'pending') {
+        sendJson(res, 202, polled);
+        return;
+      }
+      if (polled.status === 'approved') {
+        sendJson(res, 200, polled);
+        return;
+      }
+      if (polled.status === 'denied') {
+        sendJson(res, 403, {
+          status: 'denied',
+          userCode: polled.userCode,
+          error: { code: 'CLI_AUTH_DENIED', message: 'CLI login request was denied by the user.' }
+        });
+        return;
+      }
+      sendJson(res, 410, {
+        status: polled.status,
+        userCode: polled.userCode,
+        error: {
+          code: polled.status === 'consumed' ? 'CLI_AUTH_CONSUMED' : 'CLI_AUTH_EXPIRED',
+          message:
+            polled.status === 'consumed'
+              ? 'CLI login credential has already been delivered.'
+              : 'CLI login request expired. Start login again.'
+        }
+      });
+      return;
+    }
+
+    if (method === 'POST' && pathname === '/api/v1/auth/cli/exchange') {
+      const local = this.auth.localProvider;
+      if (!local) {
+        throw new BridgeError(
+          404,
+          'LOCAL_AUTH_DISABLED',
+          'Local / Device Key CLI exchange is disabled on this Bridge instance.'
+        );
+      }
+      const body = (await readJsonBody(req, this.maxBodyBytes)) as {
+        deviceKey?: unknown;
+        email?: unknown;
+        password?: unknown;
+        label?: unknown;
+      };
+      const remoteIp = req.socket.remoteAddress ?? 'unknown';
+      const ipRateKey = `cli-exchange:ip:${remoteIp}`;
+      local.checkRateLimit(ipRateKey);
+
+      const requestedLabel =
+        typeof body.label === 'string' && body.label.trim().length > 0
+          ? body.label.trim().slice(0, 80)
+          : 'n1-cli';
+
+      let verifiedIdentity: VerifiedLocalIdentity | null = null;
+      let exchangeAuthMethod: 'device_key' | 'local_password' = 'device_key';
+
+      if (typeof body.deviceKey === 'string' && body.deviceKey.trim().length > 0) {
+        const hit = local.lookupVerifiedDeviceRecord(body.deviceKey, this.engine.projection);
+        if (!hit) {
+          local.recordFailure(ipRateKey);
+          throw new BridgeError(
+            401,
+            'DEVICE_KEY_INVALID',
+            'Device security key is invalid or has been revoked.'
+          );
+        }
+        verifiedIdentity = hit.identity;
+        exchangeAuthMethod = 'device_key';
+      } else {
+        const email = typeof body.email === 'string' ? body.email.trim().toLowerCase() : '';
+        const password = typeof body.password === 'string' ? body.password : '';
+        const emailRateKey = email ? `cli-exchange:email:${email}` : '';
+        if (emailRateKey) local.checkRateLimit(emailRateKey);
+        const user = await local.lookupVerifiedEmailAccount(email, password, this.engine.projection);
+        if (!user) {
+          local.recordFailure(ipRateKey);
+          if (emailRateKey) local.recordFailure(emailRateKey);
+          throw new BridgeError(401, 'INVALID_CREDENTIALS', 'Invalid email or password.');
+        }
+        if (emailRateKey) local.clearFailures(emailRateKey);
+        verifiedIdentity = user;
+        exchangeAuthMethod = 'local_password';
+      }
+
+      local.clearFailures(ipRateKey);
+      const exchangeActor = {
+        principalId: verifiedIdentity.principalId,
+        displayName: verifiedIdentity.displayName,
+        ...(verifiedIdentity.email ? { email: verifiedIdentity.email } : {}),
+        isSystemAdmin: local.isAdminPrincipal(verifiedIdentity),
+        authMethod: exchangeAuthMethod
+      };
+      const issued = await this.engine.issueApiToken(exchangeActor, {
+        principalId: exchangeActor.principalId,
+        label: requestedLabel
+      });
+      res.setHeader('Cache-Control', 'no-store');
+      sendJson(res, 201, {
+        token: issued.rawToken,
+        tokenId: issued.tokenId,
+        prefix: issued.prefix,
+        label: requestedLabel,
+        actor: exchangeActor
+      });
+      return;
+    }
+
     if (method === 'GET' && pathname === '/api/v1/metrics') {
       if (!this.metricsPublic) {
         authenticateRequest(req, url, this.engine.projection, this.auth);
@@ -1262,6 +1418,87 @@ export class BridgeHttpServer {
       return;
     }
 
+    // ---- Authenticated CLI Login Approval & Denial ----
+    if (
+      segments[2] === 'auth' &&
+      segments[3] === 'cli' &&
+      segments[4] === 'pending' &&
+      segments.length === 6 &&
+      method === 'GET'
+    ) {
+      const userCode = decodeSegment(segments[5]!);
+      const pending = this.cliAuth.getPendingSummary(userCode);
+      sendJson(res, 200, { pending, actor });
+      return;
+    }
+
+    if (method === 'POST' && pathname === '/api/v1/auth/cli/approve') {
+      const body = (await readJsonBody(req, this.maxBodyBytes)) as {
+        userCode?: unknown;
+        label?: unknown;
+      };
+      const rawCode = typeof body.userCode === 'string' ? body.userCode : '';
+      const pending = this.cliAuth.requirePendingForDecision(rawCode);
+      const effectiveLabel =
+        typeof body.label === 'string' && body.label.trim().length > 0
+          ? body.label.trim().slice(0, 80)
+          : pending.label;
+
+      if (
+        actor.isSystemAdmin &&
+        actor.principalId !== 'system:admin' &&
+        this.engine.projection.principals[actor.principalId]?.isAdmin !== true
+      ) {
+        await this.engine.registerPrincipal(actor, {
+          principalId: actor.principalId,
+          displayName: actor.displayName,
+          kind: 'human',
+          ...(actor.email ? { email: actor.email } : {}),
+          isAdmin: true
+        });
+      }
+
+      const issued = await this.engine.issueApiToken(actor, {
+        principalId: actor.principalId,
+        label: effectiveLabel
+      });
+      const updated = this.cliAuth.approveRequest(pending.userCode, {
+        rawToken: issued.rawToken,
+        tokenId: issued.tokenId,
+        prefix: issued.prefix,
+        label: effectiveLabel,
+        actor: {
+          principalId: actor.principalId,
+          displayName: actor.displayName,
+          ...(actor.email ? { email: actor.email } : {}),
+          isSystemAdmin: actor.isSystemAdmin,
+          authMethod: actor.authMethod
+        }
+      });
+      sendJson(res, 200, {
+        ok: true,
+        status: updated.status,
+        userCode: updated.userCode,
+        tokenId: issued.tokenId,
+        prefix: issued.prefix,
+        label: effectiveLabel,
+        actor
+      });
+      return;
+    }
+
+    if (method === 'POST' && pathname === '/api/v1/auth/cli/deny') {
+      const body = (await readJsonBody(req, this.maxBodyBytes)) as { userCode?: unknown };
+      const rawCode = typeof body.userCode === 'string' ? body.userCode : '';
+      const denied = this.cliAuth.denyRequest(rawCode);
+      sendJson(res, 200, {
+        ok: true,
+        status: denied.status,
+        userCode: denied.userCode
+      });
+      return;
+    }
+
     if (method === 'GET' && pathname === '/api/v1/principals') {
       const all = this.engine.projection.listActiveSanitizedPrincipals();
       const visible =
@@ -1294,10 +1531,25 @@ export class BridgeHttpServer {
       }
     }
 
-    if (method === 'POST' && pathname === '/api/v1/tokens') {
-      const body = await readJsonBody(req, this.maxBodyBytes);
-      const result = await this.engine.issueApiToken(actor, body);
-      sendJson(res, 201, result);
+    if (pathname === '/api/v1/tokens') {
+      if (method === 'GET') {
+        sendJson(res, 200, {
+          tokens: this.engine.projection.listVisibleTokens(actor)
+        });
+        return;
+      }
+      if (method === 'POST') {
+        const body = await readJsonBody(req, this.maxBodyBytes);
+        const result = await this.engine.issueApiToken(actor, body);
+        sendJson(res, 201, result);
+        return;
+      }
+    }
+
+    if (segments[2] === 'tokens' && segments.length === 4 && method === 'DELETE') {
+      const tokenId = decodeSegment(segments[3]!);
+      const result = await this.engine.revokeApiToken(actor, tokenId);
+      sendJson(res, 200, result);
       return;
     }
 

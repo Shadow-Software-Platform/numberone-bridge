@@ -76,9 +76,42 @@ FINAL_REPO_ID="${OVERRIDE_REPO_ID:-${BRIDGE_REPO_ID:-${REPO_ANTIGRAVITY_CHATS_ID
 FINAL_PRINCIPAL="${OVERRIDE_PRINCIPAL:-${BRIDGE_PRINCIPAL:-user:${USER}}}"
 FINAL_FROM_END="${OVERRIDE_FROM_END:-${ANTIGRAVITY_FROM_END:-false}}"
 
+# Auto-discover saved credentials from ~/.numberone/credentials.json (created by `n1 bridge login` / `n1-bridge login`)
+CREDS_FILE="${N1_PROFILE_DIR:-$HOME/.numberone}/credentials.json"
+if [[ ( -z "${FINAL_URL}" || -z "${FINAL_TOKEN}" ) && -f "${CREDS_FILE}" && ! -L "${CREDS_FILE}" ]]; then
+  RESOLVED_PAIR="$("${NODE_BIN}" -e "
+    const fs = require('node:fs');
+    const file = process.argv[1];
+    const wantUrl = (process.argv[2] || '').trim();
+    try {
+      const data = JSON.parse(fs.readFileSync(file, 'utf8'));
+      const bridges = data && typeof data.bridges === 'object' && data.bridges ? data.bridges : {};
+      const norm = (u) => {
+        try {
+          const p = new URL(u);
+          let pn = p.pathname;
+          while (pn.endsWith('/')) pn = pn.slice(0, -1);
+          return p.origin + pn;
+        } catch { return ''; }
+      };
+      const key = wantUrl ? norm(wantUrl) : (data.defaultBridgeUrl ? norm(data.defaultBridgeUrl) : Object.keys(bridges)[0] || '');
+      const entry = key ? bridges[key] : null;
+      if (entry && entry.token) {
+        process.stdout.write((wantUrl || entry.bridgeUrl || key) + '\t' + entry.token);
+      }
+    } catch {}
+  " "${CREDS_FILE}" "${FINAL_URL}" 2>/dev/null || true)"
+  if [[ -n "${RESOLVED_PAIR}" ]]; then
+    IFS=$'\t' read -r CREDS_URL CREDS_TOKEN <<< "${RESOLVED_PAIR}"
+    FINAL_URL="${FINAL_URL:-${CREDS_URL}}"
+    FINAL_TOKEN="${FINAL_TOKEN:-${CREDS_TOKEN}}"
+    echo "[n1-bridge] Loaded saved Bridge credentials from ${CREDS_FILE} (no manual token needed)."
+  fi
+fi
+
 if [[ -z "${FINAL_URL}" || -z "${FINAL_TOKEN}" || -z "${FINAL_REPO_ID}" ]]; then
   echo "Error: BRIDGE_URL, BRIDGE_TOKEN, and BRIDGE_REPO_ID (or REPO_ANTIGRAVITY_CHATS_ID) are required." >&2
-  echo "Either create ${TENANT_ENV_FILE} first or run:" >&2
+  echo "Run 'n1 bridge login --bridge-url http://<host>:8080' once to save credentials automatically, or pass:" >&2
   echo "  BRIDGE_URL=http://192.168.1.171:8080 BRIDGE_TOKEN=n1b_... BRIDGE_REPO_ID=rep_... $0" >&2
   exit 1
 fi

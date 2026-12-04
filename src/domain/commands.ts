@@ -709,6 +709,30 @@ export function planPrincipalGrant(
   return { events, tokenId, rawToken: issuedValue, prefix };
 }
 
+export function planRevokeApiToken(
+  projection: BridgeProjection,
+  actor: AuthenticatedPrincipal,
+  tokenId: string
+): AppendBridgeEventInput[] {
+  const existing = projection.tokens[tokenId];
+  if (!existing || !existing.active) {
+    throw new BridgeError(404, 'TOKEN_NOT_FOUND', `API token "${tokenId}" not found.`);
+  }
+  if (!actor.isSystemAdmin && existing.principalId !== actor.principalId) {
+    throw new BridgeError(403, 'FORBIDDEN', 'Only the token owner or a System Admin may revoke this API token.');
+  }
+  return [
+    {
+      type: 'principal.token.revoked',
+      actorId: actor.principalId,
+      payload: {
+        tokenId,
+        principalId: existing.principalId
+      }
+    }
+  ];
+}
+
 export function planCreateTenant(
   projection: BridgeProjection,
   actor: AuthenticatedPrincipal,

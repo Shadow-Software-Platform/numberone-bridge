@@ -802,10 +802,106 @@ const store = new BridgeStreamStore((dirty, s) => {
 });
 
 let karenCanvas = null;
+let pendingCliAuthCode = null;
+let cliAuthPromptedSignIn = false;
+let cliAuthDialogShownForCode = null;
+let openAuthDialogRef = null;
+
+function normalizeCliAuthCodeParam(raw) {
+  if (typeof raw !== 'string') return null;
+  const compact = raw.trim().toUpperCase().replace(/[\s-]+/g, '');
+  if (!/^[A-HJ-NP-Z2-9]{8}$/.test(compact)) return null;
+  return `${compact.slice(0, 4)}-${compact.slice(4)}`;
+}
+
+function clearCliAuthFromUrl() {
+  try {
+    const curUrl = new URL(window.location.href);
+    if (!curUrl.searchParams.has('cliAuth')) return;
+    curUrl.searchParams.delete('cliAuth');
+    const cleaned = `${curUrl.pathname}${curUrl.searchParams.toString() ? `?${curUrl.searchParams.toString()}` : ''}${curUrl.hash}`;
+    window.history.replaceState({}, '', cleaned);
+  } catch {
+    // Ignore URL update errors
+  }
+}
+
+function showCliAuthFeedback(message, isError = false) {
+  const el = $('cli-auth-feedback');
+  if (!el) return;
+  if (!message) {
+    el.hidden = true;
+    return;
+  }
+  el.hidden = false;
+  el.className = `cmd-feedback ${isError ? 'err' : 'ok'}`;
+  el.textContent = message;
+}
+
+async function openCliAuthApprovalDialog(userCode) {
+  const dlg = $('cli-auth-dialog');
+  if (!dlg) return;
+  const codeEl = $('cli-auth-code-val');
+  const devEl = $('cli-auth-device');
+  const hostEl = $('cli-auth-host');
+  const acctEl = $('cli-auth-account');
+  const labelIn = $('cli-auth-label-input');
+  const approveBtn = $('cli-auth-approve-btn');
+  const denyBtn = $('cli-auth-deny-btn');
+
+  if (codeEl) codeEl.textContent = userCode;
+  if (devEl) devEl.textContent = 'Loading…';
+  if (hostEl) hostEl.textContent = '—';
+  if (acctEl && store.actor) {
+    const roleTag = store.actor.isSystemAdmin ? ' (System Admin)' : '';
+    acctEl.textContent = `${store.actor.displayName || store.actor.principalId} · ${store.actor.email || store.actor.principalId}${roleTag}`;
+  }
+  showCliAuthFeedback('');
+  if (approveBtn) approveBtn.disabled = true;
+  if (denyBtn) denyBtn.disabled = true;
+
+  const tokenDlg = $('token-dialog');
+  if (tokenDlg?.open) tokenDlg.close();
+  if (!dlg.open) dlg.showModal();
+
+  try {
+    const safeBase = getSafeApiBase();
+    const isCrossOrigin = safeBase.startsWith('http://') || safeBase.startsWith('https://');
+    const res = await fetch(`${safeBase}/api/v1/auth/cli/pending/${encodeURIComponent(userCode)}`, {
+      headers: commandHeaders(),
+      credentials: isCrossOrigin ? 'include' : 'same-origin',
+      cache: 'no-store'
+    });
+    const text = await res.text();
+    const data = text ? JSON.parse(text) : {};
+    if (!res.ok || !data.pending) {
+      throw new Error(data?.error?.message || `HTTP ${res.status}`);
+    }
+    const p = data.pending;
+    if (codeEl) codeEl.textContent = p.userCode || userCode;
+    if (devEl) devEl.textContent = p.deviceName || p.client || 'numberone-cli';
+    if (hostEl) hostEl.textContent = p.hostname || 'workstation';
+    if (labelIn) labelIn.value = p.label || `n1-cli:${p.hostname || 'workstation'}`;
+    if (p.status !== 'pending') {
+      showCliAuthFeedback(`This CLI login request is already ${p.status}.`, p.status !== 'approved');
+      return;
+    }
+    if (approveBtn) approveBtn.disabled = false;
+    if (denyBtn) denyBtn.disabled = false;
+  } catch (err) {
+    showCliAuthFeedback(err?.message || 'Could not load CLI login request.', true);
+  }
+}
 
 const transport = new SseTransport({
   onTransportChange: () => store.markTransportDirty(),
-  onSnapshot: (payload, kind) => store.applySnapshot(payload, kind),
+  onSnapshot: (payload, kind) => {
+    store.applySnapshot(payload, kind);
+    if (pendingCliAuthCode && store.actor && cliAuthDialogShownForCode !== pendingCliAuthCode) {
+      cliAuthDialogShownForCode = pendingCliAuthCode;
+      void openCliAuthApprovalDialog(pendingCliAuthCode);
+    }
+  },
   onHistoryBatch: (payload) => store.applyHistoryBatch(payload),
   onHistoryComplete: (payload) => store.applyHistoryComplete(payload),
   onStreamGrowth: (payload) => {
@@ -838,6 +934,10 @@ const transport = new SseTransport({
       });
     }
     store.markTransportDirty();
+    if (pendingCliAuthCode && !cliAuthPromptedSignIn && typeof openAuthDialogRef === 'function') {
+      cliAuthPromptedSignIn = true;
+      void openAuthDialogRef();
+    }
   }
 });
 
@@ -1189,9 +1289,18 @@ function wireEvents() {
     const signedInEl = $('modal-oauth-signedin');
     const issuedBox = $('modal-issued-token-box');
     const oauthFb = $('modal-oauth-feedback');
+    const cliNotice = $('modal-cli-auth-notice');
 
     if (issuedBox) issuedBox.hidden = true;
     if (oauthFb) oauthFb.hidden = true;
+    if (cliNotice) {
+      if (pendingCliAuthCode && !isCookieSignedIn) {
+        cliNotice.hidden = false;
+        cliNotice.textContent = `Sign in to approve CLI login ${pendingCliAuthCode}.`;
+      } else {
+        cliNotice.hidden = true;
+      }
+    }
 
     const showLocalSetup = localMeta.enabled && localMeta.needsSetup && !isCookieSignedIn;
     const showLocalLogin = localMeta.enabled && !localMeta.needsSetup && !isCookieSignedIn;
@@ -1269,6 +1378,57 @@ function wireEvents() {
       void renderGisButtons();
     }
   };
+  openAuthDialogRef = openAuthDialog;
+
+  // CLI Login Approval Modal controls
+  const cliAuthDialog = $('cli-auth-dialog');
+  $('cli-auth-close-btn')?.addEventListener('click', () => {
+    cliAuthDialog?.close();
+    pendingCliAuthCode = null;
+    clearCliAuthFromUrl();
+  });
+  $('cli-auth-approve-btn')?.addEventListener('click', async () => {
+    const code = pendingCliAuthCode || normalizeCliAuthCodeParam($('cli-auth-code-val')?.textContent || '');
+    if (!code) return;
+    const approveBtn = $('cli-auth-approve-btn');
+    const denyBtn = $('cli-auth-deny-btn');
+    const labelVal = ($('cli-auth-label-input')?.value || '').trim();
+    if (approveBtn) approveBtn.disabled = true;
+    if (denyBtn) denyBtn.disabled = true;
+    try {
+      const res = await sendCommand('/api/v1/auth/cli/approve', 'POST', {
+        userCode: code,
+        ...(labelVal ? { label: labelVal } : {})
+      });
+      showCliAuthFeedback(
+        `Approved ${res.userCode || code} (${res.label || 'CLI'})! You can return to your terminal — credentials are saved automatically.`
+      );
+      pendingCliAuthCode = null;
+      clearCliAuthFromUrl();
+    } catch (err) {
+      showCliAuthFeedback(err?.message || 'Could not approve CLI login.', true);
+      if (approveBtn) approveBtn.disabled = false;
+      if (denyBtn) denyBtn.disabled = false;
+    }
+  });
+  $('cli-auth-deny-btn')?.addEventListener('click', async () => {
+    const code = pendingCliAuthCode || normalizeCliAuthCodeParam($('cli-auth-code-val')?.textContent || '');
+    if (!code) return;
+    const approveBtn = $('cli-auth-approve-btn');
+    const denyBtn = $('cli-auth-deny-btn');
+    if (approveBtn) approveBtn.disabled = true;
+    if (denyBtn) denyBtn.disabled = true;
+    try {
+      await sendCommand('/api/v1/auth/cli/deny', 'POST', { userCode: code });
+      showCliAuthFeedback(`Denied CLI login request ${code}.`, true);
+      pendingCliAuthCode = null;
+      clearCliAuthFromUrl();
+    } catch (err) {
+      showCliAuthFeedback(err?.message || 'Could not deny CLI login.', true);
+      if (approveBtn) approveBtn.disabled = false;
+      if (denyBtn) denyBtn.disabled = false;
+    }
+  });
 
   // Settings -> Maintenance Modal controls
   const settingsDialog = $('settings-dialog');
@@ -1735,9 +1895,13 @@ function bootstrap() {
   initTheme();
   wireEvents();
 
-  // Extract any allowlisted OAuth callback error code and clean the browser URL bar
+  // Extract any allowlisted OAuth callback error code and optional CLI device-code login param
   try {
     const curUrl = new URL(window.location.href);
+    const cliCode = normalizeCliAuthCodeParam(curUrl.searchParams.get('cliAuth'));
+    if (cliCode) {
+      pendingCliAuthCode = cliCode;
+    }
     const errCode = curUrl.searchParams.get('authError');
     if (errCode === 'email_not_allowed' || errCode === 'oauth_cancelled' || errCode === 'oauth_failed') {
       store.setAuthError(errCode);

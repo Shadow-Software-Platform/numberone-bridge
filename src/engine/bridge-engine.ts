@@ -43,6 +43,7 @@ import {
   planRegisterDeviceKey,
   planRegisterPrincipal,
   planRegisterRepo,
+  planRevokeApiToken,
   planRevokeDeviceKey,
   planRevokeGroupRole,
   planRevokeRepoRole,
@@ -524,6 +525,18 @@ export class BridgeEngine {
         tokenId: planned.tokenId,
         prefix: planned.prefix,
         rawToken: planned.rawToken,
+        events
+      };
+    });
+  }
+
+  public async revokeApiToken(actor: AuthenticatedPrincipal, tokenId: string) {
+    return this.commandQueue.enqueue(async () => {
+      const planned = planRevokeApiToken(this.projection, actor, tokenId);
+      const events = await this.commitPlannedEvents(planned);
+      return {
+        tokenId,
+        revoked: true,
         events
       };
     });
