@@ -333,12 +333,17 @@ describe('CLI Device-Code Login, Headless Exchange, Token Revocation & ~/.number
     });
     const adminCookie = extractCookies(loginRes);
 
-    const devKeyRes = (await fetch(`${url}/api/v1/auth/device-keys`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', Cookie: adminCookie, Origin: url },
-      body: JSON.stringify({ deviceName: 'Portable CLI Key', keyType: 'secret_key' })
-    }).then((r) => r.json())) as { rawDeviceKey: string; deviceKey: { keyId: string } };
-    expect(devKeyRes.rawDeviceKey.startsWith('n1b_dkey_')).toBe(true);
+    const devKeyRes = await engine.registerDeviceKey(
+      {
+        principalId: 'user:onimurasame@gmail.com',
+        displayName: 'onimurasame',
+        email: 'onimurasame@gmail.com',
+        isSystemAdmin: true,
+        authMethod: 'local_password'
+      },
+      { deviceName: 'Portable CLI Key', keyType: 'secret_key' }
+    );
+    expect(devKeyRes.rawDeviceKey?.startsWith('n1b_dkey_')).toBe(true);
 
     const keyFile = path.join(profileDir, 'portable.n1b-device-key.json');
     await fsp.writeFile(

@@ -43,7 +43,7 @@ import {
   planRegisterDeviceKey,
   planRegisterPrincipal,
   planRegisterRepo,
-  planRevokeApiToken,
+  planPrincipalGrantRevocation,
   planRevokeDeviceKey,
   planRevokeGroupRole,
   planRevokeRepoRole,
@@ -530,12 +530,12 @@ export class BridgeEngine {
     });
   }
 
-  public async revokeApiToken(actor: AuthenticatedPrincipal, tokenId: string) {
+  public async revokeApiToken(actor: AuthenticatedPrincipal, grantId: string) {
     return this.commandQueue.enqueue(async () => {
-      const planned = planRevokeApiToken(this.projection, actor, tokenId);
-      const events = await this.commitPlannedEvents(planned);
+      const planned = planPrincipalGrantRevocation(this.projection, actor, grantId);
+      const events = await this.commitPlannedEvents(planned.events);
       return {
-        tokenId,
+        tokenId: grantId,
         revoked: true,
         events
       };

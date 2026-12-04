@@ -1,4 +1,4 @@
-import { randomBytes } from 'node:crypto';
+import { randomBytes, randomInt } from 'node:crypto';
 import { sha256Hex, timingSafeUtf8Equals } from '../core/hash.js';
 import { AuthenticatedPrincipal } from '../core/types.js';
 import { BridgeError } from '../domain/commands.js';
@@ -126,10 +126,9 @@ export function normalizeCliUserCode(raw: unknown): string | null {
 }
 
 function generateUserCode(): string {
-  const bytes = randomBytes(8);
   let raw = '';
   for (let i = 0; i < 8; i += 1) {
-    raw += USER_CODE_ALPHABET[bytes[i]! % USER_CODE_ALPHABET.length]!;
+    raw += USER_CODE_ALPHABET[randomInt(0, USER_CODE_ALPHABET.length)]!;
   }
   return `${raw.slice(0, 4)}-${raw.slice(4)}`;
 }

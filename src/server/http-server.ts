@@ -1230,7 +1230,7 @@ export class BridgeHttpServer {
           : 'n1-cli';
 
       let verifiedIdentity: VerifiedLocalIdentity | null = null;
-      let exchangeAuthMethod: 'device_key' | 'local_password' = 'device_key';
+      let exchangeAuthMethod: 'device_key' | 'local_password';
 
       if (typeof body.deviceKey === 'string' && body.deviceKey.trim().length > 0) {
         const hit = local.lookupVerifiedDeviceRecord(body.deviceKey, this.engine.projection);

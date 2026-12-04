@@ -1,4 +1,5 @@
 import { randomBytes } from 'node:crypto';
+import { constants as fsConstants } from 'node:fs';
 import fsp from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
@@ -6,6 +7,43 @@ import { z } from 'zod';
 import { stripTrailingSlashes } from './config.js';
 
 export const BRIDGE_CREDENTIALS_SCHEMA_VERSION = 1 as const;
+
+const SAFE_SECRET_ALPHABET =
+  'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._~+/=-:';
+
+function rebuildSafeSecret(raw: unknown, maxLen = 512): string | null {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > maxLen) return null;
+  let clean = '';
+  for (let i = 0; i < trimmed.length; i += 1) {
+    const idx = SAFE_SECRET_ALPHABET.indexOf(trimmed[i]!);
+    if (idx === -1) return null;
+    clean += SAFE_SECRET_ALPHABET[idx]!;
+  }
+  return clean;
+}
+
+async function readRegularFileNoFollow(filePath: string, maxBytes: number): Promise<string | null> {
+  const openFlags = fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0);
+  let fh: fsp.FileHandle | null = null;
+  try {
+    fh = await fsp.open(filePath, openFlags);
+    const st = await fh.stat();
+    if (!st.isFile() || st.size > maxBytes) {
+      return null;
+    }
+    return await fh.readFile('utf8');
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException)?.code;
+    if (code === 'ENOENT' || code === 'ELOOP' || code === 'EISDIR' || code === 'ENOTDIR') {
+      return null;
+    }
+    throw err;
+  } finally {
+    await fh?.close().catch(() => undefined);
+  }
+}
 
 export const SavedBridgeCredentialEntrySchema = z.object({
   bridgeUrl: z.string().min(1).max(2048),
@@ -110,10 +148,8 @@ export async function readBridgeCredentials(
 ): Promise<BridgeCredentialsStore | null> {
   const filePath = resolveCredentialsFilePath(options);
   try {
-    const st = await fsp.lstat(filePath);
-    if (st.isSymbolicLink() || !st.isFile()) return null;
-    if (st.size > 1_000_000) return null;
-    const raw = await fsp.readFile(filePath, 'utf8');
+    const raw = await readRegularFileNoFollow(filePath, 1_000_000);
+    if (raw === null) return null;
     const parsed = BridgeCredentialsStoreSchema.safeParse(JSON.parse(raw));
     if (!parsed.success) return null;
     const normalizedBridges: Record<string, SavedBridgeCredentialEntry> = {};
@@ -121,7 +157,17 @@ export async function readBridgeCredentials(
       if (FORBIDDEN_KEYS.has(k)) continue;
       const key = normalizeBridgeCredentialUrl(entry.bridgeUrl) ?? normalizeBridgeCredentialUrl(k);
       if (!key || FORBIDDEN_KEYS.has(key)) continue;
-      normalizedBridges[key] = { ...entry, bridgeUrl: key };
+      const cleanToken = rebuildSafeSecret(entry.token, 1024);
+      if (!cleanToken) continue;
+      const cleanTokenId = entry.tokenId
+        ? (rebuildSafeSecret(entry.tokenId, 128) ?? undefined)
+        : undefined;
+      normalizedBridges[key] = {
+        ...entry,
+        bridgeUrl: key,
+        token: cleanToken,
+        ...(cleanTokenId ? { tokenId: cleanTokenId } : {})
+      };
     }
     const defaultUrl = normalizeBridgeCredentialUrl(parsed.data.defaultBridgeUrl) ?? undefined;
     return {
@@ -431,23 +477,28 @@ function extractBridgeError(status: number, body: Record<string, unknown>): stri
 
 async function readPortableDeviceKeyFromFile(keyFilePath: string): Promise<string> {
   const resolved = path.resolve(keyFilePath);
-  const st = await fsp.lstat(resolved);
-  if (st.isSymbolicLink() || !st.isFile()) {
+  const rawContent = await readRegularFileNoFollow(resolved, 64_000);
+  if (rawContent === null) {
     throw new Error(`Invalid device key file: ${resolved}`);
   }
-  const raw = (await fsp.readFile(resolved, 'utf8')).trim();
-  if (raw.startsWith('n1b_dkey_')) return raw;
-  const parsed = JSON.parse(raw) as Record<string, unknown>;
-  const candidate =
-    typeof parsed.deviceKey === 'string'
-      ? parsed.deviceKey
-      : typeof parsed.key === 'string'
-        ? parsed.key
-        : '';
-  if (!candidate.trim().startsWith('n1b_dkey_')) {
+  const raw = rawContent.trim();
+  let candidate = '';
+  if (raw.startsWith('n1b_dkey_')) {
+    candidate = raw;
+  } else {
+    const parsed = JSON.parse(raw) as Record<string, unknown>;
+    candidate =
+      typeof parsed.deviceKey === 'string'
+        ? parsed.deviceKey
+        : typeof parsed.key === 'string'
+          ? parsed.key
+          : '';
+  }
+  const clean = rebuildSafeSecret(candidate, 300);
+  if (!clean || !/^n1b_dkey_[A-Za-z0-9_-]{8,256}$/.test(clean)) {
     throw new Error('Device key file does not contain a valid n1b_dkey_... key.');
   }
-  return candidate.trim();
+  return clean;
 }
 
 /**
