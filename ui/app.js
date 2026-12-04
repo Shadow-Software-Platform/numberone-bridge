@@ -693,6 +693,24 @@ const renderer = new BridgeRenderer({
       return { ok: false, message: err.message };
     }
   },
+  onSettingsMergeTenant: async (sourceTenantId, targetTenantId, sourceName) => {
+    try {
+      const targetName = store.tenantsById.get(targetTenantId)?.name || targetTenantId;
+      const res = await sendCommand(
+        `/api/v1/tenants/${encodeURIComponent(sourceTenantId)}/merge`,
+        'POST',
+        { targetTenantId }
+      );
+      const movedRepos = (res.reposMerged || 0) + (res.reposMigrated || 0);
+      showSettingsFeedback(
+        `Merged ${sourceName || sourceTenantId} → ${targetName} (${movedRepos} stream${movedRepos === 1 ? '' : 's'}, +${res.mergedEventsCount || 0} ev)`
+      );
+      return { ok: true, result: res };
+    } catch (err) {
+      showSettingsFeedback(err.message, true);
+      return { ok: false, message: err.message };
+    }
+  },
   onSettingsAddCategory: async (tenantId, { name, slug, description }) => {
     try {
       const res = await sendCommand(`/api/v1/tenants/${encodeURIComponent(tenantId)}/groups`, 'POST', {
@@ -796,7 +814,10 @@ const transport = new SseTransport({
   },
   onTopologyChanged: (payload) => {
     store.applyTopologyChanged(payload);
-    if (payload?.type === 'repo.merged' && store.historyStatus.hydratedSinceMs !== null) {
+    if (
+      (payload?.type === 'repo.merged' || payload?.type === 'tenant.merged') &&
+      store.historyStatus.hydratedSinceMs !== null
+    ) {
       transport.reconnectWithHistory(store.getHistoryQueryForCurrentRange());
     }
   },

@@ -719,7 +719,13 @@ export class BridgeHttpServer {
         projection: this.engine.projection
       });
 
-      const existingPrincipal = this.engine.projection.principals[googleActor.principalId];
+      const existingByEmail = googleActor.email
+        ? this.engine.projection.findActivePrincipalByEmail(googleActor.email)
+        : undefined;
+      const existingPrincipal =
+        existingByEmail ?? this.engine.projection.principals[googleActor.principalId];
+      const targetPrincipalId =
+        existingByEmail?.principalId ?? googleActor.principalId;
       if (
         !existingPrincipal ||
         existingPrincipal.status === 'deleted' ||
@@ -727,8 +733,12 @@ export class BridgeHttpServer {
         existingPrincipal.email !== googleActor.email ||
         (googleActor.isSystemAdmin && existingPrincipal.isAdmin !== true)
       ) {
-        await this.engine.registerPrincipal(googleActor, {
-          principalId: googleActor.principalId,
+        const registerActor =
+          targetPrincipalId === googleActor.principalId
+            ? googleActor
+            : { ...googleActor, principalId: targetPrincipalId };
+        await this.engine.registerPrincipal(registerActor, {
+          principalId: targetPrincipalId,
           displayName: googleActor.displayName,
           kind: 'human',
           email: googleActor.email,
@@ -818,7 +828,13 @@ export class BridgeHttpServer {
         projection: this.engine.projection
       });
 
-      const existingPrincipal = this.engine.projection.principals[googleActor.principalId];
+      const existingByEmail = googleActor.email
+        ? this.engine.projection.findActivePrincipalByEmail(googleActor.email)
+        : undefined;
+      const existingPrincipal =
+        existingByEmail ?? this.engine.projection.principals[googleActor.principalId];
+      const targetPrincipalId =
+        existingByEmail?.principalId ?? googleActor.principalId;
       if (
         !existingPrincipal ||
         existingPrincipal.status === 'deleted' ||
@@ -826,8 +842,12 @@ export class BridgeHttpServer {
         existingPrincipal.email !== googleActor.email ||
         (googleActor.isSystemAdmin && existingPrincipal.isAdmin !== true)
       ) {
-        await this.engine.registerPrincipal(googleActor, {
-          principalId: googleActor.principalId,
+        const registerActor =
+          targetPrincipalId === googleActor.principalId
+            ? googleActor
+            : { ...googleActor, principalId: targetPrincipalId };
+        await this.engine.registerPrincipal(registerActor, {
+          principalId: targetPrincipalId,
           displayName: googleActor.displayName,
           kind: 'human',
           email: googleActor.email,
@@ -1364,7 +1384,8 @@ export class BridgeHttpServer {
     // ---- Tenants ----
     if (pathname === '/api/v1/tenants') {
       if (method === 'GET') {
-        sendJson(res, 200, { tenants: this.engine.projection.listVisibleTenants(actor) });
+        const includeArchived = url.searchParams.get('includeArchived') === 'true';
+        sendJson(res, 200, { tenants: this.engine.projection.listVisibleTenants(actor, includeArchived) });
         return;
       }
       if (method === 'POST') {
@@ -1385,9 +1406,10 @@ export class BridgeHttpServer {
           if (!canReadTenant(this.engine.projection, actor, tenantId)) {
             throw new BridgeError(403, 'FORBIDDEN', 'You do not have read access to this tenant.');
           }
+          const includeArchived = url.searchParams.get('includeArchived') === 'true';
           sendJson(res, 200, {
             tenant,
-            groups: this.engine.projection.listVisibleGroups(actor, tenantId)
+            groups: this.engine.projection.listVisibleGroups(actor, tenantId, includeArchived)
           });
           return;
         }
@@ -1402,6 +1424,13 @@ export class BridgeHttpServer {
           sendJson(res, 200, result);
           return;
         }
+      }
+
+      if (segments[4] === 'merge' && segments.length === 5 && method === 'POST') {
+        const body = await readJsonBody(req, this.maxBodyBytes);
+        const result = await this.engine.mergeTenant(actor, tenantId, body);
+        sendJson(res, 200, result);
+        return;
       }
 
       // /api/v1/tenants/:tenantId/members/:principalId
@@ -1434,7 +1463,10 @@ export class BridgeHttpServer {
           if (!canReadTenant(this.engine.projection, actor, tenantId)) {
             throw new BridgeError(403, 'FORBIDDEN', 'You do not have read access to this tenant.');
           }
-          sendJson(res, 200, { groups: this.engine.projection.listVisibleGroups(actor, tenantId) });
+          const includeArchived = url.searchParams.get('includeArchived') === 'true';
+          sendJson(res, 200, {
+            groups: this.engine.projection.listVisibleGroups(actor, tenantId, includeArchived)
+          });
           return;
         }
         if (method === 'POST') {
@@ -1449,7 +1481,8 @@ export class BridgeHttpServer {
     // ---- Groups ----
     if (pathname === '/api/v1/groups' && method === 'GET') {
       const tenantId = url.searchParams.get('tenantId') ?? undefined;
-      sendJson(res, 200, { groups: this.engine.projection.listVisibleGroups(actor, tenantId) });
+      const includeArchived = url.searchParams.get('includeArchived') === 'true';
+      sendJson(res, 200, { groups: this.engine.projection.listVisibleGroups(actor, tenantId, includeArchived) });
       return;
     }
 

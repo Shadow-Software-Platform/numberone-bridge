@@ -2431,9 +2431,9 @@ export class BridgeRenderer {
   }
 
   syncSelectors(store) {
-    const principals = Array.from(store.principalsById.values()).sort((a, b) =>
-      a.principalId.localeCompare(b.principalId)
-    );
+    const principals = Array.from(store.principalsById.values())
+      .filter((p) => p && p.status !== 'deleted' && p.principalId !== 'system:admin')
+      .sort((a, b) => a.principalId.localeCompare(b.principalId));
     const principalOpts = [
       `<option value="system:admin">System Admin</option>`,
       ...principals.map((p) => {
@@ -2444,7 +2444,7 @@ export class BridgeRenderer {
     this._updateSelectIfChanged('principal-select', principalOpts, store.actor?.principalId);
 
     const activeTenants = Array.from(store.tenantsById.values())
-      .filter((t) => t.status === 'active')
+      .filter((t) => t && t.status === 'active')
       .sort((a, b) => a.name.localeCompare(b.name));
     const tenantOpts = activeTenants
       .map((t) => `<option value="${escapeHtml(t.tenantId)}">${escapeHtml(t.name)}</option>`)
@@ -2453,7 +2453,7 @@ export class BridgeRenderer {
     this._updateSelectIfChanged('cmd-group-tenant', `<option value="">Select Tenant…</option>${tenantOpts}`);
 
     const allActiveGroups = Array.from(store.groupsById.values())
-      .filter((g) => g.status === 'active')
+      .filter((g) => g && g.status === 'active' && store.isTenantActive(g.tenantId))
       .sort((a, b) => a.name.localeCompare(b.name));
     const fmtG = (g) => {
       const tName = store.tenantsById.get(g.tenantId)?.name || g.tenantId;
@@ -2463,7 +2463,11 @@ export class BridgeRenderer {
     this._updateSelectIfChanged('cmd-repo-group', `<option value="">Select Category…</option>${allGroupOpts}`);
     this._updateSelectIfChanged('cmd-role-group', `<option value="">Select Category…</option>${allGroupOpts}`);
 
-    const allStreams = Array.from(store.streamsById.values()).sort((a, b) => a.name.localeCompare(b.name));
+    const allStreams = Array.from(store.streamsById.values())
+      .filter(
+        (s) => s && s.status !== 'archived' && store.isTenantActive(s.tenantId) && store.isGroupActive(s.groupId)
+      )
+      .sort((a, b) => a.name.localeCompare(b.name));
     const repoOpts = allStreams
       .map((s) => `<option value="${escapeHtml(s.repoId)}">${escapeHtml(s.tenantName)} / ${escapeHtml(s.name)}</option>`)
       .join('');
@@ -2483,7 +2487,7 @@ export class BridgeRenderer {
       .filter((t) => t && t.status === 'active')
       .sort((a, b) => a.name.localeCompare(b.name));
     const groups = Array.from(store.groupsById.values())
-      .filter((g) => g && g.status === 'active')
+      .filter((g) => g && g.status === 'active' && store.isTenantActive(g.tenantId))
       .sort((a, b) => {
         const ta = store.tenantsById.get(a.tenantId)?.name || a.tenantId;
         const tb = store.tenantsById.get(b.tenantId)?.name || b.tenantId;
@@ -2516,6 +2520,9 @@ export class BridgeRenderer {
     const streamCountsByTenant = new Map();
     const streamCountsByGroup = new Map();
     for (const s of store.streamsById.values()) {
+      if (!s || s.status === 'archived' || !store.isTenantActive(s.tenantId) || !store.isGroupActive(s.groupId)) {
+        continue;
+      }
       streamCountsByTenant.set(s.tenantId, (streamCountsByTenant.get(s.tenantId) || 0) + 1);
       streamCountsByGroup.set(s.groupId, (streamCountsByGroup.get(s.groupId) || 0) + 1);
     }
@@ -2873,7 +2880,11 @@ export class BridgeRenderer {
 
     for (const t of tenants) {
       const canManage = store.canCreateCategory(t.tenantId);
+      const mergeTargets = canManage
+        ? tenants.filter((other) => other.tenantId !== t.tenantId && store.canCreateCategory(other.tenantId))
+        : [];
       const isEditing = store.settingsEdit?.entity === 'tenant' && store.settingsEdit.id === t.tenantId;
+      const isMerging = store.settingsEdit?.entity === 'tenant-merge' && store.settingsEdit.id === t.tenantId;
       const catCount = groups.filter((g) => g.tenantId === t.tenantId).length;
       const streamCount = streamCountsByTenant.get(t.tenantId) || 0;
 
@@ -2903,6 +2914,35 @@ export class BridgeRenderer {
           });
           if (res?.ok) store.setSettingsEdit(null);
         });
+      } else if (isMerging && canManage && mergeTargets.length > 0) {
+        const targetOpts = mergeTargets
+          .map(
+            (other) =>
+              `<option value="${escapeHtml(other.tenantId)}">${escapeHtml(other.name)} (${escapeHtml(other.slug)})</option>`
+          )
+          .join('');
+        row.innerHTML = `
+          <form class="settings-edit-form" data-merge-tenant="${escapeHtml(t.tenantId)}">
+            <span class="settings-hint">Merge <strong>${escapeHtml(t.name)}</strong> into:</span>
+            <select name="targetTenantId" class="select-input select-xs" aria-label="Target tenant" required>${targetOpts}</select>
+            <div class="settings-row-actions">
+              <button type="submit" class="btn btn-xs btn-accent">Confirm Merge</button>
+              <button type="button" class="btn btn-xs btn-ghost" data-settings-cancel="1">Cancel</button>
+            </div>
+          </form>
+        `;
+        const form = row.querySelector('form');
+        form.querySelector('[data-settings-cancel]')?.addEventListener('click', () => store.setSettingsEdit(null));
+        form.addEventListener('submit', async (e) => {
+          e.preventDefault();
+          const fd = new FormData(form);
+          const targetTenantId = String(fd.get('targetTenantId') || '');
+          const btn = form.querySelector('button[type="submit"]');
+          if (btn) btn.disabled = true;
+          const res = await this.actions.onSettingsMergeTenant?.(t.tenantId, targetTenantId, t.name);
+          if (btn) btn.disabled = false;
+          if (res?.ok) store.setSettingsEdit(null);
+        });
       } else {
         row.innerHTML = `
           <div class="settings-row-main">
@@ -2918,10 +2958,14 @@ export class BridgeRenderer {
             </div>
           </div>
           <div class="settings-row-actions">
+            ${canManage && mergeTargets.length > 0 ? `<button type="button" class="btn btn-xs btn-ghost" data-merge-tenant-btn="1">Merge</button>` : ''}
             ${canManage ? `<button type="button" class="btn btn-xs btn-ghost" data-edit-btn="1">Edit</button>` : ''}
             ${canManage ? `<button type="button" class="btn btn-xs btn-danger-subtle" data-delete-btn="1">Delete</button>` : ''}
           </div>
         `;
+        row.querySelector('[data-merge-tenant-btn]')?.addEventListener('click', () => {
+          store.setSettingsEdit({ entity: 'tenant-merge', id: t.tenantId });
+        });
         row.querySelector('[data-edit-btn]')?.addEventListener('click', () => {
           store.setSettingsEdit({ entity: 'tenant', id: t.tenantId });
         });

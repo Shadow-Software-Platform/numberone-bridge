@@ -1392,12 +1392,24 @@ export class BridgeStreamStore {
       .sort((a, b) => a.name.localeCompare(b.name));
   }
 
+  isTenantActive(tenantId) {
+    const t = this.tenantsById.get(tenantId);
+    return !t || t.status === 'active';
+  }
+
+  isGroupActive(groupId) {
+    const g = this.groupsById.get(groupId);
+    if (!g) return true;
+    return g.status === 'active' && this.isTenantActive(g.tenantId);
+  }
+
   isArchivedGroup(groupId) {
     const g = this.groupsById.get(groupId);
     return Boolean(g && (g.systemCategory === 'archived' || g.slug === 'archived'));
   }
 
   getArchivedGroupForTenant(tenantId) {
+    if (!this.isTenantActive(tenantId)) return null;
     for (const g of this.groupsById.values()) {
       if (g.tenantId === tenantId && g.status === 'active' && this.isArchivedGroup(g.groupId)) {
         return g;
@@ -1436,6 +1448,7 @@ export class BridgeStreamStore {
   }
 
   getSiblingCategories(tenantId, excludeGroupId = null) {
+    if (!this.isTenantActive(tenantId)) return [];
     return Array.from(this.groupsById.values())
       .filter((g) => g.status === 'active' && g.tenantId === tenantId && g.groupId !== excludeGroupId)
       .sort(
@@ -1834,6 +1847,8 @@ export class BridgeStreamStore {
     let archivedStreamCount = 0;
 
     for (const stream of this.streamsById.values()) {
+      if (stream.status === 'archived') continue;
+      if (!this.isTenantActive(stream.tenantId) || !this.isGroupActive(stream.groupId)) continue;
       if (this.tenantFilter && stream.tenantId !== this.tenantFilter) continue;
       const inArchivedCategory = this.isArchivedGroup(stream.groupId);
       if (inArchivedCategory) {
@@ -1908,6 +1923,7 @@ export class BridgeStreamStore {
 
       for (const tenantId of tenantIds) {
         const tenant = this.tenantsById.get(tenantId);
+        if (tenant && tenant.status !== 'active') continue;
         const tenantStreams = sortedVisible.filter((s) => s.tenantId === tenantId);
         const groupIds = new Set(tenantStreams.map((s) => s.groupId));
         if (noNarrowStreamFilter) {
@@ -1925,6 +1941,7 @@ export class BridgeStreamStore {
         const subgroups = Array.from(groupIds)
           .map((gid) => {
             const g = this.groupsById.get(gid);
+            if (g && g.status !== 'active') return null;
             const gStreams = tenantStreams.filter((s) => s.groupId === gid);
             return {
               groupId: gid,
@@ -1938,6 +1955,7 @@ export class BridgeStreamStore {
               streams: gStreams
             };
           })
+          .filter(Boolean)
           .sort(
             (a, b) =>
               Number(a.isSystemArchived) - Number(b.isSystemArchived) || a.name.localeCompare(b.name)
@@ -1964,7 +1982,7 @@ export class BridgeStreamStore {
       const groupIds = new Set(seenGroups);
       if (noNarrowStreamFilter) {
         for (const g of this.groupsById.values()) {
-          if (g.status !== 'active') continue;
+          if (g.status !== 'active' || !this.isTenantActive(g.tenantId)) continue;
           if (!showArchivedNow && this.isArchivedGroup(g.groupId)) continue;
           if (this.tenantFilter && g.tenantId !== this.tenantFilter) continue;
           if (this.groupFilter && g.groupId !== this.groupFilter) continue;
@@ -1976,6 +1994,7 @@ export class BridgeStreamStore {
 
       for (const gid of groupIds) {
         const g = this.groupsById.get(gid);
+        if (g && (g.status !== 'active' || !this.isTenantActive(g.tenantId))) continue;
         const tenant = g ? this.tenantsById.get(g.tenantId) : null;
         const gStreams = sortedVisible.filter((s) => s.groupId === gid);
         buckets.push({

@@ -101,6 +101,10 @@ export const UpdateTenantInputSchema = z.object({
   description: z.string().max(500).optional()
 });
 
+export const MergeTenantInputSchema = z.object({
+  targetTenantId: z.string().min(2).max(120)
+});
+
 export const GrantTenantRoleInputSchema = z.object({
   principalId: PrincipalIdSchema,
   role: TenantRoleSchema
@@ -166,6 +170,7 @@ export const GrantRepoRoleInputSchema = z.object({
  */
 export const LightweightStreamEventInputSchema = z
   .object({
+    sourceEventId: z.string().min(4).max(160).optional(),
     type: z.enum(NUMBERONE_EVENT_TYPES),
     summary: z.string().min(1).max(1000).optional(),
     actor: NumberOneActorSchema.optional(),
@@ -196,6 +201,67 @@ export const LightweightStreamEventInputSchema = z
       ),
     { message: 'Provide either summary or at least one prompt field (input, inference/thinking, output).' }
   );
+
+/**
+ * Linear-time canonical slug comparison key (treats `-`, `_`, and `.` separators equivalently)
+ * so slugs like `shadow_software`, `shadow.software`, and `shadow-software` never create duplicates.
+ */
+export function canonicalizeBridgeSlug(raw: string): string {
+  const lower = raw.trim().toLowerCase();
+  let out = '';
+  let prevDash = false;
+  for (let i = 0; i < lower.length; i += 1) {
+    const ch = lower[i]!;
+    const code = ch.charCodeAt(0);
+    const isAlnum = (code >= 97 && code <= 122) || (code >= 48 && code <= 57);
+    if (isAlnum) {
+      out += ch;
+      prevDash = false;
+    } else if (out.length > 0 && !prevDash) {
+      out += '-';
+      prevDash = true;
+    }
+  }
+  while (out.endsWith('-')) out = out.slice(0, -1);
+  return out;
+}
+
+/**
+ * Case- and whitespace-normalized display name key for entity deduplication.
+ */
+export function normalizeEntityNameKey(raw: string): string {
+  return raw.trim().toLowerCase().replace(/\s+/g, ' ');
+}
+
+/**
+ * Canonical remote repository URL key (protocol/host/path normalized, stripping credentials, `.git`, and trailing `/`).
+ */
+export function normalizeRemoteUrlKey(raw?: string): string {
+  if (!raw || typeof raw !== 'string') return '';
+  const trimmed = raw.trim();
+  if (!trimmed) return '';
+  try {
+    const parsed = new URL(trimmed);
+    const host = parsed.hostname.toLowerCase();
+    let pathname = parsed.pathname.toLowerCase();
+    while (pathname.endsWith('/')) pathname = pathname.slice(0, -1);
+    if (pathname.endsWith('.git')) pathname = pathname.slice(0, -4);
+    while (pathname.endsWith('/')) pathname = pathname.slice(0, -1);
+    return host && pathname ? `${host}${pathname}` : '';
+  } catch {
+    return trimmed.toLowerCase();
+  }
+}
+
+function isRepoEffectivelyActive(projection: BridgeProjection, repoId: string): boolean {
+  const repo = projection.repos[repoId];
+  if (!repo || repo.status !== 'active') return false;
+  const tenant = projection.tenants[repo.tenantId];
+  if (!tenant || tenant.status !== 'active') return false;
+  const group = projection.groups[repo.groupId];
+  if (!group || group.status !== 'active') return false;
+  return true;
+}
 
 export const IngestStreamPayloadSchema = z.union([
   z.object({
@@ -294,7 +360,7 @@ function isFullNumberOneEvent(
 }
 
 export function planRegisterPrincipal(
-  _projection: BridgeProjection,
+  projection: BridgeProjection,
   actor: AuthenticatedPrincipal,
   rawInput: unknown
 ): { events: AppendBridgeEventInput[]; principalId: string } {
@@ -318,6 +384,16 @@ export function planRegisterPrincipal(
       'FORBIDDEN',
       'Only a System Admin may grant or modify administrator privileges.'
     );
+  }
+  if (normalizedEmail) {
+    const emailOwner = projection.findActivePrincipalByEmail(normalizedEmail);
+    if (emailOwner && emailOwner.principalId !== principalId) {
+      throw new BridgeError(
+        409,
+        'PRINCIPAL_EMAIL_EXISTS',
+        `Email "${normalizedEmail}" is already assigned to user "${emailOwner.principalId}".`
+      );
+    }
   }
 
   return {
@@ -370,6 +446,17 @@ export function planUpdatePrincipal(
       : input.email === null || input.email === ''
         ? null
         : input.email.trim().toLowerCase();
+
+  if (typeof normalizedEmail === 'string' && normalizedEmail.length > 0) {
+    const emailOwner = projection.findActivePrincipalByEmail(normalizedEmail);
+    if (emailOwner && emailOwner.principalId !== principalId) {
+      throw new BridgeError(
+        409,
+        'PRINCIPAL_EMAIL_EXISTS',
+        `Email "${normalizedEmail}" is already assigned to user "${emailOwner.principalId}".`
+      );
+    }
+  }
 
   return [
     {
@@ -638,9 +725,23 @@ export function planCreateTenant(
     );
   }
 
+  const inputSlugKey = canonicalizeBridgeSlug(input.slug);
+  const inputNameKey = normalizeEntityNameKey(input.name);
   for (const existing of Object.values(projection.tenants)) {
-    if (existing.slug === input.slug && existing.status === 'active') {
-      throw new BridgeError(409, 'TENANT_SLUG_EXISTS', `Tenant slug "${input.slug}" already exists.`);
+    if (existing.status !== 'active') continue;
+    if (existing.slug === input.slug || canonicalizeBridgeSlug(existing.slug) === inputSlugKey) {
+      throw new BridgeError(
+        409,
+        'TENANT_SLUG_EXISTS',
+        `Tenant slug "${input.slug}" conflicts with existing active tenant "${existing.slug}".`
+      );
+    }
+    if (normalizeEntityNameKey(existing.name) === inputNameKey) {
+      throw new BridgeError(
+        409,
+        'TENANT_NAME_EXISTS',
+        `Tenant name "${input.name.trim()}" already exists (slug "${existing.slug}").`
+      );
     }
   }
 
@@ -658,7 +759,7 @@ export function planCreateTenant(
         payload: {
           tenantId,
           slug: input.slug,
-          name: input.name,
+          name: input.name.trim(),
           description: input.description,
           ownerId
         }
@@ -694,14 +795,37 @@ export function planUpdateTenant(
   if (!canManageTenant(projection, actor, tenantId)) {
     throw new BridgeError(403, 'FORBIDDEN', 'Requires Tenant Owner authority.');
   }
+  if (tenant.status !== 'active') {
+    throw new BridgeError(409, 'TENANT_ARCHIVED', `Archived tenant "${tenantId}" cannot be updated.`);
+  }
   const input = UpdateTenantInputSchema.parse(rawInput);
+  if (input.name !== undefined) {
+    const nextNameKey = normalizeEntityNameKey(input.name);
+    for (const existing of Object.values(projection.tenants)) {
+      if (
+        existing.tenantId !== tenantId &&
+        existing.status === 'active' &&
+        normalizeEntityNameKey(existing.name) === nextNameKey
+      ) {
+        throw new BridgeError(
+          409,
+          'TENANT_NAME_EXISTS',
+          `Tenant name "${input.name.trim()}" already exists (slug "${existing.slug}").`
+        );
+      }
+    }
+  }
   return [
     {
       type: 'tenant.updated',
       actorId: actor.principalId,
       tenantId,
       ownerId: tenant.ownerId,
-      payload: { tenantId, ...input }
+      payload: {
+        tenantId,
+        ...(input.name !== undefined ? { name: input.name.trim() } : {}),
+        ...(input.description !== undefined ? { description: input.description } : {})
+      }
     }
   ];
 }
@@ -719,15 +843,555 @@ export function planArchiveTenant(
   if (tenant.status === 'archived') {
     throw new BridgeError(409, 'ALREADY_ARCHIVED', `Tenant "${tenantId}" is already archived.`);
   }
-  return [
-    {
-      type: 'tenant.archived',
-      actorId: actor.principalId,
-      tenantId,
-      ownerId: tenant.ownerId,
-      payload: { tenantId }
+
+  const events: AppendBridgeEventInput[] = [];
+  // Atomically cascade-archive all active repos and active groups under this tenant so no
+  // orphaned ghost streams or categories ever resurface on the Dashboard.
+  for (const repo of Object.values(projection.repos)) {
+    if (repo.tenantId === tenantId && repo.status === 'active') {
+      events.push({
+        type: 'repo.archived',
+        actorId: actor.principalId,
+        tenantId,
+        groupId: repo.groupId,
+        repoId: repo.repoId,
+        ownerId: repo.ownerId,
+        payload: { repoId: repo.repoId, cascadedFromTenantId: tenantId }
+      });
     }
-  ];
+  }
+  for (const group of Object.values(projection.groups)) {
+    if (group.tenantId === tenantId && group.status === 'active') {
+      events.push({
+        type: 'group.archived',
+        actorId: actor.principalId,
+        tenantId,
+        groupId: group.groupId,
+        payload: { groupId: group.groupId, cascadedFromTenantId: tenantId }
+      });
+    }
+  }
+  events.push({
+    type: 'tenant.archived',
+    actorId: actor.principalId,
+    tenantId,
+    ownerId: tenant.ownerId,
+    payload: { tenantId }
+  });
+  return events;
+}
+
+export interface PlannedMergeTenantResult {
+  events: AppendBridgeEventInput[];
+  sourceTenantId: string;
+  targetTenantId: string;
+  groupsMerged: number;
+  groupsCreated: number;
+  reposMerged: number;
+  reposMigrated: number;
+  mergedEventsCount: number;
+  duplicateEventsSkipped: number;
+}
+
+function makeUniqueSlug(baseSlug: string, usedCanonicalSlugs: Set<string>, suffixHint: string): string {
+  const cleanBase = baseSlug.toLowerCase().slice(0, 64);
+  if (!usedCanonicalSlugs.has(canonicalizeBridgeSlug(cleanBase))) {
+    return cleanBase;
+  }
+  const cleanHint = canonicalizeBridgeSlug(suffixHint).slice(0, 12) || 'dup';
+  for (let i = 1; i <= 99; i += 1) {
+    const suffix = i === 1 ? `-${cleanHint}` : `-${cleanHint}-${i}`;
+    const candidate = `${cleanBase.slice(0, Math.max(2, 64 - suffix.length))}${suffix}`;
+    if (!usedCanonicalSlugs.has(canonicalizeBridgeSlug(candidate))) {
+      return candidate;
+    }
+  }
+  return `${cleanBase.slice(0, 48)}-${generateUlid().slice(-8).toLowerCase()}`;
+}
+
+export function planMergeTenant(
+  projection: BridgeProjection,
+  actor: AuthenticatedPrincipal,
+  sourceTenantId: string,
+  rawInput: unknown,
+  sourceStreamEventsByRepo: Map<string, BridgeEvent[]>
+): PlannedMergeTenantResult {
+  const source = projection.tenants[sourceTenantId];
+  if (!source) {
+    throw new BridgeError(404, 'TENANT_NOT_FOUND', `Tenant "${sourceTenantId}" not found.`);
+  }
+  if (!canManageTenant(projection, actor, sourceTenantId)) {
+    throw new BridgeError(
+      403,
+      'FORBIDDEN',
+      'Requires Tenant Owner authority on the source tenant to merge it.'
+    );
+  }
+  if (source.status !== 'active') {
+    if (source.mergedIntoTenantId) {
+      throw new BridgeError(
+        409,
+        'TENANT_MERGED',
+        `Tenant "${sourceTenantId}" has already been merged into "${source.mergedIntoTenantId}".`
+      );
+    }
+    throw new BridgeError(409, 'TENANT_ARCHIVED', `Archived tenant "${sourceTenantId}" cannot be merged.`);
+  }
+
+  const input = MergeTenantInputSchema.parse(rawInput);
+  if (input.targetTenantId === sourceTenantId) {
+    throw new BridgeError(409, 'SELF_MERGE_DENIED', 'Cannot merge a tenant into itself.');
+  }
+
+  const target = projection.tenants[input.targetTenantId];
+  if (!target) {
+    throw new BridgeError(404, 'TENANT_NOT_FOUND', `Target tenant "${input.targetTenantId}" not found.`);
+  }
+  if (!canManageTenant(projection, actor, target.tenantId)) {
+    throw new BridgeError(
+      403,
+      'FORBIDDEN',
+      'Requires Tenant Owner authority on the target tenant to merge into it.'
+    );
+  }
+  if (target.status !== 'active') {
+    throw new BridgeError(
+      409,
+      'TENANT_ARCHIVED',
+      `Target tenant "${target.tenantId}" is archived and cannot receive merged streams.`
+    );
+  }
+
+  const events: AppendBridgeEventInput[] = [];
+  let groupsMerged = 0;
+  let groupsCreated = 0;
+  let reposMerged = 0;
+  let reposMigrated = 0;
+  let mergedEventsCount = 0;
+  let duplicateEventsSkipped = 0;
+
+  // 1. Track active target groups (including any created during this merge)
+  const targetGroups: Array<{
+    groupId: string;
+    slug: string;
+    name: string;
+    systemCategory?: 'archived';
+  }> = Object.values(projection.groups)
+    .filter((g) => g.tenantId === target.tenantId && g.status === 'active')
+    .map((g) => ({
+      groupId: g.groupId,
+      slug: g.slug,
+      name: g.name,
+      ...(isArchivedSystemGroup(g) ? { systemCategory: 'archived' as const } : {})
+    }));
+  const usedTargetGroupSlugs = new Set(targetGroups.map((g) => canonicalizeBridgeSlug(g.slug)));
+
+  let targetArchivedGroup = targetGroups.find((g) => isArchivedSystemGroup(g));
+  if (!targetArchivedGroup) {
+    const archivedGroupId = `grp_${generateUlid()}`;
+    events.push({
+      type: 'group.created',
+      actorId: actor.principalId,
+      tenantId: target.tenantId,
+      groupId: archivedGroupId,
+      ownerId: target.ownerId,
+      payload: {
+        groupId: archivedGroupId,
+        tenantId: target.tenantId,
+        slug: ARCHIVED_CATEGORY_SLUG,
+        name: ARCHIVED_CATEGORY_NAME,
+        description: 'Persistent category for hidden and unused streams',
+        systemCategory: 'archived',
+        ownerId: target.ownerId
+      }
+    });
+    targetArchivedGroup = {
+      groupId: archivedGroupId,
+      slug: ARCHIVED_CATEGORY_SLUG,
+      name: ARCHIVED_CATEGORY_NAME,
+      systemCategory: 'archived'
+    };
+    targetGroups.push(targetArchivedGroup);
+    usedTargetGroupSlugs.add(canonicalizeBridgeSlug(ARCHIVED_CATEGORY_SLUG));
+  }
+
+  const sourceGroups = Object.values(projection.groups)
+    .filter((g) => g.tenantId === source.tenantId && g.status === 'active')
+    .sort((a, b) => a.createdAt.localeCompare(b.createdAt) || a.groupId.localeCompare(b.groupId));
+  const groupIdMap = new Map<string, string>();
+
+  for (const sg of sourceGroups) {
+    if (isArchivedSystemGroup(sg)) {
+      groupIdMap.set(sg.groupId, targetArchivedGroup.groupId);
+      groupsMerged += 1;
+      continue;
+    }
+
+    const sgSlugKey = canonicalizeBridgeSlug(sg.slug);
+    const sgNameKey = normalizeEntityNameKey(sg.name);
+    const matched = targetGroups.find(
+      (tg) =>
+        !isArchivedSystemGroup(tg) &&
+        (canonicalizeBridgeSlug(tg.slug) === sgSlugKey || normalizeEntityNameKey(tg.name) === sgNameKey)
+    );
+
+    if (matched) {
+      groupIdMap.set(sg.groupId, matched.groupId);
+      groupsMerged += 1;
+      continue;
+    }
+
+    const newGroupId = `grp_${generateUlid()}`;
+    const newSlug = makeUniqueSlug(sg.slug, usedTargetGroupSlugs, source.slug);
+    usedTargetGroupSlugs.add(canonicalizeBridgeSlug(newSlug));
+    const groupOwnerId =
+      Object.entries(sg.members).find(([, role]) => role === 'group_owner')?.[0] ?? target.ownerId;
+
+    events.push({
+      type: 'group.created',
+      actorId: actor.principalId,
+      tenantId: target.tenantId,
+      groupId: newGroupId,
+      ownerId: groupOwnerId,
+      payload: {
+        groupId: newGroupId,
+        tenantId: target.tenantId,
+        slug: newSlug,
+        name: sg.name,
+        description: sg.description,
+        ownerId: groupOwnerId
+      }
+    });
+    for (const [principalId, role] of Object.entries(sg.members)) {
+      if (principalId === groupOwnerId) continue;
+      events.push({
+        type: 'group.role.granted',
+        actorId: actor.principalId,
+        tenantId: target.tenantId,
+        groupId: newGroupId,
+        payload: { groupId: newGroupId, principalId, role }
+      });
+    }
+    targetGroups.push({ groupId: newGroupId, slug: newSlug, name: sg.name });
+    groupIdMap.set(sg.groupId, newGroupId);
+    groupsCreated += 1;
+  }
+
+  // 2. Merge or migrate every active repo stream from sourceTenant into targetTenant
+  const targetRepos: Array<{
+    repoId: string;
+    groupId: string;
+    slug: string;
+    name: string;
+    ownerId: string;
+    workspaceId?: string;
+    remoteUrl?: string;
+    tags: string[];
+  }> = Object.values(projection.repos)
+    .filter((r) => r.tenantId === target.tenantId && r.status === 'active')
+    .map((r) => ({
+      repoId: r.repoId,
+      groupId: r.groupId,
+      slug: r.slug,
+      name: r.name,
+      ownerId: r.ownerId,
+      workspaceId: r.workspaceId,
+      remoteUrl: r.remoteUrl,
+      tags: [...r.tags]
+    }));
+
+  const seenEventsByTargetRepo = new Map<string, Set<string>>();
+  const getSeenSet = (repoId: string): Set<string> => {
+    let set = seenEventsByTargetRepo.get(repoId);
+    if (!set) {
+      set = new Set<string>();
+      seenEventsByTargetRepo.set(repoId, set);
+    }
+    return set;
+  };
+
+  const sourceRepos = Object.values(projection.repos)
+    .filter((r) => r.tenantId === source.tenantId && r.status === 'active')
+    .sort((a, b) => a.createdAt.localeCompare(b.createdAt) || a.repoId.localeCompare(b.repoId));
+
+  for (const sr of sourceRepos) {
+    const mappedGroupId = groupIdMap.get(sr.groupId) ?? targetArchivedGroup.groupId;
+    const srRemoteKey = normalizeRemoteUrlKey(sr.remoteUrl);
+    const srSlugKey = canonicalizeBridgeSlug(sr.slug);
+    const srNameKey = normalizeEntityNameKey(sr.name);
+
+    const hasConflictingIdentity = (tr: { workspaceId?: string; remoteUrl?: string }): boolean => {
+      if (sr.workspaceId && tr.workspaceId && sr.workspaceId !== tr.workspaceId) return true;
+      const trRemote = normalizeRemoteUrlKey(tr.remoteUrl);
+      if (srRemoteKey && trRemote && srRemoteKey !== trRemote) return true;
+      return false;
+    };
+
+    const existingTargetRepo =
+      (sr.workspaceId ? targetRepos.find((tr) => tr.workspaceId === sr.workspaceId) : undefined) ??
+      (srRemoteKey
+        ? targetRepos.find((tr) => normalizeRemoteUrlKey(tr.remoteUrl) === srRemoteKey)
+        : undefined) ??
+      targetRepos.find(
+        (tr) =>
+          tr.groupId === mappedGroupId &&
+          !hasConflictingIdentity(tr) &&
+          (canonicalizeBridgeSlug(tr.slug) === srSlugKey || normalizeEntityNameKey(tr.name) === srNameKey)
+      ) ??
+      targetRepos.find(
+        (tr) => !hasConflictingIdentity(tr) && canonicalizeBridgeSlug(tr.slug) === srSlugKey
+      );
+
+    const sourceEvents = sourceStreamEventsByRepo.get(sr.repoId) ?? [];
+
+    if (existingTargetRepo) {
+      const seenSet = getSeenSet(existingTargetRepo.repoId);
+      let repoCopied = 0;
+      let repoSkipped = 0;
+
+      for (const ev of sourceEvents) {
+        if (ev.type !== 'stream.event.ingested' || ev.repoId !== sr.repoId) continue;
+        const rawSourceEventId =
+          typeof ev.payload.sourceEventId === 'string' && ev.payload.sourceEventId
+            ? ev.payload.sourceEventId
+            : ev.id;
+        if (
+          projection.hasIngestedSourceEvent(existingTargetRepo.repoId, rawSourceEventId) ||
+          seenSet.has(rawSourceEventId)
+        ) {
+          repoSkipped += 1;
+          continue;
+        }
+        seenSet.add(rawSourceEventId);
+        repoCopied += 1;
+        events.push({
+          type: 'stream.event.ingested',
+          actorId: actor.principalId,
+          tenantId: target.tenantId,
+          groupId: existingTargetRepo.groupId,
+          repoId: existingTargetRepo.repoId,
+          ownerId: existingTargetRepo.ownerId,
+          ...(ev.correlationId ? { correlationId: ev.correlationId } : {}),
+          ...(ev.causationId ? { causationId: ev.causationId } : {}),
+          timestamp: ev.timestamp,
+          payload: {
+            ...ev.payload,
+            repoId: existingTargetRepo.repoId,
+            sourceEventId: rawSourceEventId,
+            mergedFromRepoId: sr.repoId
+          }
+        });
+      }
+
+      const mergedTags = Array.from(new Set([...existingTargetRepo.tags, ...sr.tags])).sort().slice(0, 24);
+      const inheritedWorkspaceId = !existingTargetRepo.workspaceId && sr.workspaceId ? sr.workspaceId : undefined;
+      const inheritedRemoteUrl = !existingTargetRepo.remoteUrl && sr.remoteUrl ? sr.remoteUrl : undefined;
+
+      events.push({
+        type: 'repo.merged',
+        actorId: actor.principalId,
+        tenantId: target.tenantId,
+        groupId: existingTargetRepo.groupId,
+        repoId: existingTargetRepo.repoId,
+        ownerId: existingTargetRepo.ownerId,
+        payload: {
+          sourceRepoId: sr.repoId,
+          sourceSlug: sr.slug,
+          sourceName: sr.name,
+          sourceGroupId: sr.groupId,
+          targetRepoId: existingTargetRepo.repoId,
+          targetGroupId: existingTargetRepo.groupId,
+          mergedEventsCount: repoCopied,
+          duplicateEventsSkipped: repoSkipped,
+          mergedTags,
+          ...(inheritedWorkspaceId ? { inheritedWorkspaceId } : {}),
+          ...(inheritedRemoteUrl ? { inheritedRemoteUrl } : {})
+        }
+      });
+
+      existingTargetRepo.tags = mergedTags;
+      if (inheritedWorkspaceId) existingTargetRepo.workspaceId = inheritedWorkspaceId;
+      if (inheritedRemoteUrl) existingTargetRepo.remoteUrl = inheritedRemoteUrl;
+      mergedEventsCount += repoCopied;
+      duplicateEventsSkipped += repoSkipped;
+      reposMerged += 1;
+    } else {
+      const usedSlugsInGroup = new Set(
+        targetRepos
+          .filter((tr) => tr.groupId === mappedGroupId)
+          .map((tr) => canonicalizeBridgeSlug(tr.slug))
+      );
+      const usedNamesInGroup = new Set(
+        targetRepos
+          .filter((tr) => tr.groupId === mappedGroupId)
+          .map((tr) => normalizeEntityNameKey(tr.name))
+      );
+      const newSlug = makeUniqueSlug(sr.slug, usedSlugsInGroup, source.slug);
+      let newName = sr.name;
+      if (usedNamesInGroup.has(normalizeEntityNameKey(newName))) {
+        newName = `${sr.name} (${source.slug})`.slice(0, 120);
+      }
+      const newRepoId = `rep_${generateUlid()}`;
+      const seenSet = getSeenSet(newRepoId);
+
+      events.push({
+        type: 'repo.registered',
+        actorId: actor.principalId,
+        tenantId: target.tenantId,
+        groupId: mappedGroupId,
+        repoId: newRepoId,
+        ownerId: sr.ownerId,
+        payload: {
+          repoId: newRepoId,
+          tenantId: target.tenantId,
+          groupId: mappedGroupId,
+          ownerId: sr.ownerId,
+          slug: newSlug,
+          name: newName,
+          description: sr.description,
+          remoteUrl: sr.remoteUrl,
+          workspaceId: sr.workspaceId,
+          defaultBranch: sr.defaultBranch,
+          tags: Array.from(new Set(sr.tags)).sort().slice(0, 24)
+        }
+      });
+
+      for (const [principalId, role] of Object.entries(sr.members)) {
+        if (principalId === sr.ownerId) continue;
+        events.push({
+          type: 'repo.role.granted',
+          actorId: actor.principalId,
+          tenantId: target.tenantId,
+          groupId: mappedGroupId,
+          repoId: newRepoId,
+          ownerId: sr.ownerId,
+          payload: { repoId: newRepoId, principalId, role }
+        });
+      }
+
+      let repoCopied = 0;
+      let repoSkipped = 0;
+      for (const ev of sourceEvents) {
+        if (ev.type !== 'stream.event.ingested' || ev.repoId !== sr.repoId) continue;
+        const rawSourceEventId =
+          typeof ev.payload.sourceEventId === 'string' && ev.payload.sourceEventId
+            ? ev.payload.sourceEventId
+            : ev.id;
+        if (seenSet.has(rawSourceEventId)) {
+          repoSkipped += 1;
+          continue;
+        }
+        seenSet.add(rawSourceEventId);
+        repoCopied += 1;
+        events.push({
+          type: 'stream.event.ingested',
+          actorId: actor.principalId,
+          tenantId: target.tenantId,
+          groupId: mappedGroupId,
+          repoId: newRepoId,
+          ownerId: sr.ownerId,
+          ...(ev.correlationId ? { correlationId: ev.correlationId } : {}),
+          ...(ev.causationId ? { causationId: ev.causationId } : {}),
+          timestamp: ev.timestamp,
+          payload: {
+            ...ev.payload,
+            repoId: newRepoId,
+            sourceEventId: rawSourceEventId,
+            mergedFromRepoId: sr.repoId
+          }
+        });
+      }
+
+      events.push({
+        type: 'repo.merged',
+        actorId: actor.principalId,
+        tenantId: target.tenantId,
+        groupId: mappedGroupId,
+        repoId: newRepoId,
+        ownerId: sr.ownerId,
+        payload: {
+          sourceRepoId: sr.repoId,
+          sourceSlug: sr.slug,
+          sourceName: sr.name,
+          sourceGroupId: sr.groupId,
+          targetRepoId: newRepoId,
+          targetGroupId: mappedGroupId,
+          mergedEventsCount: repoCopied,
+          duplicateEventsSkipped: repoSkipped,
+          mergedTags: Array.from(new Set(sr.tags)).sort().slice(0, 24)
+        }
+      });
+
+      targetRepos.push({
+        repoId: newRepoId,
+        groupId: mappedGroupId,
+        slug: newSlug,
+        name: newName,
+        ownerId: sr.ownerId,
+        workspaceId: sr.workspaceId,
+        remoteUrl: sr.remoteUrl,
+        tags: [...sr.tags]
+      });
+      mergedEventsCount += repoCopied;
+      duplicateEventsSkipped += repoSkipped;
+      reposMigrated += 1;
+    }
+  }
+
+  // 3. Archive all active groups in sourceTenant and merge tenant members onto targetTenant
+  for (const sg of sourceGroups) {
+    events.push({
+      type: 'group.archived',
+      actorId: actor.principalId,
+      tenantId: source.tenantId,
+      groupId: sg.groupId,
+      payload: { groupId: sg.groupId, mergedIntoTenantId: target.tenantId }
+    });
+  }
+
+  for (const [principalId, role] of Object.entries(source.members)) {
+    if (principalId === target.ownerId || target.members[principalId]) continue;
+    events.push({
+      type: 'tenant.role.granted',
+      actorId: actor.principalId,
+      tenantId: target.tenantId,
+      ownerId: target.ownerId,
+      payload: { tenantId: target.tenantId, principalId, role }
+    });
+  }
+
+  events.push({
+    type: 'tenant.merged',
+    actorId: actor.principalId,
+    tenantId: target.tenantId,
+    ownerId: target.ownerId,
+    payload: {
+      sourceTenantId: source.tenantId,
+      sourceSlug: source.slug,
+      sourceName: source.name,
+      targetTenantId: target.tenantId,
+      targetSlug: target.slug,
+      targetName: target.name,
+      groupsMerged,
+      groupsCreated,
+      reposMerged,
+      reposMigrated,
+      mergedEventsCount,
+      duplicateEventsSkipped
+    }
+  });
+
+  return {
+    events,
+    sourceTenantId: source.tenantId,
+    targetTenantId: target.tenantId,
+    groupsMerged,
+    groupsCreated,
+    reposMerged,
+    reposMigrated,
+    mergedEventsCount,
+    duplicateEventsSkipped
+  };
 }
 
 export function planGrantTenantRole(
@@ -804,12 +1468,22 @@ export function planCreateGroup(
   }
 
   const input = CreateGroupInputSchema.parse(rawInput);
+  const inputSlugKey = canonicalizeBridgeSlug(input.slug);
+  const inputNameKey = normalizeEntityNameKey(input.name);
   for (const existing of Object.values(projection.groups)) {
-    if (existing.tenantId === tenantId && existing.slug === input.slug && existing.status === 'active') {
+    if (existing.tenantId !== tenantId || existing.status !== 'active') continue;
+    if (existing.slug === input.slug || canonicalizeBridgeSlug(existing.slug) === inputSlugKey) {
       throw new BridgeError(
         409,
         'GROUP_SLUG_EXISTS',
-        `Group slug "${input.slug}" already exists in tenant "${tenant.slug}".`
+        `Group slug "${input.slug}" conflicts with existing category "${existing.slug}" in tenant "${tenant.slug}".`
+      );
+    }
+    if (normalizeEntityNameKey(existing.name) === inputNameKey) {
+      throw new BridgeError(
+        409,
+        'GROUP_NAME_EXISTS',
+        `Category name "${input.name.trim()}" already exists in tenant "${tenant.slug}".`
       );
     }
   }
@@ -829,7 +1503,7 @@ export function planCreateGroup(
           groupId,
           tenantId,
           slug: input.slug,
-          name: input.name,
+          name: input.name.trim(),
           description: input.description,
           ownerId: groupOwnerId
         }
@@ -849,6 +1523,9 @@ export function planUpdateGroup(
   if (!canManageGroup(projection, actor, groupId)) {
     throw new BridgeError(403, 'FORBIDDEN', 'Requires Group Owner or Tenant Owner authority.');
   }
+  if (group.status !== 'active') {
+    throw new BridgeError(409, 'GROUP_ARCHIVED', `Archived category "${groupId}" cannot be updated.`);
+  }
   const input = UpdateGroupInputSchema.parse(rawInput);
   if (isArchivedSystemGroup(group) && input.name !== undefined && input.name.trim() !== ARCHIVED_CATEGORY_NAME) {
     throw new BridgeError(
@@ -857,13 +1534,34 @@ export function planUpdateGroup(
       'The persistent "Archived" category cannot be renamed.'
     );
   }
+  if (input.name !== undefined) {
+    const nextNameKey = normalizeEntityNameKey(input.name);
+    for (const existing of Object.values(projection.groups)) {
+      if (
+        existing.groupId !== groupId &&
+        existing.tenantId === group.tenantId &&
+        existing.status === 'active' &&
+        normalizeEntityNameKey(existing.name) === nextNameKey
+      ) {
+        throw new BridgeError(
+          409,
+          'GROUP_NAME_EXISTS',
+          `Category name "${input.name.trim()}" already exists in this tenant.`
+        );
+      }
+    }
+  }
   return [
     {
       type: 'group.updated',
       actorId: actor.principalId,
       tenantId: group.tenantId,
       groupId,
-      payload: { groupId, ...input }
+      payload: {
+        groupId,
+        ...(input.name !== undefined ? { name: input.name.trim() } : {}),
+        ...(input.description !== undefined ? { description: input.description } : {})
+      }
     }
   ];
 }
@@ -1020,24 +1718,40 @@ export function planRegisterRepo(
     );
   }
 
+  const inputSlugKey = canonicalizeBridgeSlug(input.slug);
+  const inputNameKey = normalizeEntityNameKey(input.name);
+  const inputRemoteKey = normalizeRemoteUrlKey(input.remoteUrl);
+
   for (const existing of Object.values(projection.repos)) {
-    if (existing.groupId === groupId && existing.slug === input.slug && existing.status === 'active') {
-      throw new BridgeError(
-        409,
-        'REPO_SLUG_EXISTS',
-        `Repo slug "${input.slug}" already exists in group "${group.slug}".`
-      );
+    if (!isRepoEffectivelyActive(projection, existing.repoId)) continue;
+    if (existing.groupId === groupId) {
+      if (existing.slug === input.slug || canonicalizeBridgeSlug(existing.slug) === inputSlugKey) {
+        throw new BridgeError(
+          409,
+          'REPO_SLUG_EXISTS',
+          `Repo slug "${input.slug}" conflicts with existing stream "${existing.slug}" in group "${group.slug}".`
+        );
+      }
+      if (normalizeEntityNameKey(existing.name) === inputNameKey) {
+        throw new BridgeError(
+          409,
+          'REPO_NAME_EXISTS',
+          `Repo name "${input.name.trim()}" already exists in group "${group.slug}".`
+        );
+      }
     }
-    if (
-      input.workspaceId &&
-      existing.tenantId === group.tenantId &&
-      existing.workspaceId === input.workspaceId &&
-      existing.status === 'active'
-    ) {
+    if (input.workspaceId && existing.workspaceId === input.workspaceId) {
       throw new BridgeError(
         409,
         'REPO_WORKSPACE_EXISTS',
-        `Workspace "${input.workspaceId}" is already registered as stream "${existing.repoId}" in this tenant.`
+        `Workspace "${input.workspaceId}" is already registered as stream "${existing.repoId}" in tenant "${existing.tenantId}".`
+      );
+    }
+    if (inputRemoteKey && normalizeRemoteUrlKey(existing.remoteUrl) === inputRemoteKey) {
+      throw new BridgeError(
+        409,
+        'REPO_REMOTE_EXISTS',
+        `Remote repository "${input.remoteUrl}" is already registered as stream "${existing.repoId}".`
       );
     }
   }
@@ -1059,7 +1773,7 @@ export function planRegisterRepo(
           groupId,
           ownerId,
           slug: input.slug,
-          name: input.name,
+          name: input.name.trim(),
           description: input.description,
           remoteUrl: input.remoteUrl,
           workspaceId: input.workspaceId,
@@ -1087,7 +1801,31 @@ export function planUpdateRepo(
       'Requires Repo Owner, Group Owner, or Tenant Owner authority.'
     );
   }
+  if (repo.status !== 'active') {
+    throw new BridgeError(409, 'REPO_ARCHIVED', `Archived repository "${repoId}" cannot be updated.`);
+  }
   const input = UpdateRepoInputSchema.parse(rawInput);
+  const nextNameKey = input.name !== undefined ? normalizeEntityNameKey(input.name) : '';
+  const nextRemoteKey = input.remoteUrl !== undefined ? normalizeRemoteUrlKey(input.remoteUrl) : '';
+  if (nextNameKey || nextRemoteKey) {
+    for (const existing of Object.values(projection.repos)) {
+      if (existing.repoId === repoId || !isRepoEffectivelyActive(projection, existing.repoId)) continue;
+      if (nextNameKey && existing.groupId === repo.groupId && normalizeEntityNameKey(existing.name) === nextNameKey) {
+        throw new BridgeError(
+          409,
+          'REPO_NAME_EXISTS',
+          `Repo name "${input.name!.trim()}" already exists in this category.`
+        );
+      }
+      if (nextRemoteKey && normalizeRemoteUrlKey(existing.remoteUrl) === nextRemoteKey) {
+        throw new BridgeError(
+          409,
+          'REPO_REMOTE_EXISTS',
+          `Remote repository "${input.remoteUrl}" is already registered as stream "${existing.repoId}".`
+        );
+      }
+    }
+  }
   return [
     {
       type: 'repo.updated',
@@ -1096,7 +1834,11 @@ export function planUpdateRepo(
       groupId: repo.groupId,
       repoId,
       ownerId: repo.ownerId,
-      payload: { repoId, ...input }
+      payload: {
+        repoId,
+        ...input,
+        ...(input.name !== undefined ? { name: input.name.trim() } : {})
+      }
     }
   ];
 }
@@ -1142,18 +1884,28 @@ export function planMoveRepo(
   if (repo.groupId === targetGroup.groupId) {
     return [];
   }
+  const repoSlugKey = canonicalizeBridgeSlug(repo.slug);
+  const repoNameKey = normalizeEntityNameKey(repo.name);
   for (const existing of Object.values(projection.repos)) {
     if (
       existing.repoId !== repoId &&
       existing.groupId === targetGroup.groupId &&
-      existing.slug === repo.slug &&
-      existing.status === 'active'
+      isRepoEffectivelyActive(projection, existing.repoId)
     ) {
-      throw new BridgeError(
-        409,
-        'REPO_SLUG_EXISTS',
-        `Repo slug "${repo.slug}" already exists in category "${targetGroup.slug}".`
-      );
+      if (existing.slug === repo.slug || canonicalizeBridgeSlug(existing.slug) === repoSlugKey) {
+        throw new BridgeError(
+          409,
+          'REPO_SLUG_EXISTS',
+          `Repo slug "${repo.slug}" already exists in category "${targetGroup.slug}".`
+        );
+      }
+      if (normalizeEntityNameKey(existing.name) === repoNameKey) {
+        throw new BridgeError(
+          409,
+          'REPO_NAME_EXISTS',
+          `Repo name "${repo.name}" already exists in category "${targetGroup.slug}".`
+        );
+      }
     }
   }
   return [
@@ -1824,8 +2576,15 @@ export function planIngestStreamEvents(
       }
     } else {
       // Synthesize a valid, cryptographically chained Number One v1 StreamEvent
+      const id = item.sourceEventId?.trim() || generateUlid();
+      if (
+        item.sourceEventId &&
+        (projection.hasIngestedSourceEvent(repoId, id) || seenInBatch.has(id))
+      ) {
+        duplicateCount++;
+        continue;
+      }
       const nextSeq = expectedSeq + 1;
-      const id = generateUlid();
       const timestamp = item.timestamp ?? new Date().toISOString();
       const mergedPayload: Record<string, unknown> = { ...item.payload };
       if (item.promptId !== undefined) mergedPayload.promptId = item.promptId;

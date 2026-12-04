@@ -38,6 +38,7 @@ import {
   planIngestStreamEvents,
   planPrincipalGrant,
   planMergeRepo,
+  planMergeTenant,
   planMoveRepo,
   planRegisterDeviceKey,
   planRegisterPrincipal,
@@ -551,8 +552,55 @@ export class BridgeEngine {
   public async archiveTenant(actor: AuthenticatedPrincipal, tenantId: string) {
     return this.commandQueue.enqueue(async () => {
       const planned = planArchiveTenant(this.projection, actor, tenantId);
-      const events = await this.commitPlannedEvents(planned);
+      const events = await this.commitPlannedEvents(planned, {
+        coalesceSseToFinalEvent: true
+      });
       return { tenant: this.projection.tenants[tenantId]!, events };
+    });
+  }
+
+  public async mergeTenant(actor: AuthenticatedPrincipal, sourceTenantId: string, input: unknown) {
+    return this.commandQueue.enqueue(async () => {
+      const sourceStreamEventsByRepo = new Map<string, BridgeEvent[]>();
+      const sourceRepoIds = new Set(
+        Object.values(this.projection.repos)
+          .filter((r) => r.tenantId === sourceTenantId && r.status === 'active')
+          .map((r) => r.repoId)
+      );
+      if (sourceRepoIds.size > 0) {
+        for await (const ev of this.store.streamEvents(1)) {
+          if (ev.type === 'stream.event.ingested' && ev.repoId && sourceRepoIds.has(ev.repoId)) {
+            let list = sourceStreamEventsByRepo.get(ev.repoId);
+            if (!list) {
+              list = [];
+              sourceStreamEventsByRepo.set(ev.repoId, list);
+            }
+            list.push(ev);
+          }
+        }
+      }
+      const planned = planMergeTenant(
+        this.projection,
+        actor,
+        sourceTenantId,
+        input,
+        sourceStreamEventsByRepo
+      );
+      const events = await this.commitPlannedEvents(planned.events, {
+        coalesceSseToFinalEvent: true
+      });
+      return {
+        sourceTenantId: planned.sourceTenantId,
+        targetTenantId: planned.targetTenantId,
+        groupsMerged: planned.groupsMerged,
+        groupsCreated: planned.groupsCreated,
+        reposMerged: planned.reposMerged,
+        reposMigrated: planned.reposMigrated,
+        mergedEventsCount: planned.mergedEventsCount,
+        duplicateEventsSkipped: planned.duplicateEventsSkipped,
+        tenant: this.projection.tenants[planned.targetTenantId]!,
+        events
+      };
     });
   }
 
