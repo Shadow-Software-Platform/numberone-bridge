@@ -720,6 +720,8 @@
         </button>
       </div>
 
+      <div id="modal-cli-auth-notice" class="cmd-feedback ok" hidden role="status" aria-live="polite"></div>
+
       <!-- First-Time Local Admin Setup (Zero Cloud Required) -->
       <div id="modal-local-setup" class="modal-oauth-box modal-local-box" hidden>
         <div class="modal-section-heading">First-Time Local Admin Setup</div>
@@ -887,6 +889,50 @@
       <div id="settings-feedback" class="cmd-feedback" hidden role="status" aria-live="polite"></div>
 
       <div id="settings-panel-body" class="settings-body"></div>
+    </div>
+  </dialog>
+
+  <!-- CLI Device-Code Login Approval Modal (n1 bridge login / n1-bridge login) -->
+  <dialog id="cli-auth-dialog" class="modal-dialog" aria-labelledby="cli-auth-dialog-title">
+    <div class="modal-form">
+      <div class="modal-head-row">
+        <h2 class="modal-title" id="cli-auth-dialog-title">Approve CLI Login</h2>
+        <button type="button" id="cli-auth-close-btn" class="icon-btn" aria-label="Close CLI login dialog">
+          <svg class="glyph glyph-sm" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true"><path d="M4 4l8 8M12 4l-8 8"/></svg>
+        </button>
+      </div>
+
+      <p class="modal-desc">
+        Confirm that the verification code below matches your terminal. Approving saves a revocable credential in <code>~/.numberone/credentials.json</code> so future <code>n1</code> updates never ask for a token again.
+      </p>
+
+      <div class="cli-auth-code-box">
+        <span class="modal-label">Verification Code</span>
+        <code id="cli-auth-code-val" class="mono-stat cli-auth-code-val">----</code>
+      </div>
+
+      <div class="modal-oauth-box">
+        <dl class="cli-auth-meta-grid">
+          <dt>Client</dt>
+          <dd id="cli-auth-device">—</dd>
+          <dt>Host</dt>
+          <dd id="cli-auth-host">—</dd>
+          <dt>Authorizing As</dt>
+          <dd id="cli-auth-account">—</dd>
+        </dl>
+      </div>
+
+      <label class="modal-field">
+        <span class="modal-label">Credential Label</span>
+        <input type="text" id="cli-auth-label-input" class="text-input" maxlength="80" placeholder="n1-cli:workstation" autocomplete="off" />
+      </label>
+
+      <div id="cli-auth-feedback" class="cmd-feedback" hidden role="status" aria-live="polite"></div>
+
+      <div class="modal-actions">
+        <button type="button" id="cli-auth-deny-btn" class="btn btn-ghost">Deny</button>
+        <button type="button" id="cli-auth-approve-btn" class="btn btn-accent">Approve CLI Login</button>
+      </div>
     </div>
   </dialog>
 

@@ -13,6 +13,12 @@ import { NumberOneWorkspaceConnector } from './connector/workspace-connector.js'
 import { hashPassword, MIN_LOCAL_PASSWORD_LENGTH } from './core/password.js';
 import { BridgeEngine } from './engine/bridge-engine.js';
 import {
+  listSavedBridgeCredentials,
+  performCliBridgeLogin,
+  removeBridgeCredential,
+  resolveSavedBridgeCredential
+} from './runtime/cli-credentials.js';
+import {
   DEFAULT_BRIDGE_PORT,
   VIEWER_PRODUCT_NAME,
   resolveBridgeServiceConfig,
@@ -29,6 +35,7 @@ import {
 import { BridgeHttpServer } from './server/http-server.js';
 import { BridgeStreamSimulator } from './simulator/stream-simulator.js';
 import { runBridgeMainViewer } from './viewer/cli.js';
+import { launchBrowserOrAppWindow } from './viewer/web-proxy.js';
 
 interface ParsedArgs {
   command: string;
@@ -40,6 +47,9 @@ interface ParsedArgs {
 const KNOWN_COMMANDS = new Set([
   'setup',
   'serve',
+  'login',
+  'logout',
+  'whoami',
   'connect',
   'connect-antigravity',
   'verify',
@@ -117,6 +127,9 @@ Event-sourced, non-blocking aggregation bridge & real-time SSE control plane for
 Usage:
   n1-bridge setup [options]       First-time setup wizard (Step 1: Admin email, Step 2: Local admin password — zero cloud needed!)
   n1-bridge serve [options]       Start the non-blocking HTTP/HTTPS + SSE service (serves ${VIEWER_PRODUCT_NAME} on :${DEFAULT_BRIDGE_PORT})
+  n1-bridge login [options]       Sign in once via browser (Google / Device Key / Local) or key-file and save to ~/.numberone/credentials.json
+  n1-bridge whoami [options]      Show saved Bridge credentials and verify live authentication
+  n1-bridge logout [options]      Remove saved Bridge credentials (and revoke CLI token by default)
   n1-bridge viewer [options]      Launch ${VIEWER_PRODUCT_NAME} (Linux CLI HUD, Windows desktop/web proxy, or embedded)
   n1-bridge service <action>      Generate service descriptors or probe a running Bridge service
   n1-bridge connect [options]     Watch a local .numberone workspace and ship events to Bridge
@@ -498,15 +511,168 @@ async function main(): Promise<void> {
     return;
   }
 
+  if (command === 'login') {
+    const profileDir = stringFlag(flags, 'profile-dir');
+    const resolved = await resolveSavedBridgeCredential({
+      bridgeUrl: stringFlag(flags, 'bridge-url') ?? stringFlag(flags, 'url'),
+      profileDir,
+      defaultBridgeUrlFallback: `http://127.0.0.1:${DEFAULT_BRIDGE_PORT}`
+    });
+    const noBrowser = boolFlag(flags, 'no-browser');
+    const asJson = boolFlag(flags, 'json');
+    const timeoutRaw = stringFlag(flags, 'timeout-ms');
+    const timeoutMs = timeoutRaw ? Number.parseInt(timeoutRaw, 10) : undefined;
+    const result = await performCliBridgeLogin({
+      bridgeUrl: resolved.bridgeUrl,
+      token: stringFlag(flags, 'token'),
+      keyFilePath: stringFlag(flags, 'key-file'),
+      deviceKey: stringFlag(flags, 'device-key'),
+      email: stringFlag(flags, 'email'),
+      password: stringFlag(flags, 'password'),
+      label: stringFlag(flags, 'label'),
+      client: 'n1-bridge-cli',
+      setDefault: boolFlag(flags, 'default') || undefined,
+      profileDir,
+      timeoutMs: Number.isFinite(timeoutMs) ? timeoutMs : undefined,
+      onVerificationPrompt: ({ userCode, verificationUrl }) => {
+        if (!asJson) {
+          console.log(`\nOpen this URL in your browser to approve CLI login (code: ${userCode}):`);
+          console.log(`  ${verificationUrl}\n`);
+          console.log('Waiting for approval (sign in with Google, 1-Click Device Key, or Local Auth)...');
+        }
+        if (!noBrowser) {
+          try {
+            launchBrowserOrAppWindow(verificationUrl, { appWindow: false });
+          } catch {
+            // Headless / SSH environment — URL already printed above
+          }
+        }
+      }
+    });
+    if (asJson) {
+      console.log(JSON.stringify(result, null, 2));
+    } else {
+      console.log(
+        `[n1-bridge login] Signed in to ${result.bridgeUrl} as ${result.displayName} (${result.principalId}${result.isSystemAdmin ? ', system_admin' : ''}).`
+      );
+      console.log(`  Credentials saved to ${result.filePath} (mode 0600, survives all n1 / n1-bridge updates).`);
+    }
+    return;
+  }
+
+  if (command === 'whoami') {
+    const profileDir = stringFlag(flags, 'profile-dir');
+    const asJson = boolFlag(flags, 'json');
+    const listed = await listSavedBridgeCredentials({ profileDir });
+    const explicitUrl = stringFlag(flags, 'bridge-url') ?? stringFlag(flags, 'url');
+    const resolved = await resolveSavedBridgeCredential({
+      bridgeUrl: explicitUrl,
+      token: stringFlag(flags, 'token'),
+      profileDir
+    });
+    let liveActor: Record<string, unknown> | null = null;
+    let liveError: string | null = null;
+    if (resolved.token) {
+      try {
+        const res = await fetch(`${resolved.bridgeUrl}/api/v1/me`, {
+          headers: { Accept: 'application/json', Authorization: `Bearer ${resolved.token}` },
+          signal: AbortSignal.timeout(10_000)
+        });
+        const text = await res.text();
+        const data = text ? (JSON.parse(text) as { actor?: Record<string, unknown>; error?: { message?: string } }) : {};
+        if (res.ok && data.actor) {
+          liveActor = data.actor;
+        } else {
+          liveError = data.error?.message || `HTTP ${res.status}`;
+        }
+      } catch (err) {
+        liveError = err instanceof Error ? err.message : String(err);
+      }
+    }
+    const payload = {
+      credentialsFile: listed.filePath,
+      defaultBridgeUrl: listed.defaultBridgeUrl,
+      targetBridgeUrl: resolved.bridgeUrl,
+      authSource: resolved.source,
+      authenticated: Boolean(liveActor),
+      actor: liveActor,
+      ...(liveError ? { error: liveError } : {}),
+      savedBridges: listed.entries
+    };
+    if (asJson) {
+      console.log(JSON.stringify(payload, null, 2));
+    } else {
+      console.log(`Credentials file: ${listed.filePath}`);
+      console.log(`Target Bridge:    ${resolved.bridgeUrl} (source: ${resolved.source})`);
+      if (liveActor) {
+        console.log(
+          `Authenticated as: ${String(liveActor.displayName ?? liveActor.principalId)} (${String(liveActor.principalId)})`
+        );
+      } else {
+        console.log(`Authenticated:    no${liveError ? ` (${liveError})` : ''}`);
+      }
+    }
+    if (!liveActor && resolved.source !== 'none') {
+      process.exitCode = 1;
+    }
+    return;
+  }
+
+  if (command === 'logout') {
+    const profileDir = stringFlag(flags, 'profile-dir');
+    const all = boolFlag(flags, 'all');
+    const noRevoke = boolFlag(flags, 'no-revoke');
+    const asJson = boolFlag(flags, 'json');
+    const targetUrl = stringFlag(flags, 'bridge-url') ?? stringFlag(flags, 'url');
+    const { removed, filePath } = await removeBridgeCredential(targetUrl, { profileDir, all });
+    const revokedTokenIds: string[] = [];
+    if (!noRevoke) {
+      for (const entry of removed) {
+        if (!entry.tokenId || !entry.token) continue;
+        try {
+          const res = await fetch(
+            `${entry.bridgeUrl}/api/v1/tokens/${encodeURIComponent(entry.tokenId)}`,
+            {
+              method: 'DELETE',
+              headers: { Accept: 'application/json', Authorization: `Bearer ${entry.token}` },
+              signal: AbortSignal.timeout(10_000)
+            }
+          );
+          if (res.ok) revokedTokenIds.push(entry.tokenId);
+        } catch {
+          // Best-effort remote revocation; local credentials already removed
+        }
+      }
+    }
+    const out = {
+      ok: true,
+      credentialsFile: filePath,
+      removedBridges: removed.map((r) => r.bridgeUrl),
+      revokedTokenIds
+    };
+    if (asJson) {
+      console.log(JSON.stringify(out, null, 2));
+    } else if (removed.length === 0) {
+      console.log(`[n1-bridge logout] No saved Bridge credentials matched.`);
+    } else {
+      console.log(
+        `[n1-bridge logout] Removed ${removed.length} saved credential(s) from ${filePath}${revokedTokenIds.length > 0 ? ` (revoked ${revokedTokenIds.length} token(s) on Bridge)` : ''}.`
+      );
+    }
+    return;
+  }
+
   if (command === 'connect') {
     const workspaceDir = stringFlag(flags, 'workspace', '.')!;
-    const bridgeUrl = stringFlag(
-      flags,
-      'bridge-url',
-      process.env.BRIDGE_URL ?? `http://127.0.0.1:${DEFAULT_BRIDGE_PORT}`
-    )!;
+    const resolvedCred = await resolveSavedBridgeCredential({
+      bridgeUrl: stringFlag(flags, 'bridge-url'),
+      token: stringFlag(flags, 'token'),
+      profileDir: stringFlag(flags, 'profile-dir'),
+      defaultBridgeUrlFallback: `http://127.0.0.1:${DEFAULT_BRIDGE_PORT}`
+    });
+    const bridgeUrl = resolvedCred.bridgeUrl;
     const repoId = stringFlag(flags, 'repo-id', process.env.BRIDGE_REPO_ID);
-    const token = stringFlag(flags, 'token', process.env.BRIDGE_TOKEN);
+    const token = resolvedCred.token;
     const principalHeader = stringFlag(flags, 'principal', process.env.BRIDGE_PRINCIPAL);
     const once = boolFlag(flags, 'once');
 
@@ -555,17 +721,19 @@ async function main(): Promise<void> {
   }
 
   if (command === 'connect-antigravity') {
-    const bridgeUrl = stringFlag(
-      flags,
-      'bridge-url',
-      process.env.BRIDGE_URL ?? `http://127.0.0.1:${DEFAULT_BRIDGE_PORT}`
-    )!;
+    const resolvedCred = await resolveSavedBridgeCredential({
+      bridgeUrl: stringFlag(flags, 'bridge-url'),
+      token: stringFlag(flags, 'token'),
+      profileDir: stringFlag(flags, 'profile-dir'),
+      defaultBridgeUrlFallback: `http://127.0.0.1:${DEFAULT_BRIDGE_PORT}`
+    });
+    const bridgeUrl = resolvedCred.bridgeUrl;
     const repoId = stringFlag(
       flags,
       'repo-id',
       process.env.BRIDGE_REPO_ID ?? process.env.REPO_ANTIGRAVITY_CHATS_ID
     );
-    const token = stringFlag(flags, 'token', process.env.BRIDGE_TOKEN);
+    const token = resolvedCred.token;
     const principalHeader = stringFlag(flags, 'principal', process.env.BRIDGE_PRINCIPAL);
     const brainDirsRaw = stringFlag(flags, 'brain-dir', process.env.ANTIGRAVITY_BRAIN_DIR);
     const brainDirs = brainDirsRaw

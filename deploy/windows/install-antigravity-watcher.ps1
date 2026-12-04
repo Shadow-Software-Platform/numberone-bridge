@@ -1,13 +1,11 @@
 [CmdletBinding()]
 param(
-  [Parameter(Mandatory = $true)]
-  [string]$BridgeUrl,
+  [string]$BridgeUrl = "",
 
   [Parameter(Mandatory = $true)]
   [string]$RepoId,
 
-  [Parameter(Mandatory = $true)]
-  [string]$Token,
+  [string]$Token = "",
 
   [string]$Principal = "user:$env:USERNAME",
   [string]$BrainDir = "",
@@ -17,6 +15,40 @@ param(
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
+
+# Auto-discover saved credentials from ~/.numberone/credentials.json if -BridgeUrl or -Token were omitted
+$ProfileDir = if ($env:N1_PROFILE_DIR) { $env:N1_PROFILE_DIR } else { Join-Path $HOME ".numberone" }
+$CredsFile = Join-Path $ProfileDir "credentials.json"
+if (([string]::IsNullOrWhiteSpace($BridgeUrl) -or [string]::IsNullOrWhiteSpace($Token)) -and (Test-Path $CredsFile)) {
+  try {
+    $CredsJson = Get-Content -Path $CredsFile -Raw | ConvertFrom-Json
+    $TargetKey = ""
+    if (-not [string]::IsNullOrWhiteSpace($BridgeUrl)) {
+      $u = [Uri]$BridgeUrl
+      $TargetKey = ($u.GetLeftPart([UriPartial]::Authority) + $u.AbsolutePath).TrimEnd('/')
+    } elseif ($CredsJson.defaultBridgeUrl) {
+      $TargetKey = [string]$CredsJson.defaultBridgeUrl
+    }
+    if ($CredsJson.bridges) {
+      $Matched = $null
+      if ($TargetKey -and $CredsJson.bridges.PSObject.Properties[$TargetKey]) {
+        $Matched = $CredsJson.bridges.PSObject.Properties[$TargetKey].Value
+      } else {
+        $FirstProp = $CredsJson.bridges.PSObject.Properties | Select-Object -First 1
+        if ($FirstProp) { $Matched = $FirstProp.Value }
+      }
+      if ($Matched) {
+        if ([string]::IsNullOrWhiteSpace($BridgeUrl) -and $Matched.bridgeUrl) { $BridgeUrl = [string]$Matched.bridgeUrl }
+        if ([string]::IsNullOrWhiteSpace($Token) -and $Matched.token) { $Token = [string]$Matched.token }
+        Write-Host "[n1-bridge] Loaded saved Bridge credentials from $CredsFile (no manual token needed)."
+      }
+    }
+  } catch { }
+}
+
+if ([string]::IsNullOrWhiteSpace($BridgeUrl) -or [string]::IsNullOrWhiteSpace($Token)) {
+  throw "BridgeUrl and Token are required. Run 'n1 bridge login --bridge-url http://<host>:8080' once to save credentials automatically, or pass -BridgeUrl and -Token."
+}
 
 $NodeCmd = Get-Command node -ErrorAction SilentlyContinue
 if (-not $NodeCmd) {

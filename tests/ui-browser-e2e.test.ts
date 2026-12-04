@@ -1978,6 +1978,109 @@ describeBrowser('Real Headless Chromium Browser E2E — Category Maintenance, Mo
     );
     expect(forbiddenReads).toEqual([]);
   }, 45_000);
+
+  it('completes real Chromium CLI device-code browser approval (?cliAuth=XXXX-XXXX) via Local Auth and delivers a live CLI token once', async () => {
+    const dataDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'n1b-e2e-cliauth-'));
+    tempDirs.push(dataDir);
+
+    const engine = new BridgeEngine({ dataDir, sse: { heartbeatMs: 60_000 } });
+    const server = new BridgeHttpServer({
+      engine,
+      host: '127.0.0.1',
+      port: 0,
+      auth: {
+        allowDevHeaderAuth: false,
+        localAuth: {
+          adminEmails: ['onimurasame@gmail.com'],
+          adminPassword: 'e2e-cli-login-pass'
+        }
+      }
+    });
+    activeServers.push(server);
+    const { url } = await server.listen();
+
+    // 1. CLI initiates device-code login -> gets verificationUrl (?cliAuth=XXXX-XXXX)
+    const startRes = await fetch(`${url}/api/v1/auth/cli/start`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        client: 'numberone-cli',
+        hostname: 'antigravity-devbox',
+        deviceName: 'n1 on antigravity-devbox'
+      })
+    });
+    expect(startRes.status).toBe(201);
+    const started = (await startRes.json()) as {
+      requestId: string;
+      pollSecret: string;
+      userCode: string;
+      verificationUrl: string;
+    };
+
+    // 2. Real Chromium opens verificationUrl while signed out -> auto-opens #token-dialog with CLI notice
+    const browser = await MinimalCdpClient.launch(started.verificationUrl);
+    await browser.waitForCondition(
+      `document.getElementById('token-dialog')?.open === true && document.getElementById('modal-cli-auth-notice')?.hidden === false && document.getElementById('modal-cli-auth-notice')?.textContent?.includes('${started.userCode}')`,
+      10_000,
+      'sign-in dialog auto-opened with CLI verification code notice'
+    );
+
+    // 3. User signs in with Local Email + Password -> #cli-auth-dialog opens automatically!
+    await browser.eval(`(() => {
+      document.getElementById('local-login-email').value = 'onimurasame@gmail.com';
+      document.getElementById('local-login-password').value = 'e2e-cli-login-pass';
+      document.getElementById('local-login-submit-btn').click();
+    })()`);
+
+    await browser.waitForCondition(
+      `document.getElementById('cli-auth-dialog')?.open === true && document.getElementById('cli-auth-code-val')?.textContent?.trim() === '${started.userCode}' && document.getElementById('cli-auth-approve-btn')?.disabled === false`,
+      10_000,
+      'CLI approval dialog opened with matching userCode and enabled Approve button'
+    );
+
+    const hostText = await browser.eval<string>(`document.getElementById('cli-auth-host')?.textContent?.trim()`);
+    expect(hostText).toBe('antigravity-devbox');
+
+    // 4. User clicks Approve CLI Login
+    await browser.eval(`document.getElementById('cli-auth-approve-btn').click()`);
+    await browser.waitForCondition(
+      `document.getElementById('cli-auth-feedback')?.hidden === false && document.getElementById('cli-auth-feedback')?.textContent?.includes('Approved')`,
+      8000,
+      'CLI approval confirmation feedback rendered'
+    );
+
+    // 5. CLI polls /api/v1/auth/cli/poll -> receives valid live token once and authenticates /api/v1/me!
+    const pollRes = await fetch(`${url}/api/v1/auth/cli/poll`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ requestId: started.requestId, pollSecret: started.pollSecret })
+    });
+    expect(pollRes.status).toBe(200);
+    const pollJson = (await pollRes.json()) as {
+      status: string;
+      token: string;
+      actor: { principalId: string; isSystemAdmin: boolean };
+    };
+    expect(pollJson.status).toBe('approved');
+    expect(pollJson.token.startsWith('n1b_')).toBe(true);
+    expect(pollJson.actor.isSystemAdmin).toBe(true);
+
+    const meRes = await fetch(`${url}/api/v1/me`, {
+      headers: { Authorization: `Bearer ${pollJson.token}` }
+    });
+    expect(meRes.status).toBe(200);
+
+    // Zero browser errors & zero REST read-polling
+    expect(browser.consoleErrors).toEqual([]);
+    expect(browser.pageErrors).toEqual([]);
+    const forbiddenReads = browser.networkRequests.filter(
+      (r) =>
+        r.method === 'GET' &&
+        /\/api\/v1\/(aggregations|repos|events|tenants|groups|principals)/.test(r.url)
+    );
+    expect(forbiddenReads).toEqual([]);
+  }, 45_000);
 });
+
 
 

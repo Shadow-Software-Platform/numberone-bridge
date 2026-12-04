@@ -65,7 +65,14 @@ All `/api/v1/*` endpoints except `/api/v1/health*`, `/api/v1/auth/*` (and `/api/
 - `POST /api/v1/users` (alias `POST /api/v1/principals`) — Add user (`{ displayName, email?, principalId?, kind?, isAdmin?, password? }`; `isAdmin` requires System Admin).
 - `PATCH /api/v1/users/:principalId` (alias `PATCH /api/v1/principals/:principalId`) — Update user (`{ displayName?, email?, kind?, isAdmin?, password? }`).
 - `DELETE /api/v1/users/:principalId` (alias `DELETE /api/v1/principals/:principalId`) — Soft-delete user (`principal.deleted`), atomically revoking all active API tokens and Device Security Keys and blocking active sessions (System Admin only; protects `system:admin` and self-delete).
+- `GET /api/v1/tokens` — List active sanitized API tokens visible to the caller (`tokenHash` strictly omitted).
 - `POST /api/v1/tokens` — Issue an event-sourced SHA-256-hashed bearer API token (`n1b_...`, raw value returned once).
+- `DELETE /api/v1/tokens/:tokenId` — Revoke an active API token (`principal.token.revoked`; owner or System Admin).
+- `POST /api/v1/auth/cli/start` — Start a rate-limited, single-use CLI device-code login flow returning `{ requestId, pollSecret, userCode, verificationUrl, expiresAt, pollIntervalMs }` (`201`).
+- `POST /api/v1/auth/cli/poll` — Poll CLI login authorization status with `{ requestId, pollSecret }`; returns `202` while pending, `200` with one-time revocable `token` on approval (immediately wiping memory on delivery), `403` on denial, or `410` on expiry/consumption.
+- `POST /api/v1/auth/cli/exchange` — Headless non-browser CLI exchange accepting `{ deviceKey: "n1b_dkey_...", label? }` or `{ email, password, label? }` and minting a revocable event-sourced API token (`201`).
+- `GET /api/v1/auth/cli/pending/:userCode` — Authenticated browser inspection of pending CLI login metadata (never exposes `pollSecret` or `requestId`).
+- `POST /api/v1/auth/cli/approve` / `POST /api/v1/auth/cli/deny` — Authenticated, CSRF-protected browser approval (works with Google OAuth, 1-Click Device Security Key, or Local Email + Password sessions) or denial of a pending CLI login request.
 
 ### Multi-Dimensional Aggregations
 - `GET /api/v1/aggregations?groupBy=tenant|group|owner&tenantId=&groupId=&ownerId=&repoId=&search=&includeArchived=false`
