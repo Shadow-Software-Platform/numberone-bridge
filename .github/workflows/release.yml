@@ -11,6 +11,11 @@ on:
         type: boolean
         required: false
         default: true
+      check_oidc:
+        description: 'When dry_run=true, probe npm OIDC Trusted Publishing token exchange and print non-secret claims & exact registry diagnostics'
+        type: boolean
+        required: false
+        default: true
       npm_tag:
         description: "npm dist-tag ('auto' uses 'latest' for stable semver and 'next' for prereleases)"
         type: choice
@@ -44,6 +49,7 @@ jobs:
       npm_tag: ${{ steps.meta.outputs.npm_tag }}
       is_prerelease: ${{ steps.meta.outputs.is_prerelease }}
       dry_run: ${{ steps.meta.outputs.dry_run }}
+      check_oidc: ${{ steps.meta.outputs.check_oidc }}
     steps:
       - name: Harden Runner
         uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
@@ -67,11 +73,19 @@ jobs:
           REF_NAME: ${{ github.ref_name }}
           FULL_REF: ${{ github.ref }}
           INPUT_DRY_RUN: ${{ inputs.dry_run }}
+          INPUT_CHECK_OIDC: ${{ inputs.check_oidc }}
           INPUT_NPM_TAG: ${{ inputs.npm_tag }}
         run: |
           set -euo pipefail
           PKG_NAME="$(node -p "JSON.parse(require('node:fs').readFileSync('package.json','utf8')).name")"
           PKG_VERSION="$(node -p "JSON.parse(require('node:fs').readFileSync('package.json','utf8')).version")"
+          LOCK_ROOT_VERSION="$(node -p "JSON.parse(require('node:fs').readFileSync('package-lock.json','utf8')).version")"
+          LOCK_PKG_VERSION="$(node -p "JSON.parse(require('node:fs').readFileSync('package-lock.json','utf8')).packages[''].version")"
+
+          if [ "$LOCK_ROOT_VERSION" != "$PKG_VERSION" ] || [ "$LOCK_PKG_VERSION" != "$PKG_VERSION" ]; then
+            echo "package-lock.json version mismatch (root=${LOCK_ROOT_VERSION}, packages['']=${LOCK_PKG_VERSION}, package.json=${PKG_VERSION})" >&2
+            exit 1
+          fi
 
           if ! printf '%s' "$PKG_VERSION" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'; then
             echo "Invalid semver in package.json: $PKG_VERSION" >&2
@@ -87,6 +101,11 @@ jobs:
           DRY_RUN="false"
           if [ "$EVENT_NAME" = "workflow_dispatch" ] && [ "${INPUT_DRY_RUN:-true}" = "true" ]; then
             DRY_RUN="true"
+          fi
+
+          CHECK_OIDC="false"
+          if [ "$EVENT_NAME" = "workflow_dispatch" ] && [ "${INPUT_CHECK_OIDC:-true}" = "true" ]; then
+            CHECK_OIDC="true"
           fi
 
           NPM_TAG="${INPUT_NPM_TAG:-auto}"
@@ -122,11 +141,12 @@ jobs:
             echo "npm_tag=${NPM_TAG}"
             echo "is_prerelease=${IS_PRERELEASE}"
             echo "dry_run=${DRY_RUN}"
+            echo "check_oidc=${CHECK_OIDC}"
           } >> "$GITHUB_OUTPUT"
 
-          echo "Release metadata: package=${PKG_NAME} version=${PKG_VERSION} tag=${RELEASE_TAG} npm_tag=${NPM_TAG} prerelease=${IS_PRERELEASE} dry_run=${DRY_RUN}"
+          echo "Release metadata: package=${PKG_NAME} version=${PKG_VERSION} tag=${RELEASE_TAG} npm_tag=${NPM_TAG} prerelease=${IS_PRERELEASE} dry_run=${DRY_RUN} check_oidc=${CHECK_OIDC}"
 
-      - name: Install, Typecheck, Build, Test, Audit & Verify Workflows
+      - name: Install, Typecheck, Build, Test, Audit & Verify Preflight/Workflows
         run: |
           set -euo pipefail
           npm ci
@@ -135,6 +155,7 @@ jobs:
           npm test
           npm audit --audit-level=high
           npm run verify:workflows
+          npm run preflight
 
       - name: Tarball Install Smoke Test, CycloneDX SBOM & npm Publish Dry Run
         env:
@@ -147,14 +168,107 @@ jobs:
           SMOKE_DIR="$(mktemp -d)"
           trap 'rm -rf "$PACK_DIR" "$SMOKE_DIR"' EXIT
           TGZ="$(npm pack --pack-destination "$PACK_DIR" | tail -n 1)"
+          if tar -tzf "$PACK_DIR/$TGZ" | grep -Eq '\.map$'; then
+            echo "Unexpected .map files included in packed npm tarball" >&2
+            exit 1
+          fi
           npm sbom --sbom-format cyclonedx --omit=dev > "$PACK_DIR/sbom.cdx.json"
           (cd "$PACK_DIR" && sha256sum "$TGZ" sbom.cdx.json > SHA256SUMS.txt)
-          npm --prefix "$SMOKE_DIR" install --omit=dev --ignore-scripts "$PACK_DIR/$TGZ"
-          test "$("$SMOKE_DIR/node_modules/.bin/n1-bridge" --version)" = "$PKG_VERSION"
-          test "$("$SMOKE_DIR/node_modules/.bin/numberone-bridge" --version)" = "$PKG_VERSION"
-          "$SMOKE_DIR/node_modules/.bin/n1-bridge" --help >/dev/null
-          PKG_ENTRY="$SMOKE_DIR/node_modules/$PKG_NAME/dist/index.js" node -e "import(process.env.PKG_ENTRY).then(m => { if (!m.BridgeEngine || !m.BridgeHttpServer) process.exit(1); })"
-          npm publish --dry-run --access public --tag "$NPM_TAG" --ignore-scripts
+          PKG_DIR="$SMOKE_DIR/node_modules/$PKG_NAME"
+          mkdir -p "$PKG_DIR"
+          tar -xzf "$PACK_DIR/$TGZ" --strip-components=1 -C "$PKG_DIR"
+          cp package-lock.json "$PKG_DIR/package-lock.json"
+          npm --prefix "$PKG_DIR" ci --omit=dev --ignore-scripts
+          node -e "const p=JSON.parse(require('node:fs').readFileSync(process.argv[1],'utf8')); if (p.bin?.['n1-bridge'] !== 'dist/cli.js' || p.bin?.['numberone-bridge'] !== 'dist/cli.js' || p.bin?.['bridge-main-viewer'] !== 'dist/viewer/cli.js') process.exit(1);" "$PKG_DIR/package.json"
+          test "$(node "$PKG_DIR/dist/cli.js" --version)" = "$PKG_VERSION"
+          node "$PKG_DIR/dist/cli.js" --help >/dev/null
+          (cd "$SMOKE_DIR" && PKG_NAME="$PKG_NAME" node --input-type=module -e "const m = await import(process.env.PKG_NAME); if (!m.BridgeEngine || !m.BridgeHttpServer) process.exit(1);")
+          npm publish --dry-run --access public --tag "$NPM_TAG" --ignore-scripts "$PACK_DIR/$TGZ"
+
+  preflight-oidc:
+    name: Preflight npm OIDC Trusted Publishing
+    needs: verify
+    if: ${{ needs.verify.outputs.dry_run == 'true' && needs.verify.outputs.check_oidc == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    environment:
+      name: npm
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Harden Runner
+        uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
+        with:
+          egress-policy: audit
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: '24'
+          package-manager-cache: false
+
+      - name: Probe npm OIDC Trusted Publishing Exchange (Non-Secret Diagnostics)
+        env:
+          PKG_NAME: ${{ needs.verify.outputs.package_name }}
+          NPM_BOOTSTRAP_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          set -euo pipefail
+          node --input-type=module -e '
+            const pkg = process.env.PKG_NAME;
+            const hasTokenSecret = Boolean(process.env.NPM_BOOTSTRAP_TOKEN);
+            const reqUrl = process.env.ACTIONS_ID_TOKEN_REQUEST_URL;
+            const reqToken = process.env.ACTIONS_ID_TOKEN_REQUEST_TOKEN;
+            if (!reqUrl || !reqToken) {
+              console.error("Missing ACTIONS_ID_TOKEN_REQUEST_URL/TOKEN (ensure permissions: id-token: write).");
+              process.exit(1);
+            }
+            const u = new URL(reqUrl);
+            u.searchParams.append("audience", "npm:registry.npmjs.org");
+            const idRes = await fetch(u.href, {
+              headers: { Accept: "application/json", Authorization: `Bearer ${reqToken}` }
+            });
+            const idJson = await idRes.json();
+            if (!idRes.ok || !idJson?.value) {
+              console.error(`Failed to request GitHub OIDC ID token (HTTP ${idRes.status}).`);
+              process.exit(1);
+            }
+            const idToken = String(idJson.value);
+            console.log(`::add-mask::${idToken}`);
+            const parts = idToken.split(".");
+            const claims = JSON.parse(Buffer.from(parts[1], "base64url").toString("utf8"));
+            console.log("GitHub OIDC claims presented to npm:", JSON.stringify({
+              repository: claims.repository,
+              repository_owner: claims.repository_owner,
+              repository_visibility: claims.repository_visibility,
+              job_workflow_ref: claims.job_workflow_ref,
+              environment: claims.environment ?? "(none)",
+              ref: claims.ref,
+              aud: claims.aud
+            }, null, 2));
+
+            const escapedPkg = encodeURIComponent(pkg).replace(/^%40/, "@");
+            const exRes = await fetch(`https://registry.npmjs.org/-/npm/v1/oidc/token/exchange/package/${escapedPkg}`, {
+              method: "POST",
+              headers: { Accept: "application/json", Authorization: `Bearer ${idToken}` }
+            });
+            const exText = await exRes.text();
+            let exBody = {};
+            try { exBody = JSON.parse(exText); } catch {}
+            if (exBody && typeof exBody.token === "string") {
+              console.log(`::add-mask::${exBody.token}`);
+              console.log(`✅ npm OIDC Trusted Publishing exchange SUCCEEDED (HTTP ${exRes.status}) for ${pkg}!`);
+              process.exit(0);
+            }
+            const errMsg = exBody?.message || exBody?.error || exText.slice(0, 300) || "Unknown registry error";
+            console.error(`❌ npm OIDC Trusted Publishing exchange FAILED (HTTP ${exRes.status}) for ${pkg}: ${errMsg}`);
+            console.error(`   NPM_TOKEN fallback secret present: ${hasTokenSecret}`);
+            console.error(`   For an unpublished package, publish once with NPM_TOKEN or configure Trusted Publishing at https://www.npmjs.com/package/${pkg}/settings :`);
+            console.error(`     Organization/user: ${claims.repository_owner}`);
+            console.error(`     Repository:        ${String(claims.repository || "").split("/")[1] || "numberone-bridge"}`);
+            console.error(`     Workflow filename: release.yml`);
+            console.error(`     Environment name:  ${claims.environment || "npm"}`);
+            process.exit(hasTokenSecret ? 0 : 1);
+          '
 
   publish-npm:
     name: Publish to npm
@@ -200,11 +314,47 @@ jobs:
             }
           '
 
-      - name: Clean Install & Build
+      - name: Clean Install, Build & Pack Canonical Release Tarball & SBOM
+        env:
+          PKG_NAME: ${{ needs.verify.outputs.package_name }}
+          PKG_VERSION: ${{ needs.verify.outputs.version }}
+          RELEASE_TAG: ${{ needs.verify.outputs.release_tag }}
+          NPM_TAG: ${{ needs.verify.outputs.npm_tag }}
+          IS_PRERELEASE: ${{ needs.verify.outputs.is_prerelease }}
+          REPO_SLUG: ${{ github.repository }}
         run: |
           set -euo pipefail
           npm ci --ignore-scripts
           npm run build
+          mkdir -p release-artifacts
+          TGZ="$(npm pack --pack-destination release-artifacts | tail -n 1)"
+          npm sbom --sbom-format cyclonedx --omit=dev > release-artifacts/sbom.cdx.json
+          TGZ_SHA256="$(sha256sum "release-artifacts/$TGZ" | awk '{print $1}')"
+          TGZ_NAME="$TGZ" TGZ_SHA256="$TGZ_SHA256" node -e '
+            const fs = require("node:fs");
+            const manifest = {
+              schemaVersion: 1,
+              packageName: process.env.PKG_NAME,
+              version: process.env.PKG_VERSION,
+              releaseTag: process.env.RELEASE_TAG,
+              npmTag: process.env.NPM_TAG,
+              isPrerelease: process.env.IS_PRERELEASE === "true",
+              checksumSha256: process.env.TGZ_SHA256,
+              releaseUrl: `https://github.com/${process.env.REPO_SLUG}/releases/tag/${process.env.RELEASE_TAG}`,
+              tarballUrl: `https://github.com/${process.env.REPO_SLUG}/releases/download/${process.env.RELEASE_TAG}/${process.env.TGZ_NAME}`,
+              releasedAt: new Date().toISOString()
+            };
+            fs.writeFileSync("release-artifacts/release-manifest.json", JSON.stringify(manifest, null, 2) + "\n", "utf8");
+          '
+          (cd release-artifacts && sha256sum "$TGZ" sbom.cdx.json release-manifest.json > SHA256SUMS.txt)
+          cat release-artifacts/SHA256SUMS.txt
+
+      - name: Upload Canonical Release Artifacts
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-artifacts
+          path: release-artifacts/
+          retention-days: 7
 
       - name: Publish to npm with SLSA Provenance (OIDC Trusted Publishing or NPM_TOKEN Bootstrap)
         env:
@@ -214,9 +364,15 @@ jobs:
           NPM_TAG: ${{ needs.verify.outputs.npm_tag }}
         run: |
           set -euo pipefail
-          if npm view "${PKG_NAME}@${PKG_VERSION}" version --registry https://registry.npmjs.org >/dev/null 2>&1; then
+          if LIVE_VER="$(npm view "${PKG_NAME}@${PKG_VERSION}" version --registry https://registry.npmjs.org 2>/dev/null)" && [ "$LIVE_VER" = "$PKG_VERSION" ]; then
             echo "::notice::${PKG_NAME}@${PKG_VERSION} is already published on npm; skipping duplicate publish."
             exit 0
+          fi
+
+          TGZ_PATH="$(find "$(pwd)/release-artifacts" -maxdepth 1 -name '*.tgz' | head -n 1)"
+          if [ -z "$TGZ_PATH" ] || [ ! -f "$TGZ_PATH" ]; then
+            echo "Canonical packed tarball missing under release-artifacts/" >&2
+            exit 1
           fi
 
           if [ -n "${NPM_BOOTSTRAP_TOKEN:-}" ]; then
@@ -225,11 +381,67 @@ jobs:
             trap 'rm -f "$TMP_NPMRC"' EXIT
             chmod 600 "$TMP_NPMRC"
             printf '//registry.npmjs.org/:_authToken=%s\nregistry=https://registry.npmjs.org/\n' "${NPM_BOOTSTRAP_TOKEN}" > "$TMP_NPMRC"
-            NPM_CONFIG_USERCONFIG="$TMP_NPMRC" npm publish --provenance --access public --tag "${NPM_TAG}" --ignore-scripts
+            NPM_CONFIG_USERCONFIG="$TMP_NPMRC" npm publish --provenance --access public --tag "${NPM_TAG}" --ignore-scripts "$TGZ_PATH"
           else
-            echo "NPM_TOKEN not set; authenticating via npm OIDC Trusted Publishing with SLSA provenance."
+            echo "NPM_TOKEN not set; verifying npm OIDC Trusted Publishing claims before publishing with SLSA provenance."
+            node --input-type=module -e '
+              const fs = await import("node:fs");
+              const pkg = process.env.PKG_NAME;
+              const reqUrl = process.env.ACTIONS_ID_TOKEN_REQUEST_URL;
+              const reqToken = process.env.ACTIONS_ID_TOKEN_REQUEST_TOKEN;
+              if (!reqUrl || !reqToken) {
+                console.error("OIDC unavailable: ACTIONS_ID_TOKEN_REQUEST_URL/TOKEN not present.");
+                process.exit(1);
+              }
+              const u = new URL(reqUrl);
+              u.searchParams.append("audience", "npm:registry.npmjs.org");
+              const idRes = await fetch(u.href, {
+                headers: { Accept: "application/json", Authorization: `Bearer ${reqToken}` }
+              });
+              const idJson = await idRes.json();
+              if (!idRes.ok || !idJson?.value) {
+                console.error(`Failed to fetch GitHub OIDC token (HTTP ${idRes.status}).`);
+                process.exit(1);
+              }
+              const idToken = String(idJson.value);
+              console.log(`::add-mask::${idToken}`);
+              const claims = JSON.parse(Buffer.from(idToken.split(".")[1], "base64url").toString("utf8"));
+              const escapedPkg = encodeURIComponent(pkg).replace(/^%40/, "@");
+              const exRes = await fetch(`https://registry.npmjs.org/-/npm/v1/oidc/token/exchange/package/${escapedPkg}`, {
+                method: "POST",
+                headers: { Accept: "application/json", Authorization: `Bearer ${idToken}` }
+              });
+              const exText = await exRes.text();
+              let exBody = {};
+              try { exBody = JSON.parse(exText); } catch {}
+              if (exBody && typeof exBody.token === "string") {
+                console.log(`::add-mask::${exBody.token}`);
+                console.log(`OIDC token exchange preflight passed (HTTP ${exRes.status}).`);
+                process.exit(0);
+              }
+              const msg = exBody?.message || exBody?.error || exText.slice(0, 300) || "Unknown error";
+              const summary = [
+                `### ❌ npm OIDC Trusted Publishing Rejected (HTTP ${exRes.status})`,
+                ``,
+                `- **Package**: \`${pkg}\``,
+                `- **Registry message**: \`${msg}\``,
+                `- **Presented repository**: \`${claims.repository}\``,
+                `- **Presented workflow**: \`release.yml\` (\`${claims.job_workflow_ref}\`)`,
+                `- **Presented environment**: \`${claims.environment ?? "(none)"}\``,
+                ``,
+                `For initial publish, add \`NPM_TOKEN\` to the \`npm\` environment or publish once and configure Trusted Publishing:`,
+                `\`\`\`bash`,
+                `npm trust github ${pkg} --repo ${claims.repository} --file release.yml --env ${claims.environment || "npm"} --allow-publish --yes`,
+                `\`\`\``
+              ].join("\n");
+              if (process.env.GITHUB_STEP_SUMMARY) {
+                fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, summary + "\n", "utf8");
+              }
+              console.error(summary);
+              process.exit(1);
+            '
             unset NODE_AUTH_TOKEN NPM_TOKEN
-            npm publish --provenance --access public --tag "${NPM_TAG}" --ignore-scripts
+            npm publish --provenance --access public --tag "${NPM_TAG}" --ignore-scripts --loglevel verbose "$TGZ_PATH"
           fi
 
       - name: Verify Package Live on npm Registry
@@ -270,20 +482,16 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - name: Download Canonical Release Artifacts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          node-version: '22.22.x'
-          package-manager-cache: false
+          name: release-artifacts
+          path: release-artifacts
 
-      - name: Build, Pack Release Tarball, CycloneDX SBOM & SHA-256 Checksums
+      - name: Verify Release Artifact Checksums
         run: |
           set -euo pipefail
-          npm ci --ignore-scripts
-          npm run build
-          mkdir -p release-artifacts
-          TGZ="$(npm pack --pack-destination release-artifacts | tail -n 1)"
-          npm sbom --sbom-format cyclonedx --omit=dev > release-artifacts/sbom.cdx.json
-          (cd release-artifacts && sha256sum "$TGZ" sbom.cdx.json > SHA256SUMS.txt)
+          (cd release-artifacts && sha256sum -c SHA256SUMS.txt)
 
       - name: Attest Build Provenance for Tarball & SBOM
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2

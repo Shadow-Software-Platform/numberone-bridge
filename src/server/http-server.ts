@@ -529,7 +529,11 @@ export class BridgeHttpServer {
     req: IncomingMessage,
     res: ServerResponse
   ): Promise<void> {
-    const pathname = url.pathname.replace(/\/+$/, '') || '/';
+    let rawPath = url.pathname;
+    while (rawPath.length > 1 && rawPath.endsWith('/')) {
+      rawPath = rawPath.slice(0, -1);
+    }
+    const pathname = rawPath || '/';
     const segments = pathname.split('/').filter(Boolean); // ['api', 'v1', ...]
 
     // Public liveness / readiness / startup health probes

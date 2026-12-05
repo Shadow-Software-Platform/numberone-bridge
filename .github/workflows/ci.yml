@@ -46,8 +46,11 @@ jobs:
       - name: Dependency Security Audit
         run: npm audit --audit-level=high
 
-      - name: Workflow & Supply-Chain Integrity Check
-        run: npm run verify:workflows
+      - name: Workflow, Preflight & Supply-Chain Integrity Check
+        run: |
+          set -euo pipefail
+          npm run verify:workflows
+          npm run preflight
 
       - name: Tarball Install Smoke Test
         run: |
@@ -58,14 +61,18 @@ jobs:
           PKG_NAME="$(node -p "JSON.parse(require('node:fs').readFileSync('package.json','utf8')).name")"
           PKG_VERSION="$(node -p "JSON.parse(require('node:fs').readFileSync('package.json','utf8')).version")"
           TGZ="$(npm pack --pack-destination "$PACK_DIR" | tail -n 1)"
-          npm --prefix "$SMOKE_DIR" install --omit=dev --ignore-scripts "$PACK_DIR/$TGZ"
-          test "$("$SMOKE_DIR/node_modules/.bin/n1-bridge" --version)" = "$PKG_VERSION"
-          test "$("$SMOKE_DIR/node_modules/.bin/numberone-bridge" --version)" = "$PKG_VERSION"
-          "$SMOKE_DIR/node_modules/.bin/n1-bridge" --help >/dev/null
-          "$SMOKE_DIR/node_modules/.bin/n1-bridge" service print-systemd >/dev/null
-          "$SMOKE_DIR/node_modules/.bin/bridge-main-viewer" --version | grep -q "$PKG_VERSION"
-          "$SMOKE_DIR/node_modules/.bin/bridge-main-viewer" --help >/dev/null
-          PKG_ENTRY="$SMOKE_DIR/node_modules/$PKG_NAME/dist/index.js" node -e "import(process.env.PKG_ENTRY).then(m => { if (!m.BridgeEngine || !m.BridgeHttpServer) process.exit(1); })"
+          PKG_DIR="$SMOKE_DIR/node_modules/$PKG_NAME"
+          mkdir -p "$PKG_DIR"
+          tar -xzf "$PACK_DIR/$TGZ" --strip-components=1 -C "$PKG_DIR"
+          cp package-lock.json "$PKG_DIR/package-lock.json"
+          npm --prefix "$PKG_DIR" ci --omit=dev --ignore-scripts
+          node -e "const p=JSON.parse(require('node:fs').readFileSync(process.argv[1],'utf8')); if (p.bin?.['n1-bridge'] !== 'dist/cli.js' || p.bin?.['numberone-bridge'] !== 'dist/cli.js' || p.bin?.['bridge-main-viewer'] !== 'dist/viewer/cli.js') process.exit(1);" "$PKG_DIR/package.json"
+          test "$(node "$PKG_DIR/dist/cli.js" --version)" = "$PKG_VERSION"
+          node "$PKG_DIR/dist/cli.js" --help >/dev/null
+          node "$PKG_DIR/dist/cli.js" service print-systemd >/dev/null
+          node "$PKG_DIR/dist/viewer/cli.js" --version | grep -q "$PKG_VERSION"
+          node "$PKG_DIR/dist/viewer/cli.js" --help >/dev/null
+          (cd "$SMOKE_DIR" && PKG_NAME="$PKG_NAME" node --input-type=module -e "const m = await import(process.env.PKG_NAME); if (!m.BridgeEngine || !m.BridgeHttpServer) process.exit(1);")
 
       - name: Hardened Container Build & Runtime Smoke Test
         run: |

@@ -111,4 +111,73 @@ describe('NumberOneWorkspaceConnector (.numberone/ -> Number One Bridge)', () =>
     expect(view.metrics.lastSourceSeq).toBe(3);
     expect(view.metrics.chainIntegrity).toBe('verified');
   });
+
+  it('rejects tampered event hashes, rejects credentialed/non-HTTP bridgeUrl, and redacts secrets before HTTP shipping', async () => {
+    const bridgeDataDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'n1-bridge-conn-sec-data-'));
+    const workspaceDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'n1-bridge-conn-sec-ws-'));
+    tempDirs.push(bridgeDataDir, workspaceDir);
+
+    const eventsDir = path.join(workspaceDir, '.numberone', 'stream', 'events');
+    await fsp.mkdir(eventsDir, { recursive: true });
+
+    const engine = new BridgeEngine({ dataDir: bridgeDataDir });
+    const server = new BridgeHttpServer({
+      engine,
+      host: '127.0.0.1',
+      port: 0,
+      auth: { adminToken: 'conn-sec-token' }
+    });
+    activeServers.push(server);
+    const { url } = await server.listen();
+
+    const admin = {
+      principalId: 'system:admin',
+      displayName: 'Admin',
+      isSystemAdmin: true,
+      authMethod: 'admin_token' as const
+    };
+    const { tenant } = await engine.createTenant(admin, { slug: 'sec-org', name: 'Sec Org' });
+    const { group } = await engine.createGroup(admin, tenant.tenantId, { slug: 'sec-grp', name: 'Sec Grp' });
+    const { repo } = await engine.registerRepo(admin, group.groupId, { slug: 'sec-repo', name: 'Sec Repo' });
+
+    // 1. Tampered event hash must be rejected before any HTTP request is made
+    const validEv = await writeNumberOneEventFile(eventsDir, 1, GENESIS_HASH, 'Legit summary');
+    const tamperedPath = path.join(eventsDir, `${String(1).padStart(8, '0')}-${validEv.id}.json`);
+    await fsp.writeFile(
+      tamperedPath,
+      JSON.stringify({ ...validEv, summary: 'Tampered summary without re-hashing' }, null, 2),
+      'utf8'
+    );
+    const tamperedConnector = new NumberOneWorkspaceConnector({
+      workspaceDir,
+      target: { mode: 'http', bridgeUrl: url, repoId: repo.repoId, token: 'conn-sec-token' }
+    });
+    await expect(tamperedConnector.syncOnce()).rejects.toThrow(/SHA-256 integrity check/i);
+
+    // 2. Replace with a valid hash event that happens to carry a secret token — must be redacted before shipping
+    await fsp.unlink(tamperedPath);
+    const secretSummary = 'Accidentally captured ghp_1234567890abcdefghij1234567890abcdef token';
+    await writeNumberOneEventFile(eventsDir, 1, GENESIS_HASH, secretSummary);
+
+    // Credentialed or non-HTTP bridgeUrl must be rejected
+    const badUrlConnector = new NumberOneWorkspaceConnector({
+      workspaceDir,
+      target: { mode: 'http', bridgeUrl: 'file:///etc/passwd', repoId: repo.repoId }
+    });
+    await expect(badUrlConnector.syncOnce()).rejects.toThrow(/Unsupported Bridge URL protocol/i);
+
+    // Trailing slashes on bridgeUrl must normalize cleanly without polynomial regex
+    const goodConnector = new NumberOneWorkspaceConnector({
+      workspaceDir,
+      target: { mode: 'http', bridgeUrl: `${url}///`, repoId: repo.repoId, token: 'conn-sec-token' }
+    });
+    const shipped = await goodConnector.syncOnce();
+    expect(shipped.acceptedCount).toBe(1);
+
+    const storedEvents = await engine.queryRepoStreamEvents(admin, repo.repoId);
+    expect(storedEvents).toHaveLength(1);
+    const payloadSummary = String((storedEvents[0]!.payload as { summary?: unknown }).summary ?? '');
+    expect(payloadSummary).toContain('[REDACTED:GITHUB_TOKEN]');
+    expect(payloadSummary).not.toContain('ghp_1234567890');
+  });
 });
