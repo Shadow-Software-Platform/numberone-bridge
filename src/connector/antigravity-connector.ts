@@ -3,6 +3,11 @@ import fsp from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { AsyncWriteQueue } from '../core/async-queue.js';
+import {
+  DEFAULT_ADAPTIVE_BATCH_BYTES,
+  compressRequestBodyGzip,
+  splitBatchesByByteBudget
+} from '../core/compression.js';
 import { sha256Hex } from '../core/hash.js';
 import { redactObjectDeep, redactSecrets } from '../core/redactor.js';
 import { NumberOneActor, NumberOneEventType } from '../core/types.js';
@@ -1051,32 +1056,58 @@ export class AntigravityChatConnector {
     let base = this.target.bridgeUrl;
     while (base.endsWith('/')) base = base.slice(0, -1);
     const url = `${base}/api/v1/repos/${encodeURIComponent(this.target.repoId)}/streams/events`;
-    const headers: Record<string, string> = {
-      'Content-Type': 'application/json'
-    };
-    if (this.target.token) {
-      headers.Authorization = `Bearer ${this.target.token}`;
-    }
-    if (this.target.principalHeader) {
-      headers['X-Bridge-Principal'] = this.target.principalHeader;
+    const subBatches = splitBatchesByByteBudget(events, 500, DEFAULT_ADAPTIVE_BATCH_BYTES);
+    let totalAccepted = 0;
+    let totalDuplicate = 0;
+
+    for (const subBatch of subBatches) {
+      const serialized = JSON.stringify({ events: subBatch });
+      const prepared = compressRequestBodyGzip(serialized);
+      const baseHeaders: Record<string, string> = {
+        'Content-Type': 'application/json',
+        'Accept-Encoding': 'br, gzip, deflate'
+      };
+      if (this.target.token) {
+        baseHeaders.Authorization = `Bearer ${this.target.token}`;
+      }
+      if (this.target.principalHeader) {
+        baseHeaders['X-Bridge-Principal'] = this.target.principalHeader;
+      }
+
+      const sendRequest = async (useCompression: boolean): Promise<Response> => {
+        const headers = { ...baseHeaders };
+        let payloadBody: string | Uint8Array = serialized;
+        if (useCompression && prepared.compressed && Buffer.isBuffer(prepared.body)) {
+          headers['Content-Encoding'] = 'gzip';
+          payloadBody = new Uint8Array(prepared.body);
+        }
+        return fetch(url, {
+          method: 'POST',
+          headers,
+          body: payloadBody,
+          signal: AbortSignal.timeout(15_000)
+        });
+      };
+
+      let res = await sendRequest(prepared.compressed);
+      if (res.status === 415 && prepared.compressed) {
+        await res.body?.cancel().catch(() => {});
+        res = await sendRequest(false);
+      }
+
+      if (!res.ok) {
+        const text = await res.text().catch(() => '');
+        throw new Error(`Bridge HTTP ${res.status} on ${url}: ${text.slice(0, 300)}`);
+      }
+
+      const body = (await res.json()) as { acceptedCount?: number; duplicateCount?: number };
+      totalAccepted += body.acceptedCount ?? subBatch.length;
+      totalDuplicate += body.duplicateCount ?? 0;
     }
 
-    const res = await fetch(url, {
-      method: 'POST',
-      headers,
-      body: JSON.stringify({ events }),
-      signal: AbortSignal.timeout(15_000)
-    });
-
-    if (!res.ok) {
-      const text = await res.text().catch(() => '');
-      throw new Error(`Bridge HTTP ${res.status} on ${url}: ${text.slice(0, 300)}`);
-    }
-
-    const body = (await res.json()) as { acceptedCount?: number; duplicateCount?: number };
     return {
-      acceptedCount: body.acceptedCount ?? events.length,
-      duplicateCount: body.duplicateCount ?? 0
+      acceptedCount: totalAccepted,
+      duplicateCount: totalDuplicate
     };
   }
 }

@@ -1,4 +1,5 @@
 export * from './core/async-queue.js';
+export * from './core/compression.js';
 export * from './core/hash.js';
 export * from './core/password.js';
 export * from './core/redactor.js';

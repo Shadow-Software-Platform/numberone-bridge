@@ -1,5 +1,12 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { performance } from 'node:perf_hooks';
+import zlib from 'node:zlib';
+import {
+  SUPPORTED_SSE_ENCODINGS,
+  createSseCompressionStream,
+  negotiateEncoding,
+  type SseEncoding
+} from '../core/compression.js';
 import {
   AuthenticatedPrincipal,
   BridgeEvent,
@@ -40,6 +47,9 @@ interface SseClient {
   actor: AuthenticatedPrincipal;
   filter: SseFilter;
   res: ServerResponse;
+  encoding: SseEncoding | 'identity';
+  compressor?: zlib.Gzip | zlib.Deflate;
+  flushScheduled: boolean;
   pendingFrames: string[];
   draining: boolean;
   needsResync: boolean;
@@ -161,11 +171,20 @@ export class SseHub {
     filter: SseFilter,
     lastEventIdRaw?: string
   ): Promise<void> {
+    const encoding = negotiateEncoding(req?.headers?.['accept-encoding'], SUPPORTED_SSE_ENCODINGS);
     res.statusCode = 200;
     res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
     res.setHeader('Cache-Control', 'no-cache, no-transform');
     res.setHeader('Connection', 'keep-alive');
     res.setHeader('X-Accel-Buffering', 'no');
+    res.setHeader('Vary', 'Accept-Encoding');
+
+    let compressor: zlib.Gzip | zlib.Deflate | undefined;
+    if (encoding !== 'identity') {
+      res.setHeader('Content-Encoding', encoding);
+      compressor = createSseCompressionStream(encoding);
+      compressor.pipe(res);
+    }
     res.flushHeaders?.();
 
     const client: SseClient = {
@@ -173,6 +192,9 @@ export class SseHub {
       actor,
       filter,
       res,
+      encoding,
+      ...(compressor ? { compressor } : {}),
+      flushScheduled: false,
       pendingFrames: [],
       draining: false,
       needsResync: false,
@@ -189,15 +211,26 @@ export class SseHub {
       if (!client.closed) {
         client.closed = true;
         this.clients.delete(client.id);
+        if (client.compressor && !client.compressor.destroyed) {
+          client.compressor.destroy();
+        }
       }
     };
 
     req.on('close', cleanup);
     res.on('close', cleanup);
     res.on('error', cleanup);
-    res.on('drain', () => {
-      this.onClientDrain(client);
-    });
+    if (compressor) {
+      compressor.on('error', cleanup);
+      compressor.on('close', cleanup);
+      compressor.on('drain', () => {
+        this.onClientDrain(client);
+      });
+    } else {
+      res.on('drain', () => {
+        this.onClientDrain(client);
+      });
+    }
 
     // Advise reconnect delay
     this.enqueueFrame(client, 'retry: 3000\n\n');
@@ -525,50 +558,58 @@ export class SseHub {
 
   private buildClientSnapshotPayload(client: SseClient) {
     const meta = this.runtimeMetaProvider();
+    const compact = Boolean(client.filter.compact);
     const aggregated = this.projection.buildAggregatedView(client.actor, {
       groupBy: client.filter.groupBy,
       tenantId: client.filter.tenantId,
       groupId: client.filter.groupId,
       ownerId: client.filter.ownerId,
-      repoId: client.filter.repoId
+      repoId: client.filter.repoId,
+      compact
     });
 
-    const allPrincipals = this.projection.listActiveSanitizedPrincipals();
-    const visiblePrincipals = (
-      client.actor.isSystemAdmin || meta.devHeaderAuth
-        ? allPrincipals
-        : allPrincipals.filter((p) => p.principalId === client.actor.principalId)
-    ).sort((a, b) => a.principalId.localeCompare(b.principalId));
+    const allPrincipals = compact ? [] : this.projection.listActiveSanitizedPrincipals();
+    const visiblePrincipals = compact
+      ? []
+      : (
+          client.actor.isSystemAdmin || meta.devHeaderAuth
+            ? allPrincipals
+            : allPrincipals.filter((p) => p.principalId === client.actor.principalId)
+        ).sort((a, b) => a.principalId.localeCompare(b.principalId));
 
-    const visibleDeviceKeys = this.projection.listVisibleDeviceKeys(client.actor);
+    const visibleDeviceKeys = compact ? [] : this.projection.listVisibleDeviceKeys(client.actor);
 
-    const archivedStreams = this.projection.listVisibleArchivedRepos(client.actor, {
-      tenantId: client.filter.tenantId,
-      groupId: client.filter.groupId,
-      ownerId: client.filter.ownerId,
-      repoId: client.filter.repoId
-    });
+    const archivedStreams = compact
+      ? []
+      : this.projection.listVisibleArchivedRepos(client.actor, {
+          tenantId: client.filter.tenantId,
+          groupId: client.filter.groupId,
+          ownerId: client.filter.ownerId,
+          repoId: client.filter.repoId
+        });
 
-    const recentAuditEvents = this.store
-      .getRecentRingEvents(300)
-      .filter(
-        (ev) =>
-          canReadBridgeEvent(this.projection, client.actor, ev) &&
-          this.matchesScopeFilter(ev, client.filter)
-      )
-      .slice(-60)
-      .map((ev) => ({
-        globalSeq: ev.globalSeq,
-        id: ev.id,
-        timestamp: ev.timestamp,
-        type: ev.type,
-        actorId: ev.actorId,
-        tenantId: ev.tenantId,
-        groupId: ev.groupId,
-        repoId: ev.repoId,
-        ownerId: ev.ownerId,
-        hash: ev.hash
-      }));
+    const recentAuditEvents = compact
+      ? []
+      : this.store
+          .getRecentRingEvents(300)
+          .filter(
+            (ev) =>
+              canReadBridgeEvent(this.projection, client.actor, ev) &&
+              this.matchesScopeFilter(ev, client.filter)
+          )
+          .slice(-60)
+          .map((ev) => ({
+            globalSeq: ev.globalSeq,
+            id: ev.id,
+            timestamp: ev.timestamp,
+            type: ev.type,
+            actorId: ev.actorId,
+            tenantId: ev.tenantId,
+            groupId: ev.groupId,
+            repoId: ev.repoId,
+            ownerId: ev.ownerId,
+            hash: ev.hash
+          }));
 
     return {
       bridgeSeq: this.projection.lastSeq,
@@ -669,8 +710,44 @@ export class SseHub {
     }
   }
 
+  private scheduleCompressorFlush(client: SseClient): void {
+    if (!client.compressor || client.flushScheduled || client.closed) return;
+    client.flushScheduled = true;
+    queueMicrotask(() => {
+      client.flushScheduled = false;
+      if (
+        client.closed ||
+        !client.compressor ||
+        client.compressor.writableEnded ||
+        client.compressor.destroyed
+      ) {
+        return;
+      }
+      client.compressor.flush(zlib.constants.Z_SYNC_FLUSH);
+    });
+  }
+
+  private writeFrameToClient(client: SseClient, frame: string): boolean {
+    if (client.compressor) {
+      if (client.compressor.writableEnded || client.compressor.destroyed) {
+        client.closed = true;
+        this.clients.delete(client.id);
+        return true;
+      }
+      const ok = client.compressor.write(frame);
+      this.scheduleCompressorFlush(client);
+      return ok;
+    }
+    return client.res.write(frame);
+  }
+
   private enqueueFrame(client: SseClient, frame: string): void {
-    if (client.closed || client.res.writableEnded || client.res.destroyed) {
+    if (
+      client.closed ||
+      client.res.writableEnded ||
+      client.res.destroyed ||
+      (client.compressor && (client.compressor.writableEnded || client.compressor.destroyed))
+    ) {
       client.closed = true;
       this.clients.delete(client.id);
       return;
@@ -690,7 +767,7 @@ export class SseHub {
       return;
     }
 
-    const ok = client.res.write(frame);
+    const ok = this.writeFrameToClient(client, frame);
     client.framesSent++;
     this.totalFramesSent++;
     if (!ok) {
@@ -711,7 +788,7 @@ export class SseHub {
 
     while (client.pendingFrames.length > 0 && !client.draining && !client.closed) {
       const next = client.pendingFrames.shift()!;
-      const ok = client.res.write(next);
+      const ok = this.writeFrameToClient(client, next);
       client.framesSent++;
       this.totalFramesSent++;
       if (!ok) {
@@ -725,7 +802,13 @@ export class SseHub {
     if (client.closed) return;
     client.closed = true;
     try {
-      if (!client.res.writableEnded) {
+      if (client.compressor && !client.compressor.destroyed) {
+        if (!client.compressor.writableEnded) {
+          client.compressor.end();
+        } else {
+          client.compressor.destroy();
+        }
+      } else if (!client.res.writableEnded) {
         client.res.end();
       }
     } catch {

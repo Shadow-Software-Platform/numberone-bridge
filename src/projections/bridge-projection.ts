@@ -1369,7 +1369,8 @@ export class BridgeProjection implements RbacReadState {
   public buildRepoStreamView(
     actor: AuthenticatedPrincipal,
     repoId: string,
-    nowMs = Date.now()
+    nowMs = Date.now(),
+    viewOptions?: { compact?: boolean }
   ): RepoStreamSummaryView | null {
     const repo = this.repos[repoId];
     if (!repo) return null;
@@ -1378,22 +1379,29 @@ export class BridgeProjection implements RbacReadState {
 
     const tenant = this.tenants[repo.tenantId];
     const group = this.groups[repo.groupId];
+    const compact = Boolean(viewOptions?.compact);
 
-    const agents = Object.values(repo.agents ?? {})
-      .sort((a, b) => {
-        const activeDiff = Number(isTerminalAgentStatus(a.status)) - Number(isTerminalAgentStatus(b.status));
-        if (activeDiff !== 0) return activeDiff;
-        return b.updatedAt.localeCompare(a.updatedAt);
-      })
-      .slice(0, 60);
+    const agents = compact
+      ? []
+      : Object.values(repo.agents ?? {})
+          .sort((a, b) => {
+            const activeDiff =
+              Number(isTerminalAgentStatus(a.status)) - Number(isTerminalAgentStatus(b.status));
+            if (activeDiff !== 0) return activeDiff;
+            return b.updatedAt.localeCompare(a.updatedAt);
+          })
+          .slice(0, 60);
 
-    const taskStreams = Object.values(repo.taskStreams ?? {})
-      .sort((a, b) => {
-        const activeDiff = Number(isTerminalTaskStatus(a.status)) - Number(isTerminalTaskStatus(b.status));
-        if (activeDiff !== 0) return activeDiff;
-        return b.updatedAt.localeCompare(a.updatedAt);
-      })
-      .slice(0, 80);
+    const taskStreams = compact
+      ? []
+      : Object.values(repo.taskStreams ?? {})
+          .sort((a, b) => {
+            const activeDiff =
+              Number(isTerminalTaskStatus(a.status)) - Number(isTerminalTaskStatus(b.status));
+            if (activeDiff !== 0) return activeDiff;
+            return b.updatedAt.localeCompare(a.updatedAt);
+          })
+          .slice(0, 80);
 
     return {
       repoId: repo.repoId,
@@ -1417,7 +1425,7 @@ export class BridgeProjection implements RbacReadState {
       members: { ...repo.members },
       effectiveAuthority: authority,
       metrics: this.computeLiveMetrics(repoId, nowMs),
-      recentEvents: repo.recentEvents.slice(-25),
+      recentEvents: compact ? [] : repo.recentEvents.slice(-25),
       agents,
       taskStreams
     };
@@ -1451,6 +1459,7 @@ export class BridgeProjection implements RbacReadState {
       repoId?: string;
       search?: string;
       includeArchived?: boolean;
+      compact?: boolean;
       nowMs?: number;
     }
   ): AggregatedView {
@@ -1470,7 +1479,9 @@ export class BridgeProjection implements RbacReadState {
       if (options.repoId && repo.repoId !== options.repoId) continue;
       if (!includeArchived && isArchivedSystemGroup(this.groups[repo.groupId])) continue;
 
-      const view = this.buildRepoStreamView(actor, repo.repoId, nowMs);
+      const view = this.buildRepoStreamView(actor, repo.repoId, nowMs, {
+        compact: options.compact
+      });
       if (!view) continue;
 
       if (needle) {
@@ -1749,7 +1760,13 @@ export class BridgeProjection implements RbacReadState {
 
   public listVisibleRepos(
     actor: AuthenticatedPrincipal,
-    filters: { tenantId?: string; groupId?: string; ownerId?: string; includeArchived?: boolean } = {}
+    filters: {
+      tenantId?: string;
+      groupId?: string;
+      ownerId?: string;
+      includeArchived?: boolean;
+      compact?: boolean;
+    } = {}
   ): RepoStreamSummaryView[] {
     const nowMs = Date.now();
     const out: RepoStreamSummaryView[] = [];
@@ -1759,7 +1776,9 @@ export class BridgeProjection implements RbacReadState {
       if (filters.groupId && r.groupId !== filters.groupId) continue;
       if (filters.ownerId && r.ownerId !== filters.ownerId) continue;
       if (!canReadRepo(this, actor, r.repoId)) continue;
-      const view = this.buildRepoStreamView(actor, r.repoId, nowMs);
+      const view = this.buildRepoStreamView(actor, r.repoId, nowMs, {
+        compact: filters.compact
+      });
       if (view) out.push(view);
     }
     return out.sort((a, b) => a.name.localeCompare(b.name));

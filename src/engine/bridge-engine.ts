@@ -835,6 +835,7 @@ export class BridgeEngine {
       repoId?: string;
       search?: string;
       includeArchived?: boolean;
+      compact?: boolean;
     }
   ): AggregatedView {
     return this.projection.buildAggregatedView(actor, options);

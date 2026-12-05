@@ -767,4 +767,5 @@ export interface SseFilter {
   sinceMs?: number;
   untilMs?: number;
   maxHistoryEvents?: number;
+  compact?: boolean;
 }

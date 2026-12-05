@@ -145,6 +145,7 @@ export class BridgeViewerWebProxy {
     for (const key of [
       'accept',
       'content-type',
+      'content-encoding',
       'cookie',
       'last-event-id',
       'authorization',

@@ -270,6 +270,7 @@ export class BridgeViewerSseClient {
 
     const headers: Record<string, string> = {
       Accept: 'text/event-stream',
+      'Accept-Encoding': 'gzip, deflate',
       'Cache-Control': 'no-cache'
     };
     if (this.token) {
