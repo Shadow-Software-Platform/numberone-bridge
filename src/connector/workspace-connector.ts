@@ -47,8 +47,9 @@ function normalizeBridgeHttpBaseUrl(rawUrl: string): string {
 }
 
 /**
- * Reads a bounded regular `.numberone/stream/events/*.json` file without following symlinks
- * (CWE-59) using chunked FileHandle reads capped at `MAX_EVENT_FILE_BYTES`.
+ * Reads a bounded regular `.numberone/stream/events/*.json` file atomically without following
+ * symlinks on POSIX (`O_NOFOLLOW`, CWE-59) and without a pre-open `stat()` TOCTOU race (CWE-367),
+ * using chunked FileHandle reads capped at `MAX_EVENT_FILE_BYTES`.
  */
 async function readBoundedRegularEventJson(eventsDir: string, filename: string): Promise<string> {
   const resolvedRoot = path.resolve(eventsDir);
@@ -57,21 +58,26 @@ async function readBoundedRegularEventJson(eventsDir: string, filename: string):
     throw new Error(`Refusing to read event path outside events directory: ${filename}`);
   }
 
-  const lst = await fsp.lstat(fullPath);
-  if (lst.isSymbolicLink() || !lst.isFile()) {
-    throw new Error(`Refusing to read non-regular or symlinked event file: ${filename}`);
+  const openFlags = fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0);
+  let fh: fsp.FileHandle;
+  try {
+    fh = await fsp.open(fullPath, openFlags);
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException)?.code;
+    if (code === 'ELOOP') {
+      throw new Error(`Refusing to read symlinked event file: ${filename}`);
+    }
+    throw err;
   }
-  if (lst.size > MAX_EVENT_FILE_BYTES) {
-    throw new Error(
-      `Event file "${filename}" exceeds maximum allowed size (${lst.size} > ${MAX_EVENT_FILE_BYTES} bytes)`
-    );
-  }
-
-  const fh = await fsp.open(fullPath, fs.constants.O_RDONLY);
   try {
     const fst = await fh.stat();
-    if (!fst.isFile() || fst.size > MAX_EVENT_FILE_BYTES) {
-      throw new Error(`Event file "${filename}" failed handle validation`);
+    if (!fst.isFile()) {
+      throw new Error(`Refusing to read non-regular event file: ${filename}`);
+    }
+    if (fst.size > MAX_EVENT_FILE_BYTES) {
+      throw new Error(
+        `Event file "${filename}" exceeds maximum allowed size (${fst.size} > ${MAX_EVENT_FILE_BYTES} bytes)`
+      );
     }
     const chunks: Buffer[] = [];
     let totalBytes = 0;
