@@ -878,6 +878,10 @@ async function main(): Promise<void> {
     metricsPublic: cfg.metricsPublic,
     platform: cfg.platformInfo.platform,
     version,
+    ...(cfg.maxBodyBytes !== undefined ? { maxBodyBytes: cfg.maxBodyBytes } : {}),
+    ...(cfg.maxDecompressedBodyBytes !== undefined
+      ? { maxDecompressedBodyBytes: cfg.maxDecompressedBodyBytes }
+      : {}),
     simulator
   });
 

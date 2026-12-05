@@ -190,6 +190,8 @@ describe('Multi-Platform Service Runtime & Port 8080 Default Configuration', () 
         categoryManagement: boolean;
         sseHistoryWindow: boolean;
         subtasks: boolean;
+        compression: boolean;
+        compactViews: boolean;
       };
     };
     expect(readyBody.status).toBe('ready');
@@ -201,7 +203,9 @@ describe('Multi-Platform Service Runtime & Port 8080 Default Configuration', () 
       repoDelete: true,
       categoryManagement: true,
       sseHistoryWindow: true,
-      subtasks: true
+      subtasks: true,
+      compression: true,
+      compactViews: true
     });
 
     const healthRes = await fetch(`${addr.url}/api/v1/health`);

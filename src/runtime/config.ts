@@ -91,6 +91,8 @@ export interface BridgeServiceConfigFile {
   enableSimulator?: boolean;
   heartbeatMs?: number;
   maxClientQueue?: number;
+  maxBodyBytes?: number;
+  maxDecompressedBodyBytes?: number;
   snapshotInterval?: number;
   shutdownDrainMs?: number;
   logFormat?: LogFormat;
@@ -117,6 +119,8 @@ export interface ResolvedBridgeServiceConfig {
   demo: boolean;
   heartbeatMs: number;
   maxClientQueue: number;
+  maxBodyBytes?: number;
+  maxDecompressedBodyBytes?: number;
   snapshotInterval: number;
   shutdownDrainMs: number;
   logFormat: LogFormat;
@@ -467,6 +471,22 @@ export async function resolveBridgeServiceConfig(options: {
     256
   );
 
+  const rawMaxBodyBytes =
+    flagString(flags, 'max-body-bytes') ?? env.BRIDGE_MAX_BODY_BYTES ?? fileCfg.maxBodyBytes;
+  const maxBodyBytes =
+    rawMaxBodyBytes !== undefined && rawMaxBodyBytes !== ''
+      ? Math.max(4096, parsePositiveInt(rawMaxBodyBytes, 16 * 1024 * 1024))
+      : undefined;
+
+  const rawMaxDecompressedBodyBytes =
+    flagString(flags, 'max-decompressed-body-bytes') ??
+    env.BRIDGE_MAX_DECOMPRESSED_BODY_BYTES ??
+    fileCfg.maxDecompressedBodyBytes;
+  const maxDecompressedBodyBytes =
+    rawMaxDecompressedBodyBytes !== undefined && rawMaxDecompressedBodyBytes !== ''
+      ? Math.max(4096, parsePositiveInt(rawMaxDecompressedBodyBytes, 32 * 1024 * 1024))
+      : undefined;
+
   const snapshotInterval = parsePositiveInt(
     env.BRIDGE_SNAPSHOT_INTERVAL ?? fileCfg.snapshotInterval,
     500
@@ -669,6 +689,8 @@ export async function resolveBridgeServiceConfig(options: {
     demo,
     heartbeatMs,
     maxClientQueue,
+    ...(maxBodyBytes !== undefined ? { maxBodyBytes } : {}),
+    ...(maxDecompressedBodyBytes !== undefined ? { maxDecompressedBodyBytes } : {}),
     snapshotInterval,
     shutdownDrainMs,
     logFormat,

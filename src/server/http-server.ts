@@ -5,6 +5,17 @@ import type { AddressInfo } from 'node:net';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { ZodError } from 'zod';
+import {
+  DEFAULT_COMPRESSION_THRESHOLD_BYTES,
+  DEFAULT_MAX_DECOMPRESSED_BODY_BYTES,
+  DEFAULT_MAX_WIRE_BODY_BYTES,
+  SUPPORTED_REQUEST_ENCODINGS,
+  SUPPORTED_RESPONSE_ENCODINGS,
+  SUPPORTED_SSE_ENCODINGS,
+  compressPayload,
+  negotiateEncoding,
+  readAndDecompressRequestBody
+} from '../core/compression.js';
 import { verifyPassword } from '../core/password.js';
 import {
   AggregationGroupBy,
@@ -48,6 +59,10 @@ const STATIC_MIME_TYPES: Record<string, string> = {
   '.ico': 'image/x-icon'
 };
 
+const COMPRESSIBLE_STATIC_EXTS = new Set(['.html', '.css', '.js', '.mjs', '.json', '.svg']);
+const activeRequestByRes = new WeakMap<ServerResponse, IncomingMessage>();
+const pendingWriteByRes = new WeakMap<ServerResponse, Promise<void>>();
+
 export interface BridgeHttpServerOptions {
   engine: BridgeEngine;
   host?: string;
@@ -65,26 +80,89 @@ export interface BridgeHttpServerOptions {
   platform?: DeploymentPlatform;
   version?: string;
   maxBodyBytes?: number;
+  maxDecompressedBodyBytes?: number;
   simulator?: BridgeStreamSimulator;
+}
+
+function appendVaryAcceptEncoding(res: ServerResponse): void {
+  const existing = res.getHeader('Vary');
+  if (!existing) {
+    res.setHeader('Vary', 'Accept-Encoding');
+    return;
+  }
+  const asStr = Array.isArray(existing) ? existing.join(', ') : String(existing);
+  if (!asStr.toLowerCase().includes('accept-encoding')) {
+    res.setHeader('Vary', `${asStr}, Accept-Encoding`);
+  }
+}
+
+function writeCompressedBuffer(
+  res: ServerResponse,
+  statusCode: number,
+  contentType: string,
+  rawBuf: Buffer,
+  options?: { headOnly?: boolean; cacheControl?: string; allowCompression?: boolean }
+): void {
+  if (res.writableEnded || res.destroyed) return;
+  const headOnly = Boolean(options?.headOnly);
+  const cacheControl = options?.cacheControl ?? 'no-store';
+  const allowCompression = options?.allowCompression !== false;
+
+  const req = activeRequestByRes.get(res);
+  const encoding = allowCompression
+    ? negotiateEncoding(req?.headers?.['accept-encoding'], SUPPORTED_RESPONSE_ENCODINGS)
+    : 'identity';
+
+  if (allowCompression) {
+    appendVaryAcceptEncoding(res);
+  }
+
+  if (!allowCompression || encoding === 'identity' || rawBuf.length < DEFAULT_COMPRESSION_THRESHOLD_BYTES) {
+    res.statusCode = statusCode;
+    res.setHeader('Content-Type', contentType);
+    res.setHeader('Cache-Control', cacheControl);
+    res.setHeader('Content-Length', rawBuf.length);
+    res.end(headOnly ? undefined : rawBuf);
+    return;
+  }
+
+  const writePromise = compressPayload(rawBuf, encoding, DEFAULT_COMPRESSION_THRESHOLD_BYTES)
+    .then((result) => {
+      if (res.writableEnded || res.destroyed) return;
+      res.statusCode = statusCode;
+      res.setHeader('Content-Type', contentType);
+      res.setHeader('Cache-Control', cacheControl);
+      if (result.encoding !== 'identity') {
+        res.setHeader('Content-Encoding', result.encoding);
+      }
+      res.setHeader('Content-Length', result.body.length);
+      res.end(headOnly ? undefined : result.body);
+    })
+    .catch(() => {
+      if (res.writableEnded || res.destroyed) return;
+      res.statusCode = statusCode;
+      res.setHeader('Content-Type', contentType);
+      res.setHeader('Cache-Control', cacheControl);
+      res.setHeader('Content-Length', rawBuf.length);
+      res.end(headOnly ? undefined : rawBuf);
+    });
+  pendingWriteByRes.set(res, writePromise);
 }
 
 function sendJson(res: ServerResponse, statusCode: number, body: unknown): void {
   if (res.writableEnded) return;
   const serialized = JSON.stringify(body);
-  res.statusCode = statusCode;
-  res.setHeader('Content-Type', 'application/json; charset=utf-8');
-  res.setHeader('Cache-Control', 'no-store');
-  res.setHeader('Content-Length', Buffer.byteLength(serialized, 'utf8'));
-  res.end(serialized);
+  writeCompressedBuffer(
+    res,
+    statusCode,
+    'application/json; charset=utf-8',
+    Buffer.from(serialized, 'utf8')
+  );
 }
 
 function sendText(res: ServerResponse, statusCode: number, contentType: string, text: string): void {
   if (res.writableEnded) return;
-  res.statusCode = statusCode;
-  res.setHeader('Content-Type', contentType);
-  res.setHeader('Cache-Control', 'no-store');
-  res.setHeader('Content-Length', Buffer.byteLength(text, 'utf8'));
-  res.end(text);
+  writeCompressedBuffer(res, statusCode, contentType, Buffer.from(text, 'utf8'));
 }
 
 function sendRedirect(res: ServerResponse, location: string, setCookies?: string[]): void {
@@ -121,21 +199,17 @@ function parseOptionalTimestampMs(raw: string | null): number | undefined {
   return Number.isFinite(parsed) && parsed >= 0 ? parsed : undefined;
 }
 
-async function readJsonBody(req: IncomingMessage, maxBytes: number): Promise<unknown> {
-  const chunks: Buffer[] = [];
-  let total = 0;
-
-  for await (const chunk of req) {
-    const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
-    total += buf.length;
-    if (total > maxBytes) {
-      throw new BridgeError(413, 'PAYLOAD_TOO_LARGE', `Request body exceeds ${maxBytes} bytes.`);
-    }
-    chunks.push(buf);
-  }
-
-  if (total === 0) return {};
-  const text = Buffer.concat(chunks).toString('utf8').trim();
+async function readJsonBody(
+  req: IncomingMessage,
+  maxWireBytes: number,
+  maxDecompressedBytes = Math.max(maxWireBytes, DEFAULT_MAX_DECOMPRESSED_BODY_BYTES)
+): Promise<unknown> {
+  const buf = await readAndDecompressRequestBody(req, {
+    maxWireBytes,
+    maxDecompressedBytes
+  });
+  if (buf.length === 0) return {};
+  const text = buf.toString('utf8').trim();
   if (!text) return {};
   try {
     return JSON.parse(text);
@@ -174,6 +248,7 @@ export class BridgeHttpServer {
   private readonly platform: DeploymentPlatform;
   private readonly version: string;
   private readonly maxBodyBytes: number;
+  private readonly maxDecompressedBodyBytes: number;
   private readonly simulator?: BridgeStreamSimulator;
 
   private server: Server | https.Server | null = null;
@@ -201,7 +276,14 @@ export class BridgeHttpServer {
     this.metricsPublic = options.metricsPublic ?? false;
     this.platform = options.platform ?? 'standalone';
     this.version = options.version ?? '0.2.0';
-    this.maxBodyBytes = Math.max(4096, options.maxBodyBytes ?? 2 * 1024 * 1024);
+    this.maxBodyBytes = Math.max(4096, options.maxBodyBytes ?? DEFAULT_MAX_WIRE_BODY_BYTES);
+    this.maxDecompressedBodyBytes = Math.max(
+      this.maxBodyBytes,
+      options.maxDecompressedBodyBytes ??
+        (options.maxBodyBytes !== undefined
+          ? options.maxBodyBytes * 4
+          : DEFAULT_MAX_DECOMPRESSED_BODY_BYTES)
+    );
     this.simulator = options.simulator;
 
     this.engine.sseHub.setRuntimeMetaProvider(() => ({
@@ -345,9 +427,12 @@ export class BridgeHttpServer {
       res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS');
       res.setHeader(
         'Access-Control-Allow-Headers',
-        'Authorization, Content-Type, X-Bridge-Principal, X-Requested-With, Last-Event-ID'
+        'Authorization, Content-Type, Content-Encoding, X-Bridge-Principal, X-Requested-With, Last-Event-ID'
       );
-      res.setHeader('Access-Control-Expose-Headers', 'X-Bridge-Seq, X-Bridge-Viewer');
+      res.setHeader(
+        'Access-Control-Expose-Headers',
+        'X-Bridge-Seq, X-Bridge-Viewer, Content-Encoding'
+      );
     }
   }
 
@@ -411,6 +496,18 @@ export class BridgeHttpServer {
   }
 
   private async handleRequest(req: IncomingMessage, res: ServerResponse): Promise<void> {
+    activeRequestByRes.set(res, req);
+    try {
+      await this.handleRequestInner(req, res);
+    } finally {
+      const pending = pendingWriteByRes.get(res);
+      if (pending) {
+        await pending;
+      }
+    }
+  }
+
+  private async handleRequestInner(req: IncomingMessage, res: ServerResponse): Promise<void> {
     this.applyCommonHeaders(res);
 
     const method = (req.method ?? 'GET').toUpperCase();
@@ -563,7 +660,16 @@ export class BridgeHttpServer {
           repoDelete: true,
           categoryManagement: true,
           sseHistoryWindow: true,
-          subtasks: true
+          subtasks: true,
+          compression: true,
+          compactViews: true
+        },
+        compression: {
+          requestEncodings: SUPPORTED_REQUEST_ENCODINGS,
+          responseEncodings: SUPPORTED_RESPONSE_ENCODINGS,
+          sseEncodings: SUPPORTED_SSE_ENCODINGS,
+          maxWireBodyBytes: this.maxBodyBytes,
+          maxDecompressedBodyBytes: this.maxDecompressedBodyBytes
         },
         journalLastSeq: this.engine.store.getHead().lastSeq,
         now: new Date().toISOString()
@@ -592,7 +698,16 @@ export class BridgeHttpServer {
           repoDelete: true,
           categoryManagement: true,
           sseHistoryWindow: true,
-          subtasks: true
+          subtasks: true,
+          compression: true,
+          compactViews: true
+        },
+        compression: {
+          requestEncodings: SUPPORTED_REQUEST_ENCODINGS,
+          responseEncodings: SUPPORTED_RESPONSE_ENCODINGS,
+          sseEncodings: SUPPORTED_SSE_ENCODINGS,
+          maxWireBodyBytes: this.maxBodyBytes,
+          maxDecompressedBodyBytes: this.maxDecompressedBodyBytes
         },
         journal: {
           lastSeq: head.lastSeq,
@@ -694,7 +809,7 @@ export class BridgeHttpServer {
         );
       }
       assertCookieCsrfSafe(req, requestOrigin, this.corsOrigin);
-      const body = (await readJsonBody(req, this.maxBodyBytes)) as {
+      const body = (await readJsonBody(req, this.maxBodyBytes, this.maxDecompressedBodyBytes)) as {
         credential?: unknown;
         idToken?: unknown;
       };
@@ -894,7 +1009,7 @@ export class BridgeHttpServer {
           'Local admin password is already configured. Please sign in instead.'
         );
       }
-      const body = (await readJsonBody(req, this.maxBodyBytes)) as {
+      const body = (await readJsonBody(req, this.maxBodyBytes, this.maxDecompressedBodyBytes)) as {
         email?: unknown;
         displayName?: unknown;
         password?: unknown;
@@ -948,7 +1063,7 @@ export class BridgeHttpServer {
         );
       }
       assertCookieCsrfSafe(req, requestOrigin, this.corsOrigin);
-      const body = (await readJsonBody(req, this.maxBodyBytes)) as {
+      const body = (await readJsonBody(req, this.maxBodyBytes, this.maxDecompressedBodyBytes)) as {
         email?: unknown;
         password?: unknown;
       };
@@ -998,7 +1113,7 @@ export class BridgeHttpServer {
         );
       }
       assertCookieCsrfSafe(req, requestOrigin, this.corsOrigin);
-      const body = (await readJsonBody(req, this.maxBodyBytes)) as { keyId?: unknown };
+      const body = (await readJsonBody(req, this.maxBodyBytes, this.maxDecompressedBodyBytes)) as { keyId?: unknown };
       const keyId = typeof body.keyId === 'string' ? body.keyId.trim() : '';
       const deviceKey = keyId ? this.engine.projection.deviceKeys[keyId] : undefined;
       const owner = deviceKey ? this.engine.projection.principals[deviceKey.principalId] : undefined;
@@ -1040,7 +1155,7 @@ export class BridgeHttpServer {
       const rateKey = `dkey:ip:${remoteIp}`;
       local.checkRateLimit(rateKey);
 
-      const body = (await readJsonBody(req, this.maxBodyBytes)) as {
+      const body = (await readJsonBody(req, this.maxBodyBytes, this.maxDecompressedBodyBytes)) as {
         keyId?: unknown;
         challenge?: unknown;
         signature?: unknown;
@@ -1146,7 +1261,7 @@ export class BridgeHttpServer {
 
     // ---- CLI Device-Code Login & Headless Credential Exchange (No Static Tokens Required) ----
     if (method === 'POST' && pathname === '/api/v1/auth/cli/start') {
-      const body = (await readJsonBody(req, this.maxBodyBytes)) as {
+      const body = (await readJsonBody(req, this.maxBodyBytes, this.maxDecompressedBodyBytes)) as {
         client?: unknown;
         deviceName?: unknown;
         hostname?: unknown;
@@ -1168,7 +1283,7 @@ export class BridgeHttpServer {
     }
 
     if (method === 'POST' && pathname === '/api/v1/auth/cli/poll') {
-      const body = (await readJsonBody(req, this.maxBodyBytes)) as {
+      const body = (await readJsonBody(req, this.maxBodyBytes, this.maxDecompressedBodyBytes)) as {
         requestId?: unknown;
         pollSecret?: unknown;
       };
@@ -1218,7 +1333,7 @@ export class BridgeHttpServer {
           'Local / Device Key CLI exchange is disabled on this Bridge instance.'
         );
       }
-      const body = (await readJsonBody(req, this.maxBodyBytes)) as {
+      const body = (await readJsonBody(req, this.maxBodyBytes, this.maxDecompressedBodyBytes)) as {
         deviceKey?: unknown;
         email?: unknown;
         password?: unknown;
@@ -1320,6 +1435,7 @@ export class BridgeHttpServer {
       const sinceMs = parseOptionalTimestampMs(url.searchParams.get('since'));
       const untilMs = parseOptionalTimestampMs(url.searchParams.get('until'));
       const maxHistoryEvents = parseOptionalInt(url.searchParams.get('maxHistoryEvents'));
+      const compact = url.searchParams.get('compact') === 'true';
 
       await this.engine.sseHub.handleConnection(
         req,
@@ -1334,7 +1450,8 @@ export class BridgeHttpServer {
           ...(historyMode ? { historyMode } : {}),
           ...(sinceMs !== undefined ? { sinceMs } : {}),
           ...(untilMs !== undefined ? { untilMs } : {}),
-          ...(maxHistoryEvents !== undefined ? { maxHistoryEvents } : {})
+          ...(maxHistoryEvents !== undefined ? { maxHistoryEvents } : {}),
+          ...(compact ? { compact: true } : {})
         },
         lastEventId
       );
@@ -1353,7 +1470,7 @@ export class BridgeHttpServer {
     }
 
     if (method === 'POST' && pathname === '/api/v1/auth/local/password') {
-      const body = (await readJsonBody(req, this.maxBodyBytes)) as {
+      const body = (await readJsonBody(req, this.maxBodyBytes, this.maxDecompressedBodyBytes)) as {
         principalId?: unknown;
         currentPassword?: unknown;
         newPassword?: unknown;
@@ -1403,7 +1520,7 @@ export class BridgeHttpServer {
         return;
       }
       if (method === 'POST') {
-        const body = await readJsonBody(req, this.maxBodyBytes);
+        const body = await readJsonBody(req, this.maxBodyBytes, this.maxDecompressedBodyBytes);
         const result = await this.engine.registerDeviceKey(actor, body);
         sendJson(res, 201, result);
         return;
@@ -1437,7 +1554,7 @@ export class BridgeHttpServer {
     }
 
     if (method === 'POST' && pathname === '/api/v1/auth/cli/approve') {
-      const body = (await readJsonBody(req, this.maxBodyBytes)) as {
+      const body = (await readJsonBody(req, this.maxBodyBytes, this.maxDecompressedBodyBytes)) as {
         userCode?: unknown;
         label?: unknown;
       };
@@ -1492,7 +1609,7 @@ export class BridgeHttpServer {
     }
 
     if (method === 'POST' && pathname === '/api/v1/auth/cli/deny') {
-      const body = (await readJsonBody(req, this.maxBodyBytes)) as { userCode?: unknown };
+      const body = (await readJsonBody(req, this.maxBodyBytes, this.maxDecompressedBodyBytes)) as { userCode?: unknown };
       const rawCode = typeof body.userCode === 'string' ? body.userCode : '';
       const denied = this.cliAuth.denyRequest(rawCode);
       sendJson(res, 200, {
@@ -1514,7 +1631,7 @@ export class BridgeHttpServer {
     }
 
     if (method === 'POST' && (pathname === '/api/v1/principals' || pathname === '/api/v1/users')) {
-      const body = await readJsonBody(req, this.maxBodyBytes);
+      const body = await readJsonBody(req, this.maxBodyBytes, this.maxDecompressedBodyBytes);
       const result = await this.engine.registerPrincipal(actor, body);
       sendJson(res, 201, result);
       return;
@@ -1523,7 +1640,7 @@ export class BridgeHttpServer {
     if ((segments[2] === 'principals' || segments[2] === 'users') && segments.length === 4) {
       const principalId = decodeSegment(segments[3]!);
       if (method === 'PATCH') {
-        const body = await readJsonBody(req, this.maxBodyBytes);
+        const body = await readJsonBody(req, this.maxBodyBytes, this.maxDecompressedBodyBytes);
         const result = await this.engine.updatePrincipal(actor, principalId, body);
         sendJson(res, 200, result);
         return;
@@ -1543,7 +1660,7 @@ export class BridgeHttpServer {
         return;
       }
       if (method === 'POST') {
-        const body = await readJsonBody(req, this.maxBodyBytes);
+        const body = await readJsonBody(req, this.maxBodyBytes, this.maxDecompressedBodyBytes);
         const result = await this.engine.issueApiToken(actor, body);
         sendJson(res, 201, result);
         return;
@@ -1566,7 +1683,8 @@ export class BridgeHttpServer {
         ownerId: url.searchParams.get('ownerId') ?? undefined,
         repoId: url.searchParams.get('repoId') ?? undefined,
         search: url.searchParams.get('search') ?? undefined,
-        includeArchived: url.searchParams.get('includeArchived') === 'true'
+        includeArchived: url.searchParams.get('includeArchived') === 'true',
+        compact: url.searchParams.get('compact') === 'true'
       });
       res.setHeader('X-Bridge-Seq', String(view.bridgeSeq));
       sendJson(res, 200, view);
@@ -1617,7 +1735,7 @@ export class BridgeHttpServer {
         throw new BridgeError(404, 'SIMULATOR_DISABLED', 'Simulator is disabled on this Bridge instance.');
       }
       if (method === 'POST' && pathname === '/api/v1/simulator/start') {
-        const body = (await readJsonBody(req, this.maxBodyBytes)) as { intervalMs?: number };
+        const body = (await readJsonBody(req, this.maxBodyBytes, this.maxDecompressedBodyBytes)) as { intervalMs?: number };
         this.simulator.start(typeof body.intervalMs === 'number' ? body.intervalMs : 2200);
         this.engine.sseHub.broadcastRuntimeStatus();
         sendJson(res, 200, { running: true });
@@ -1630,7 +1748,7 @@ export class BridgeHttpServer {
         return;
       }
       if (method === 'POST' && pathname === '/api/v1/simulator/burst') {
-        const body = (await readJsonBody(req, this.maxBodyBytes)) as { count?: number };
+        const body = (await readJsonBody(req, this.maxBodyBytes, this.maxDecompressedBodyBytes)) as { count?: number };
         const emitted = await this.simulator.emitBurst(typeof body.count === 'number' ? body.count : 6);
         sendJson(res, 200, { emitted });
         return;
@@ -1645,7 +1763,7 @@ export class BridgeHttpServer {
         return;
       }
       if (method === 'POST') {
-        const body = await readJsonBody(req, this.maxBodyBytes);
+        const body = await readJsonBody(req, this.maxBodyBytes, this.maxDecompressedBodyBytes);
         const result = await this.engine.createTenant(actor, body);
         sendJson(res, 201, result);
         return;
@@ -1670,7 +1788,7 @@ export class BridgeHttpServer {
           return;
         }
         if (method === 'PATCH') {
-          const body = await readJsonBody(req, this.maxBodyBytes);
+          const body = await readJsonBody(req, this.maxBodyBytes, this.maxDecompressedBodyBytes);
           const result = await this.engine.updateTenant(actor, tenantId, body);
           sendJson(res, 200, result);
           return;
@@ -1683,7 +1801,7 @@ export class BridgeHttpServer {
       }
 
       if (segments[4] === 'merge' && segments.length === 5 && method === 'POST') {
-        const body = await readJsonBody(req, this.maxBodyBytes);
+        const body = await readJsonBody(req, this.maxBodyBytes, this.maxDecompressedBodyBytes);
         const result = await this.engine.mergeTenant(actor, tenantId, body);
         sendJson(res, 200, result);
         return;
@@ -1693,7 +1811,7 @@ export class BridgeHttpServer {
       if (segments[4] === 'members' && segments.length === 6) {
         const principalId = decodeSegment(segments[5]!);
         if (method === 'PUT') {
-          const body = (await readJsonBody(req, this.maxBodyBytes)) as { role?: TenantRole };
+          const body = (await readJsonBody(req, this.maxBodyBytes, this.maxDecompressedBodyBytes)) as { role?: TenantRole };
           const result = await this.engine.grantTenantRole(
             actor,
             tenantId,
@@ -1726,7 +1844,7 @@ export class BridgeHttpServer {
           return;
         }
         if (method === 'POST') {
-          const body = await readJsonBody(req, this.maxBodyBytes);
+          const body = await readJsonBody(req, this.maxBodyBytes, this.maxDecompressedBodyBytes);
           const result = await this.engine.createGroup(actor, tenantId, body);
           sendJson(res, 201, result);
           return;
@@ -1759,7 +1877,7 @@ export class BridgeHttpServer {
           return;
         }
         if (method === 'PATCH') {
-          const body = await readJsonBody(req, this.maxBodyBytes);
+          const body = await readJsonBody(req, this.maxBodyBytes, this.maxDecompressedBodyBytes);
           const result = await this.engine.updateGroup(actor, groupId, body);
           sendJson(res, 200, result);
           return;
@@ -1775,7 +1893,7 @@ export class BridgeHttpServer {
       if (segments[4] === 'members' && segments.length === 6) {
         const principalId = decodeSegment(segments[5]!);
         if (method === 'PUT') {
-          const body = (await readJsonBody(req, this.maxBodyBytes)) as { role?: GroupRole };
+          const body = (await readJsonBody(req, this.maxBodyBytes, this.maxDecompressedBodyBytes)) as { role?: GroupRole };
           const result = await this.engine.grantGroupRole(
             actor,
             groupId,
@@ -1801,11 +1919,16 @@ export class BridgeHttpServer {
           if (!canReadGroup(this.engine.projection, actor, groupId)) {
             throw new BridgeError(403, 'FORBIDDEN', 'You do not have read access to this group.');
           }
-          sendJson(res, 200, { repos: this.engine.projection.listVisibleRepos(actor, { groupId }) });
+          sendJson(res, 200, {
+            repos: this.engine.projection.listVisibleRepos(actor, {
+              groupId,
+              compact: url.searchParams.get('compact') === 'true'
+            })
+          });
           return;
         }
         if (method === 'POST') {
-          const body = await readJsonBody(req, this.maxBodyBytes);
+          const body = await readJsonBody(req, this.maxBodyBytes, this.maxDecompressedBodyBytes);
           const result = await this.engine.registerRepo(actor, groupId, body);
           sendJson(res, 201, result);
           return;
@@ -1819,7 +1942,8 @@ export class BridgeHttpServer {
         tenantId: url.searchParams.get('tenantId') ?? undefined,
         groupId: url.searchParams.get('groupId') ?? undefined,
         ownerId: url.searchParams.get('ownerId') ?? undefined,
-        includeArchived: url.searchParams.get('includeArchived') === 'true'
+        includeArchived: url.searchParams.get('includeArchived') === 'true',
+        compact: url.searchParams.get('compact') === 'true'
       });
       sendJson(res, 200, { repos });
       return;
@@ -1835,7 +1959,7 @@ export class BridgeHttpServer {
           return;
         }
         if (method === 'PATCH') {
-          const body = await readJsonBody(req, this.maxBodyBytes);
+          const body = await readJsonBody(req, this.maxBodyBytes, this.maxDecompressedBodyBytes);
           const result = await this.engine.updateRepo(actor, repoId, body);
           sendJson(res, 200, result);
           return;
@@ -1848,21 +1972,21 @@ export class BridgeHttpServer {
       }
 
       if (segments[4] === 'move' && segments.length === 5 && method === 'POST') {
-        const body = await readJsonBody(req, this.maxBodyBytes);
+        const body = await readJsonBody(req, this.maxBodyBytes, this.maxDecompressedBodyBytes);
         const result = await this.engine.moveRepo(actor, repoId, body);
         sendJson(res, 200, result);
         return;
       }
 
       if (segments[4] === 'merge' && segments.length === 5 && method === 'POST') {
-        const body = await readJsonBody(req, this.maxBodyBytes);
+        const body = await readJsonBody(req, this.maxBodyBytes, this.maxDecompressedBodyBytes);
         const result = await this.engine.mergeRepo(actor, repoId, body);
         sendJson(res, 200, result);
         return;
       }
 
       if (segments[4] === 'transfer-ownership' && segments.length === 5 && method === 'POST') {
-        const body = await readJsonBody(req, this.maxBodyBytes);
+        const body = await readJsonBody(req, this.maxBodyBytes, this.maxDecompressedBodyBytes);
         const result = await this.engine.transferRepoOwnership(actor, repoId, body);
         sendJson(res, 200, result);
         return;
@@ -1871,7 +1995,7 @@ export class BridgeHttpServer {
       if (segments[4] === 'members' && segments.length === 6) {
         const principalId = decodeSegment(segments[5]!);
         if (method === 'PUT') {
-          const body = (await readJsonBody(req, this.maxBodyBytes)) as { role?: RepoRole };
+          const body = (await readJsonBody(req, this.maxBodyBytes, this.maxDecompressedBodyBytes)) as { role?: RepoRole };
           const result = await this.engine.grantRepoRole(
             actor,
             repoId,
@@ -1890,7 +2014,7 @@ export class BridgeHttpServer {
 
       if (segments[4] === 'streams' && segments[5] === 'events' && segments.length === 6) {
         if (method === 'POST') {
-          const body = await readJsonBody(req, this.maxBodyBytes);
+          const body = await readJsonBody(req, this.maxBodyBytes, this.maxDecompressedBodyBytes);
           const result = await this.engine.ingestStreamEvents(actor, repoId, body);
           sendJson(res, 202, result);
           return;
@@ -1962,20 +2086,21 @@ export class BridgeHttpServer {
     try {
       const data = await fsp.readFile(filePath);
       const ext = path.extname(filePath).toLowerCase();
-      res.statusCode = 200;
-      res.setHeader('Content-Type', STATIC_MIME_TYPES[ext] ?? 'application/octet-stream');
-      res.setHeader(
-        'Cache-Control',
+      const cacheControl =
         ext === '.html' || ext === '.js' || ext === '.mjs' || ext === '.css'
           ? 'no-cache'
-          : 'public, max-age=60'
+          : 'public, max-age=60';
+      writeCompressedBuffer(
+        res,
+        200,
+        STATIC_MIME_TYPES[ext] ?? 'application/octet-stream',
+        data,
+        {
+          headOnly,
+          cacheControl,
+          allowCompression: COMPRESSIBLE_STATIC_EXTS.has(ext)
+        }
       );
-      res.setHeader('Content-Length', data.length);
-      if (headOnly) {
-        res.end();
-      } else {
-        res.end(data);
-      }
     } catch {
       sendJson(res, 404, { error: { code: 'UI_NOT_FOUND', message: 'Static UI asset not found.' } });
     }

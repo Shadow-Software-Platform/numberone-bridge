@@ -1,6 +1,11 @@
 import fs from 'node:fs';
 import fsp from 'node:fs/promises';
 import path from 'node:path';
+import {
+  DEFAULT_ADAPTIVE_BATCH_BYTES,
+  compressRequestBodyGzip,
+  splitBatchesByByteBudget
+} from '../core/compression.js';
 import { redactObjectDeep, redactSecrets } from '../core/redactor.js';
 import {
   AuthenticatedPrincipal,
@@ -11,7 +16,7 @@ import { computeNumberOneEventHash } from '../domain/commands.js';
 import { BridgeEngine } from '../engine/bridge-engine.js';
 
 const EVENT_FILENAME_RX = /^(\d+)-([^/]+)\.json$/;
-const MAX_EVENT_FILE_BYTES = 2 * 1024 * 1024; // 2 MiB per event file
+const MAX_EVENT_FILE_BYTES = 16 * 1024 * 1024; // 16 MiB per event file (compressed on wire)
 const READ_CHUNK_BYTES = 64 * 1024;
 const HTTP_TIMEOUT_MS = 15_000;
 
@@ -379,34 +384,62 @@ export class NumberOneWorkspaceConnector {
 
     const base = normalizeBridgeHttpBaseUrl(this.target.bridgeUrl);
     const url = `${base}/api/v1/repos/${encodeURIComponent(this.target.repoId)}/streams/events`;
-    const headers: Record<string, string> = {
-      'Content-Type': 'application/json'
-    };
-    if (this.target.token) {
-      headers.Authorization = `Bearer ${this.target.token}`;
-    } else if (this.target.principalHeader) {
-      headers['X-Bridge-Principal'] = this.target.principalHeader;
+    const subBatches = splitBatchesByByteBudget(events, 500, DEFAULT_ADAPTIVE_BATCH_BYTES);
+    let totalAccepted = 0;
+    let totalDuplicate = 0;
+
+    for (const subBatch of subBatches) {
+      const serialized = JSON.stringify({ events: subBatch });
+      const prepared = compressRequestBodyGzip(serialized);
+      const baseHeaders: Record<string, string> = {
+        'Content-Type': 'application/json',
+        'Accept-Encoding': 'br, gzip, deflate'
+      };
+      if (this.target.token) {
+        baseHeaders.Authorization = `Bearer ${this.target.token}`;
+      } else if (this.target.principalHeader) {
+        baseHeaders['X-Bridge-Principal'] = this.target.principalHeader;
+      }
+
+      const sendRequest = async (useCompression: boolean): Promise<Response> => {
+        const headers = { ...baseHeaders };
+        let payloadBody: string | Uint8Array = serialized;
+        if (useCompression && prepared.compressed && Buffer.isBuffer(prepared.body)) {
+          headers['Content-Encoding'] = 'gzip';
+          payloadBody = new Uint8Array(prepared.body);
+        }
+        return fetch(url, {
+          method: 'POST',
+          headers,
+          body: payloadBody,
+          signal: AbortSignal.timeout(HTTP_TIMEOUT_MS)
+        });
+      };
+
+      let response = await sendRequest(prepared.compressed);
+      if (response.status === 415 && prepared.compressed) {
+        await response.body?.cancel().catch(() => {});
+        response = await sendRequest(false);
+      }
+
+      if (!response.ok) {
+        const bodyText = await response.text().catch(() => '');
+        throw new Error(
+          `Bridge HTTP ingest failed (${response.status}): ${redactSecrets(bodyText.slice(0, 300))}`
+        );
+      }
+
+      const json = (await response.json()) as {
+        acceptedCount?: number;
+        duplicateCount?: number;
+      };
+      totalAccepted += json.acceptedCount ?? subBatch.length;
+      totalDuplicate += json.duplicateCount ?? 0;
     }
 
-    const response = await fetch(url, {
-      method: 'POST',
-      headers,
-      body: JSON.stringify({ events }),
-      signal: AbortSignal.timeout(HTTP_TIMEOUT_MS)
-    });
-
-    if (!response.ok) {
-      const bodyText = await response.text().catch(() => '');
-      throw new Error(`Bridge HTTP ingest failed (${response.status}): ${redactSecrets(bodyText.slice(0, 300))}`);
-    }
-
-    const json = (await response.json()) as {
-      acceptedCount?: number;
-      duplicateCount?: number;
-    };
     return {
-      acceptedCount: json.acceptedCount ?? events.length,
-      duplicateCount: json.duplicateCount ?? 0
+      acceptedCount: totalAccepted,
+      duplicateCount: totalDuplicate
     };
   }
 }
