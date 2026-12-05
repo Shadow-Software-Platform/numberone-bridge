@@ -1,7 +1,7 @@
 name: Dependabot PR Triage & Provenance Gate
 
 on:
-  pull_request_target:
+  pull_request:
     types: [opened, synchronize, reopened, ready_for_review]
 
 concurrency:
@@ -10,8 +10,7 @@ concurrency:
 
 permissions:
   contents: read
-  pull-requests: write
-  issues: write
+  pull-requests: read
 
 jobs:
   triage:
@@ -21,6 +20,9 @@ jobs:
       github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    permissions:
+      contents: read
+      pull-requests: read
     steps:
       - name: Harden Runner
         uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
@@ -30,6 +32,7 @@ jobs:
       - name: Checkout trusted default branch scripts
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ github.event.pull_request.base.sha }}
           persist-credentials: false
 
       - name: Setup Node.js
@@ -37,32 +40,18 @@ jobs:
         with:
           node-version: '22.22.x'
 
-      - name: Fetch verified Dependabot PR metadata
-        id: metadata
-        uses: dependabot/fetch-metadata@25dd0e34f4fe68f24cc83900b1fe3fe149efef98 # v3.1.0
-        with:
-          github-token: ${{ secrets.GITHUB_TOKEN }}
-
       - name: Evaluate policy, commit signatures & action tag provenance
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TARGET_REPO: ${{ github.repository }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
-          DEP_ECOSYSTEM: ${{ steps.metadata.outputs.package-ecosystem }}
-          DEP_UPDATE_TYPE: ${{ steps.metadata.outputs.update-type }}
-          DEP_TYPE: ${{ steps.metadata.outputs.dependency-type }}
-          DEP_NAMES: ${{ steps.metadata.outputs.dependency-names }}
-          DEP_MAINTAINER_CHANGES: ${{ steps.metadata.outputs.maintainer-changes }}
         run: |
           set -euo pipefail
+          if ! [[ "$PR_NUMBER" =~ ^[0-9]+$ ]]; then
+            echo "[dependabot-triage] Invalid PR number; skipping." >&2
+            exit 1
+          fi
           node scripts/pr-automation.mjs triage-pr \
             --repo "$TARGET_REPO" \
             --pr "$PR_NUMBER" \
-            --ecosystem "$DEP_ECOSYSTEM" \
-            --update-type "$DEP_UPDATE_TYPE" \
-            --dependency-type "$DEP_TYPE" \
-            --dependency-names "$DEP_NAMES" \
-            --maintainer-changes "$DEP_MAINTAINER_CHANGES" \
-            --verify-remote-tags \
-            --sync-labels \
-            --post-comment
+            --verify-remote-tags | tee -a "$GITHUB_STEP_SUMMARY"

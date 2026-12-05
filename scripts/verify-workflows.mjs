@@ -272,12 +272,12 @@ export function auditWorkflowContent(relPath, content) {
     errors.push({ file: relPath, code: 'missing-jobs', message: 'Missing top-level `jobs:` block.' });
   }
 
-  // 1. Explicit least-privilege permissions
-  if (!/^\s*permissions\s*:/m.test(content)) {
+  // 1. Explicit least-privilege permissions (zero top-level write scopes)
+  if (!/^permissions\s*:/m.test(content)) {
     errors.push({
       file: relPath,
       code: 'missing-permissions',
-      message: 'Missing explicit `permissions:` block.'
+      message: 'Missing explicit top-level `permissions:` block.'
     });
   } else if (/^\s*permissions\s*:\s*write-all\b/im.test(content)) {
     errors.push({
@@ -291,6 +291,94 @@ export function auditWorkflowContent(relPath, content) {
       code: 'read-all-permissions',
       message: 'Workflow declares broad `permissions: read-all`; declare explicit minimal scopes instead.'
     });
+  } else {
+    const permLines = content.split(/\r?\n/);
+    let inTopPermissions = false;
+    for (let i = 0; i < permLines.length; i++) {
+      const line = permLines[i];
+      const trimmed = line.trim();
+      if (!trimmed || trimmed.startsWith('#')) continue;
+      const indent = line.length - line.trimStart().length;
+      if (!inTopPermissions) {
+        if (indent === 0 && /^permissions\s*:/.test(trimmed)) {
+          inTopPermissions = true;
+        }
+        continue;
+      }
+      if (indent === 0) {
+        inTopPermissions = false;
+        continue;
+      }
+      if (/^[a-z0-9_-]+\s*:\s*write\b/i.test(trimmed)) {
+        errors.push({
+          file: relPath,
+          line: i + 1,
+          code: 'top-level-write-permissions',
+          message: `Top-level \`permissions:\` declares write scope (\`${trimmed}\`). Restrict top-level permissions to \`read\`/\`none\` and scope write permissions to individual jobs.`
+        });
+      }
+    }
+  }
+
+  // 1b. Enforce lockfile-pinned `npm ci` instead of unpinned `npm install` in workflow shell commands
+  {
+    const runLines = content.split(/\r?\n/);
+    let inRun = false;
+    let runIndent = 0;
+    const isUnpinnedNpmInstallLine = (rawLine) => {
+      const noSingleQuoted = rawLine.replace(/'[^']*'/g, "''");
+      const trimmedCmd = noSingleQuoted.trim();
+      if (!trimmedCmd || trimmedCmd.startsWith('#')) return false;
+      for (const segment of trimmedCmd.split(/[;&|]+/)) {
+        const tokens = segment.trim().split(/\s+/).filter(Boolean);
+        if (tokens[0] !== 'npm') continue;
+        for (let t = 1; t < tokens.length; t++) {
+          const tok = tokens[t];
+          if (tok === '--prefix' || tok === '-C' || tok === '--workspace' || tok === '-w') {
+            t += 1;
+            continue;
+          }
+          if (tok.startsWith('-')) continue;
+          if (tok === 'install' || tok === 'i') return true;
+          break;
+        }
+      }
+      return false;
+    };
+    const checkRunLine = (rawLine, lineNo) => {
+      if (isUnpinnedNpmInstallLine(rawLine)) {
+        errors.push({
+          file: relPath,
+          line: lineNo,
+          code: 'unpinned-npm-install',
+          message:
+            'Workflow runs unpinned `npm install` in a `run:` step (flagged by OpenSSF Scorecard Pinned-Dependencies). Use lockfile-pinned `npm ci` instead.'
+        });
+      }
+    };
+    for (let i = 0; i < runLines.length; i++) {
+      const line = runLines[i];
+      const trimmed = line.trim();
+      const indent = line.length - line.trimStart().length;
+      if (inRun) {
+        if (trimmed && indent <= runIndent) {
+          inRun = false;
+        } else {
+          checkRunLine(line, i + 1);
+          continue;
+        }
+      }
+      const m = /^(?:-\s+)?run\s*:\s*(.*)$/.exec(trimmed);
+      if (m) {
+        const rest = m[1].trim();
+        if (rest === '|' || rest === '|-' || rest === '>' || rest === '>-') {
+          inRun = true;
+          runIndent = indent;
+        } else {
+          checkRunLine(rest, i + 1);
+        }
+      }
+    }
   }
 
   // 2. Explicit timeout-minutes on every job
@@ -311,13 +399,16 @@ export function auditWorkflowContent(relPath, content) {
   // 4. `actions/checkout` persist-credentials: false
   auditCheckoutPersistCredentials(relPath, content, errors);
 
-  // 5. `pull_request_target` untrusted checkout & spoofable bot condition checks
+  // 5. `pull_request_target` and `workflow_run` untrusted checkout & spoofable bot condition checks
   const hasPullRequestTarget =
     /^\s*pull_request_target\b/m.test(content) ||
     /^\s*on\s*:\s*\[[^\]]*\bpull_request_target\b/m.test(content);
   if (hasPullRequestTarget) {
     const unsafeRefCheckout =
-      /\bref\s*:\s*['"]?\$\{\{\s*github\.(?:event\.pull_request\.head\.(?:sha|ref)|head_ref)\b/.test(
+      /\bref\s*:\s*['"]?\$\{\{\s*github\.(?:event\.pull_request\.(?:head\.(?:sha|ref)|merge_commit_sha)|head_ref)\b/.test(
+        content
+      ) ||
+      /\bref\s*:\s*['"]?refs\/pull\/\$\{\{\s*github\.event\.(?:pull_request\.number|number)\s*\}\}\/(?:head|merge)\b/.test(
         content
       );
     if (unsafeRefCheckout) {
@@ -334,6 +425,28 @@ export function auditWorkflowContent(relPath, content) {
         code: 'spoofable-bot-condition',
         message:
           'Avoid `github.actor == \'dependabot[bot]\'` under `pull_request_target`; check `github.event.pull_request.user.login` and `head.repo.full_name == github.repository` instead.'
+      });
+    }
+  }
+
+  const hasWorkflowRun =
+    /^\s*workflow_run\b/m.test(content) ||
+    /^\s*on\s*:\s*\[[^\]]*\bworkflow_run\b/m.test(content);
+  if (hasWorkflowRun) {
+    const unsafeWorkflowRunCheckout =
+      /\bref\s*:\s*['"]?\$\{\{\s*github\.event\.workflow_run\.(?:head_sha|head_branch)\b/.test(content) ||
+      /\bref\s*:\s*['"]?\$\{\{\s*github\.event\.pull_request\.(?:head\.(?:sha|ref)|merge_commit_sha)\b/.test(
+        content
+      ) ||
+      /\bref\s*:\s*['"]?refs\/pull\/\$\{\{\s*github\.event\.workflow_run\.pull_requests\[0\]\.number\s*\}\}\/(?:head|merge)\b/.test(
+        content
+      );
+    if (unsafeWorkflowRunCheckout) {
+      errors.push({
+        file: relPath,
+        code: 'unsafe-workflow-run-checkout',
+        message:
+          'Workflow uses `workflow_run` and checks out untrusted PR head/merge code, risking secret/token exfiltration.'
       });
     }
   }

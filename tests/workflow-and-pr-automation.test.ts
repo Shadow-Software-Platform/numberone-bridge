@@ -2,6 +2,7 @@ import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { afterEach, describe, expect, it } from 'vitest';
 
 const REPO_ROOT = process.cwd();
@@ -101,11 +102,13 @@ describe('Workflow, Dependabot & Container Supply-Chain Verifier (scripts/verify
         'on: [pull_request]',
         'permissions:',
         '  contents: read',
-        '  security-events: write',
         'jobs:',
         '  analyze:',
         '    runs-on: ubuntu-latest',
         '    timeout-minutes: 15',
+        '    permissions:',
+        '      contents: read',
+        '      security-events: write',
         '    steps:',
         '      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1',
         '        with:',
@@ -305,5 +308,95 @@ describe('Dependabot PR Triage & Merge Policy Engine (scripts/pr-automation.mjs)
     expect(bad.status).toBe(1);
     expect(bad.result.status).toBe('BLOCKED_INTEGRITY');
     expect(bad.result.securityBlockers.length).toBeGreaterThanOrEqual(3);
+  });
+
+  it('hardens dependabot-triage.yml (least-privilege pull_request), codeql.yml (job-scoped perms), ci.yml/release.yml (npm ci + OIDC), preflight.mjs, and standing mandate', async () => {
+    const triageWf = fs.readFileSync(path.join(REPO_ROOT, '.github/workflows/dependabot-triage.yml'), 'utf8');
+    expect(triageWf).toContain('pull_request:');
+    expect(triageWf).not.toMatch(/^\s*pull_request_target\s*:/m);
+    expect(triageWf).not.toMatch(/^\s*workflow_run\s*:/m);
+    expect(triageWf).toContain('persist-credentials: false');
+    expect(triageWf).toContain('ref: ${{ github.event.pull_request.base.sha }}');
+    expect(triageWf).toContain("github.event.pull_request.user.login == 'dependabot[bot]'");
+    const triageRunBlocks = triageWf.split(/^\s*run:\s*\|$/m).slice(1);
+    for (const block of triageRunBlocks) {
+      for (const line of block.split(/\r?\n/)) {
+        if (/^\s{0,6}[a-z_-]+:/i.test(line)) break;
+        expect(line).not.toContain('${{');
+      }
+    }
+
+    const releaseWf = fs.readFileSync(path.join(REPO_ROOT, '.github/workflows/release.yml'), 'utf8');
+    expect(releaseWf).toContain('check_oidc:');
+    expect(releaseWf).toContain('preflight-oidc:');
+    expect(releaseWf).toContain('oidc/token/exchange/package/');
+    expect(releaseWf).toContain('::add-mask::');
+    expect(releaseWf).toContain('--loglevel verbose');
+    expect(releaseWf).toContain('find "$(pwd)/release-artifacts"');
+    expect(releaseWf).toContain('sha256sum -c SHA256SUMS.txt');
+
+    // verify-workflows.mjs must reject unsafe workflow_run checkouts, top-level write permissions, and unpinned npm install
+    const ws = createTempDir('n1-bridge-wf-hardening-');
+    writeFile(
+      ws,
+      '.github/workflows/bad-hardening.yml',
+      [
+        'name: Bad Hardening',
+        'on:',
+        '  workflow_run:',
+        '    workflows: [CI]',
+        '    types: [completed]',
+        'permissions:',
+        '  contents: read',
+        '  security-events: write',
+        'jobs:',
+        '  pwn:',
+        '    runs-on: ubuntu-latest',
+        '    timeout-minutes: 10',
+        '    steps:',
+        '      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1',
+        '        with:',
+        '          persist-credentials: false',
+        '          ref: ${{ github.event.workflow_run.head_sha }}',
+        '      - run: npm --prefix /tmp/smoke install --omit=dev ./pkg.tgz'
+      ].join('\n') + '\n'
+    );
+    writeFile(
+      ws,
+      '.github/dependabot.yml',
+      'version: 2\nupdates:\n  - package-ecosystem: github-actions\n    directory: /\n'
+    );
+    const badWfRes = runNodeScript(VERIFY_SCRIPT, ['--root', ws, '--json']);
+    expect(badWfRes.status).toBe(1);
+    const badCodes = JSON.parse(badWfRes.stdout).errors.map((e: { code: string }) => e.code);
+    expect(badCodes).toContain('unsafe-workflow-run-checkout');
+    expect(badCodes).toContain('top-level-write-permissions');
+    expect(badCodes).toContain('unpinned-npm-install');
+
+    // scripts/preflight.mjs must pass on the live repository with zero errors
+    const preflightScript = path.resolve(REPO_ROOT, 'scripts/preflight.mjs');
+    const preflightRes = runNodeScript(preflightScript, ['--root', REPO_ROOT, '--json']);
+    expect(preflightRes.status).toBe(0);
+    const preflightReport = JSON.parse(preflightRes.stdout);
+    expect(preflightReport.valid).toBe(true);
+    expect(preflightReport.errors).toEqual([]);
+
+    // Cross-platform npm invocation resolves cleanly
+    const preflightUrl = pathToFileURL(preflightScript).href;
+    const preflightMod = (await import(preflightUrl)) as {
+      resolveNpmInvocation: (args: string[]) => { command: string; args: string[] };
+    };
+    const inv = preflightMod.resolveNpmInvocation(['--version']);
+    expect(execFileSync(inv.command, inv.args, { encoding: 'utf8' }).trim()).toMatch(/^\d+\.\d+\.\d+/);
+
+    // Standing mandate present across all 4 agent instruction files below <!-- NUMBERONE:END -->
+    for (const rel of ['AGENTS.md', 'CLAUDE.md', '.cursor/rules/numberone.mdc', '.github/copilot-instructions.md']) {
+      const content = fs.readFileSync(path.join(REPO_ROOT, rel), 'utf8');
+      const endIdx = content.indexOf('<!-- NUMBERONE:END -->');
+      const mandateIdx = content.indexOf('## Repository Standing Mandate');
+      expect(endIdx).toBeGreaterThan(-1);
+      expect(mandateIdx).toBeGreaterThan(endIdx);
+      expect(content).toContain('CodeQL');
+    }
   });
 });
