@@ -132,6 +132,10 @@ export class BridgeRenderer {
     this.lastHarnessSig = '';
     this.lastNoticeId = 0;
     this.lastSettingsSig = '';
+    this._lastRevealGeneration = 0;
+    this._lastKpiRevealGeneration = 0;
+    this._kpiDisplay = { totalEvents: 0, totalBytes: 0, eventsPerMinute: 0, avgLatencyMs: 0 };
+    this._kpiTweenRaf = null;
   }
 
   resetCaches() {
@@ -145,6 +149,13 @@ export class BridgeRenderer {
     this.lastCatSig = '';
     this.lastHarnessSig = '';
     this.lastSettingsSig = '';
+    this._lastRevealGeneration = 0;
+    this._lastKpiRevealGeneration = 0;
+    this._kpiDisplay = { totalEvents: 0, totalBytes: 0, eventsPerMinute: 0, avgLatencyMs: 0 };
+    if (this._kpiTweenRaf !== null && typeof cancelAnimationFrame === 'function') {
+      cancelAnimationFrame(this._kpiTweenRaf);
+      this._kpiTweenRaf = null;
+    }
     const bc = $('buckets-container');
     if (bc) bc.innerHTML = '';
     const wl = $('sse-wire-list');
@@ -170,7 +181,9 @@ export class BridgeRenderer {
     const nowMs = Date.now();
     const view =
       dirty.telemetry || dirty.structure || dirty.rollups || dirty.clock || dirty.poi || dirty.timeRange
-        ? store.computeView(nowMs)
+        ? typeof store.getCachedView === 'function'
+          ? store.getCachedView(nowMs)
+          : store.computeView(nowMs)
         : null;
 
     if (dirty.hudChrome) {
@@ -307,6 +320,39 @@ export class BridgeRenderer {
         desc += ` · Capped at ${(store.historyStatus.deliveredCount || 0).toLocaleString()} ev`;
       }
       if (preview.textContent !== desc) preview.textContent = desc;
+    }
+
+    // Zero-CLS optical progress ribbon & glass hydration status pill on Karen stage
+    const progBar = $('karen-progress-bar');
+    const progFill = $('karen-progress-fill');
+    const hydPill = $('karen-hydrate-pill');
+    const hydText = $('karen-hydrate-text');
+    const phase = store.historyStatus?.phase || (loading ? 'hydrating' : 'idle');
+    const isRevealing = Boolean(store.revealState?.active) || phase === 'revealing';
+    const showChrome = loading || isRevealing;
+    if (progBar) {
+      progBar.classList.toggle('is-visible', showChrome);
+    }
+    if (progFill) {
+      const pct = loading
+        ? Math.max(6, Math.min(96, Math.round((store.historyStatus?.progress || 0.08) * 100)))
+        : 100;
+      const wStr = `${pct}%`;
+      if (progFill.style.width !== wStr) progFill.style.width = wStr;
+    }
+    if (hydPill) {
+      hydPill.classList.toggle('is-visible', showChrome);
+      hydPill.setAttribute('aria-hidden', String(!showChrome));
+    }
+    if (hydText && showChrome) {
+      const delivered = store.historyStatus?.deliveredCount || 0;
+      const ingested = store.historyStatus?.ingestedCount || 0;
+      const label = loading
+        ? delivered > 0
+          ? `HYDRATING ${ingested.toLocaleString()} / ${delivered.toLocaleString()} EV`
+          : 'STREAMING HISTORY…'
+        : `REVEALING ${delivered > 0 ? delivered.toLocaleString() + ' EV' : bounds.shortLabel || bounds.token}`;
+      if (hydText.textContent !== label) hydText.textContent = label;
     }
 
     if (journalMeta) {
@@ -626,11 +672,8 @@ export class BridgeRenderer {
     };
     setT('hud-ring-pct', `${pct}%`);
     setT('hud-hot-count', `${t.hotStreamCount}/${t.streamCount}`);
-    setT('hud-total-events', t.totalEvents.toLocaleString());
-    setT('hud-velocity', `${t.eventsPerMinute}/m`);
-    setT('hud-bytes', formatBytes(t.totalBytes));
+    this._applyPeripheralKpis(t, store, setT);
     setT('hud-bytes-rate', `${formatBytes(t.bytesPerMinute)}/m`);
-    setT('hud-latency', `${t.avgLatencyMs || 0}ms`);
     setT('hud-topology', `${t.tenantCount}T·${t.groupCount}C·${t.ownerCount}O`);
     setT('dash-scope-meta', `${t.tenantCount}T · ${t.groupCount}C · ${t.streamCount}S`);
 
@@ -846,6 +889,101 @@ export class BridgeRenderer {
         container.insertBefore(bRec.el, currentAtIdx || null);
       }
     });
+
+    // Subtle GPU-composited staggered reveal on stream rows after a time-range reveal
+    const revGen = store.revealState?.generation || 0;
+    if (
+      revGen > this._lastRevealGeneration &&
+      typeof requestAnimationFrame === 'function' &&
+      !(typeof window !== 'undefined' && window.matchMedia?.('(prefers-reduced-motion: reduce)').matches)
+    ) {
+      this._lastRevealGeneration = revGen;
+      let idx = 0;
+      for (const rec of this.streamRowCache.values()) {
+        if (idx >= 12) break;
+        const rowEl = rec.el;
+        if (!rowEl) continue;
+        rowEl.classList.add('is-revealing');
+        const delayMs = 24 + idx * 28;
+        setTimeout(() => rowEl.classList.remove('is-revealing'), delayMs);
+        idx += 1;
+      }
+    }
+  }
+
+  _applyPeripheralKpis(totals, store, setT) {
+    const target = {
+      totalEvents: totals.totalEvents || 0,
+      totalBytes: totals.totalBytes || 0,
+      eventsPerMinute: totals.eventsPerMinute || 0,
+      avgLatencyMs: totals.avgLatencyMs || 0
+    };
+    const revGen = store.revealState?.generation || 0;
+    const shouldTween =
+      revGen > this._lastKpiRevealGeneration &&
+      Boolean(store.revealState?.active) &&
+      typeof requestAnimationFrame === 'function';
+
+    if (!shouldTween) {
+      // Allow an in-flight reveal tween to finish uninterrupted when totals have not changed
+      if (
+        this._kpiTweenRaf !== null &&
+        this._kpiTarget &&
+        this._kpiTarget.totalEvents === target.totalEvents &&
+        this._kpiTarget.totalBytes === target.totalBytes
+      ) {
+        return;
+      }
+      if (this._kpiTweenRaf !== null && typeof cancelAnimationFrame === 'function') {
+        cancelAnimationFrame(this._kpiTweenRaf);
+        this._kpiTweenRaf = null;
+      }
+      this._kpiTarget = { ...target };
+      this._kpiDisplay = { ...target };
+      setT('hud-total-events', target.totalEvents.toLocaleString());
+      setT('hud-velocity', `${target.eventsPerMinute}/m`);
+      setT('hud-bytes', formatBytes(target.totalBytes));
+      setT('hud-latency', `${target.avgLatencyMs}ms`);
+      return;
+    }
+
+    this._lastKpiRevealGeneration = revGen;
+    this._kpiTarget = { ...target };
+    if (this._kpiTweenRaf !== null && typeof cancelAnimationFrame === 'function') {
+      cancelAnimationFrame(this._kpiTweenRaf);
+      this._kpiTweenRaf = null;
+    }
+
+    const from = { ...this._kpiDisplay };
+    const startPerf = typeof performance !== 'undefined' ? performance.now() : Date.now();
+    const durationMs = 460;
+
+    const tick = (nowPerf) => {
+      const raw = Math.min(1, Math.max(0, (nowPerf - startPerf) / durationMs));
+      const eased = 1 - Math.pow(1 - raw, 3);
+      const curEvents = Math.round(from.totalEvents + (target.totalEvents - from.totalEvents) * eased);
+      const curBytes = Math.round(from.totalBytes + (target.totalBytes - from.totalBytes) * eased);
+      const curEpm = Math.round((from.eventsPerMinute + (target.eventsPerMinute - from.eventsPerMinute) * eased) * 100) / 100;
+      const curLat = Math.round(from.avgLatencyMs + (target.avgLatencyMs - from.avgLatencyMs) * eased);
+      this._kpiDisplay = {
+        totalEvents: curEvents,
+        totalBytes: curBytes,
+        eventsPerMinute: curEpm,
+        avgLatencyMs: curLat
+      };
+      setT('hud-total-events', curEvents.toLocaleString());
+      setT('hud-velocity', `${curEpm}/m`);
+      setT('hud-bytes', formatBytes(curBytes));
+      setT('hud-latency', `${curLat}ms`);
+
+      if (raw < 1) {
+        this._kpiTweenRaf = requestAnimationFrame(tick);
+      } else {
+        this._kpiTweenRaf = null;
+      }
+    };
+
+    this._kpiTweenRaf = requestAnimationFrame(tick);
   }
 
   _createBucketSection(bucket) {

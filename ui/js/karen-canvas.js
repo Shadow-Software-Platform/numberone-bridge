@@ -57,6 +57,9 @@ export class KarenStreamCanvas {
     this.hitLanes = []; // { yTop, yBottom, repoId, taskStreamId, labelRight }
     this.pointer = { x: -1, y: -1, inside: false };
 
+    // Per-stream memoized binning & 7-section burst cache (eliminates 60fps full-array scans)
+    this._plotCache = new Map();
+
     this._bindEvents();
     this._setupResize();
   }
@@ -262,6 +265,99 @@ export class KarenStreamCanvas {
     };
   }
 
+  _getCachedStreamPlot(stream, events, bounds, trackWidth, maxBarH, pal) {
+    const endBucket =
+      bounds.isAllTime && bounds.isLive
+        ? Math.floor(bounds.endMs / 1000)
+        : bounds.isLive
+          ? Math.floor(bounds.endMs / 500)
+          : bounds.endMs;
+    const cacheKey = `${stream.dataRevision || 0}:${events.length}:${bounds.startMs}:${endBucket}:${Math.round(trackWidth)}:${Math.round(maxBarH)}:${pal.isLight ? 1 : 0}`;
+    const hit = this._plotCache.get(stream.repoId);
+    if (hit && hit.key === cacheKey) {
+      return hit;
+    }
+
+    const startMs = bounds.startMs;
+    const endMs = bounds.endMs;
+    const spanMs = Math.max(10_000, endMs - startMs);
+    const sectionCounts = new Array(7).fill(0);
+    const sectionMs = spanMs / 7;
+    const points = [];
+
+    // High-density history pixel binning keeps 60fps even across thousands of All-Time events
+    const useBinning = events.length > 180 && trackWidth > 60;
+    if (useBinning) {
+      const binWidthPx = 4;
+      const binCount = Math.max(16, Math.floor(trackWidth / binWidthPx));
+      const bins = new Map();
+      for (let i = 0; i < events.length; i++) {
+        const ev = events[i];
+        const ts = getEventTimestampMs(ev);
+        if (!Number.isFinite(ts) || ts < startMs - 2000 || ts > endMs + 2000) continue;
+        if (ts >= startMs && ts <= endMs) {
+          const sIdx = Math.min(6, Math.max(0, Math.floor((ts - startMs) / sectionMs)));
+          sectionCounts[sIdx]++;
+        }
+        const u = Math.max(0.012, Math.min(0.992, (ts - startMs) / spanMs));
+        const bIdx = Math.min(binCount - 1, Math.max(0, Math.floor(u * binCount)));
+        const sig = CATEGORY_SIGNIFICANCE[ev.category] || 1;
+        const sizeBytes = ev._sizeBytes ?? (ev.totalBytes || ev.payloadBytes || 0);
+        const latencyMs = computeEventLatencyMs(ev);
+        const cur = bins.get(bIdx);
+        if (!cur) {
+          bins.set(bIdx, { u, ev, sig, maxSize: sizeBytes, maxLat: latencyMs, count: 1 });
+        } else {
+          cur.count += 1;
+          if (sizeBytes > cur.maxSize) cur.maxSize = sizeBytes;
+          if (latencyMs > cur.maxLat) cur.maxLat = latencyMs;
+          if (sig > cur.sig || (sig === cur.sig && (ev.bridgeSeq || 0) > (cur.ev.bridgeSeq || 0))) {
+            cur.ev = ev;
+            cur.sig = sig;
+            cur.u = u;
+          }
+        }
+      }
+      for (const b of bins.values()) {
+        const color = pal.catColors[b.ev.category] || pal.cyan;
+        const sizeH = b.maxSize > 0 ? Math.max(3, Math.min(1, Math.sqrt(b.maxSize / 320)) * maxBarH) : 0;
+        const latH = b.maxLat > 0 ? Math.max(3, Math.min(1, Math.sqrt(b.maxLat / 400)) * maxBarH) : 0;
+        const baseR = b.sig >= 4 ? 4.8 : b.sig >= 3 ? 3.8 : 2.9;
+        points.push({
+          u: b.u,
+          ev: b.ev,
+          sig: b.sig,
+          color,
+          r: b.count > 3 ? Math.min(5.5, baseR + 0.8) : baseR,
+          sizeH,
+          latH
+        });
+      }
+    } else {
+      for (let i = 0; i < events.length; i++) {
+        const ev = events[i];
+        const ts = getEventTimestampMs(ev);
+        if (!Number.isFinite(ts) || ts < startMs - 2000 || ts > endMs + 2000) continue;
+        if (ts >= startMs && ts <= endMs) {
+          const sIdx = Math.min(6, Math.max(0, Math.floor((ts - startMs) / sectionMs)));
+          sectionCounts[sIdx]++;
+        }
+        const u = Math.max(0.015, Math.min(0.992, (ts - startMs) / spanMs));
+        const sig = CATEGORY_SIGNIFICANCE[ev.category] || 1;
+        const color = pal.catColors[ev.category] || pal.cyan;
+        const sizeBytes = ev._sizeBytes ?? (ev.totalBytes || ev.payloadBytes || 0);
+        const latencyMs = computeEventLatencyMs(ev);
+        const sizeH = sizeBytes > 0 ? Math.max(3.5, Math.min(1, Math.sqrt(sizeBytes / 320)) * maxBarH) : 0;
+        const latH = latencyMs > 0 ? Math.max(3.5, Math.min(1, Math.sqrt(latencyMs / 400)) * maxBarH) : 0;
+        points.push({ u, ev, sig, color, r: sig >= 4 ? 5.2 : sig >= 3 ? 4 : 3, sizeH, latH });
+      }
+    }
+
+    const entry = { key: cacheKey, sectionCounts, points };
+    this._plotCache.set(stream.repoId, entry);
+    return entry;
+  }
+
   _buildPlottedPoints(events, bounds, trackLeft, trackWidth, waveYFn, maxBarH, pal) {
     const startMs = bounds.startMs;
     const endMs = bounds.endMs;
@@ -392,10 +488,19 @@ export class KarenStreamCanvas {
     ctx.scale(this.dpr, this.dpr);
     ctx.clearRect(0, 0, w, h);
 
-    const view = this.store.computeView(nowMs);
+    const view =
+      typeof this.store.getCachedView === 'function'
+        ? this.store.getCachedView(nowMs)
+        : this.store.computeView(nowMs);
     const bounds = view.timeWindow || this.store.getTimeWindowBounds(nowMs);
     const spanMs = Math.max(10_000, bounds.endMs - bounds.startMs);
     const streams = view.visibleStreams;
+    const isHydrating = Boolean(this.store.historyStatus?.loading);
+    const nowPerf = typeof performance !== 'undefined' ? performance.now() : nowMs;
+    const revealProg =
+      typeof this.store.getRevealProgress === 'function' ? this.store.getRevealProgress(nowPerf) : 1;
+    const isRevealing = Boolean(this.store.revealState?.active && revealProg < 1);
+    const revealFeather = 0.15;
 
     // Layout geometry
     const compact = w < 640;
@@ -414,8 +519,22 @@ export class KarenStreamCanvas {
     // 1. Dynamic Splunk-synchronized optical timeline ruler
     this._drawTimelineRuler(ctx, pal, trackLeft, trackRight, padTop, h - padBottom, nowMs, bounds);
 
-    // Subtle living optical radar sweep across the timeline corridor (live mode only)
-    if (bounds.isLive) {
+    // Subtle living optical radar sweep across the timeline corridor (live mode or hydrating scan)
+    if (isHydrating) {
+      const scanU = (this.phase * 0.58) % 1;
+      const scanX = trackLeft + scanU * trackWidth;
+      const scanGrad = ctx.createLinearGradient(scanX - 88, 0, scanX + 20, 0);
+      scanGrad.addColorStop(0, 'rgba(56, 189, 248, 0)');
+      scanGrad.addColorStop(0.75, pal.isLight ? 'rgba(2, 132, 199, 0.08)' : 'rgba(56, 189, 248, 0.11)');
+      scanGrad.addColorStop(1, 'rgba(56, 189, 248, 0)');
+      ctx.fillStyle = scanGrad;
+      ctx.fillRect(
+        Math.max(trackLeft, scanX - 88),
+        padTop,
+        Math.min(108, trackRight - Math.max(trackLeft, scanX - 88)),
+        plotHeight
+      );
+    } else if (bounds.isLive) {
       const sweepU = (this.phase * 0.085) % 1;
       const sweepX = trackLeft + sweepU * trackWidth;
       const sweepGrad = ctx.createLinearGradient(sweepX - 52, 0, sweepX + 6, 0);
@@ -562,31 +681,32 @@ export class KarenStreamCanvas {
       ctx.save();
       ctx.globalAlpha = dimAlpha;
 
-      // Active burst section highlights along the active time window (7 equal sections)
+      // Active burst section highlights along the active time window (7 equal sections — memoized)
       const events = stream.windowEvents || [];
-      const sectionCounts = new Array(7).fill(0);
-      const sectionMs = spanMs / 7;
-      for (const ev of events) {
-        const ts = getEventTimestampMs(ev);
-        if (Number.isFinite(ts) && ts >= bounds.startMs && ts <= bounds.endMs) {
-          const sIdx = Math.min(6, Math.max(0, Math.floor((ts - bounds.startMs) / sectionMs)));
-          sectionCounts[sIdx]++;
-        }
-      }
+      const maxBarH = Math.min(22, Math.max(8, laneStep * 0.34));
+      const cachedPlot = this._getCachedStreamPlot(stream, events, bounds, trackWidth, maxBarH, pal);
+      const sectionCounts = cachedPlot.sectionCounts;
       const secWidth = trackWidth / 7;
       for (let s = 0; s < 7; s++) {
         if (sectionCounts[s] >= 2) {
+          const secU = (s + 0.5) / 7;
+          const secReveal = isRevealing
+            ? Math.max(0, Math.min(1, (revealProg - secU + revealFeather) / revealFeather))
+            : isHydrating
+              ? 0.35
+              : 1;
+          if (secReveal <= 0.01) continue;
           const sx = trackLeft + s * secWidth + 1;
           const sw = secWidth - 2;
           const sh = Math.min(36, laneStep * 0.62);
           const sy = centerY - sh / 2;
           const intensity = Math.min(1, sectionCounts[s] / 6);
           ctx.fillStyle = pal.sectionGlow;
-          ctx.globalAlpha = dimAlpha * (0.45 + intensity * 0.85);
+          ctx.globalAlpha = dimAlpha * secReveal * (0.45 + intensity * 0.85);
           ctx.fillRect(sx, sy, sw, sh);
 
           ctx.strokeStyle = pal.sectorLine;
-          ctx.globalAlpha = dimAlpha * (0.38 + intensity * 0.45);
+          ctx.globalAlpha = dimAlpha * secReveal * (0.38 + intensity * 0.45);
           ctx.lineWidth = 1;
           ctx.beginPath();
           ctx.moveTo(sx, sy + 5);
@@ -599,7 +719,7 @@ export class KarenStreamCanvas {
 
           if (laneStep >= 44 && sectionCounts[s] >= 3) {
             ctx.fillStyle = pal.textMuted;
-            ctx.globalAlpha = dimAlpha * 0.72;
+            ctx.globalAlpha = dimAlpha * secReveal * 0.72;
             ctx.font = '500 8.5px "JetBrains Mono", ui-monospace, monospace';
             ctx.textAlign = 'left';
             ctx.textBaseline = 'top';
@@ -695,12 +815,26 @@ export class KarenStreamCanvas {
         ctx.fillText(subLine, labelX, centerY + 8);
       }
 
-      // 3. Plot Elements of Interest with bi-directional telemetry bars
-      const maxBarH = Math.min(22, Math.max(8, laneStep * 0.34));
-      const plotted = this._buildPlottedPoints(events, bounds, trackLeft, trackWidth, waveY, maxBarH, pal);
+      // 3. Plot Elements of Interest with bi-directional telemetry bars (memoized + smooth reveal curtain)
+      const plotted = cachedPlot.points;
 
       let bestCallout = null;
-      for (const pt of plotted) {
+      for (let pi = 0; pi < plotted.length; pi++) {
+        const pt = plotted[pi];
+        const localReveal = isRevealing
+          ? Math.max(0, Math.min(1, (revealProg - pt.u + revealFeather) / revealFeather))
+          : isHydrating
+            ? 0.35
+            : 1;
+        if (localReveal <= 0.01) continue;
+
+        const easedReveal = 1 - Math.pow(1 - localReveal, 3);
+        const px = trackLeft + pt.u * trackWidth;
+        const py = waveY(px);
+        const drawSizeH = pt.sizeH * easedReveal;
+        const drawLatH = pt.latH * easedReveal;
+        const drawR = pt.r * (0.65 + 0.35 * easedReveal);
+
         const isLocked =
           activeLock &&
           activeLock.repoId === stream.repoId &&
@@ -711,30 +845,31 @@ export class KarenStreamCanvas {
           activeHover.event?.bridgeSeq === pt.ev.bridgeSeq;
 
         const barW = isHovered || isLocked ? 3.8 : 2.6;
-        const gapFromGlyph = pt.r * 0.72;
+        const gapFromGlyph = drawR * 0.72;
 
-        if (pt.sizeH > 0) {
-          const topY = pt.y - gapFromGlyph - pt.sizeH;
+        ctx.globalAlpha = dimAlpha * localReveal;
+        if (drawSizeH > 0.5) {
+          const topY = py - gapFromGlyph - drawSizeH;
           ctx.fillStyle = pal.sizeBar;
-          ctx.fillRect(pt.x - barW / 2, topY, barW, pt.sizeH);
+          ctx.fillRect(px - barW / 2, topY, barW, drawSizeH);
           ctx.fillStyle = pal.sizeCap;
-          ctx.fillRect(pt.x - barW / 2, topY, barW, 1.8);
+          ctx.fillRect(px - barW / 2, topY, barW, 1.8);
         }
-        if (pt.latH > 0) {
-          const baseY = pt.y + gapFromGlyph;
+        if (drawLatH > 0.5) {
+          const baseY = py + gapFromGlyph;
           ctx.fillStyle = pal.latBar;
-          ctx.fillRect(pt.x - barW / 2, baseY, barW, pt.latH);
+          ctx.fillRect(px - barW / 2, baseY, barW, drawLatH);
           ctx.fillStyle = pal.latCap;
-          ctx.fillRect(pt.x - barW / 2, baseY + pt.latH - 1.8, barW, 1.8);
+          ctx.fillRect(px - barW / 2, baseY + drawLatH - 1.8, barW, 1.8);
         }
 
-        this._drawEventGlyph(ctx, pt.x, pt.y, pt.ev.category, pt.color, pt.r, isHovered || isLocked);
+        this._drawEventGlyph(ctx, px, py, pt.ev.category, pt.color, drawR, isHovered || isLocked);
         this.hitPoints.push({
-          x: pt.x,
-          y: pt.y,
-          yMin: pt.y - gapFromGlyph - pt.sizeH - 4,
-          yMax: pt.y + gapFromGlyph + pt.latH + 4,
-          r: pt.r + 5,
+          x: px,
+          y: py,
+          yMin: py - gapFromGlyph - drawSizeH - 4,
+          yMax: py + gapFromGlyph + drawLatH + 4,
+          r: drawR + 5,
           repoId: stream.repoId,
           taskStreamId: pt.ev.taskStream?.id || '',
           event: pt.ev,
@@ -742,12 +877,13 @@ export class KarenStreamCanvas {
         });
 
         if (isHovered || isLocked) {
-          this._drawTargetReticle(ctx, pt.x, pt.y, pt.r + 7, isLocked ? pal.amber : pal.reticle);
+          this._drawTargetReticle(ctx, px, py, drawR + 7, isLocked ? pal.amber : pal.reticle);
         }
-        if ((pt.sig >= 4 || pt.ev.taskStream) && (!bestCallout || pt.x > bestCallout.x)) {
-          bestCallout = pt;
+        if ((pt.sig >= 4 || pt.ev.taskStream) && (!bestCallout || px > bestCallout.x)) {
+          bestCallout = { x: px, y: py, sizeH: drawSizeH, ev: pt.ev, color: pt.color };
         }
       }
+      ctx.globalAlpha = dimAlpha;
 
       if (bestCallout && laneStep >= 38 && !compact) {
         this._drawCalloutLeader(
@@ -808,6 +944,27 @@ export class KarenStreamCanvas {
         }
       }
 
+      ctx.restore();
+    }
+
+    // 4b. Luminous left-to-right reveal curtain leading edge when data smoothly reveals
+    if (isRevealing && revealProg < 0.995) {
+      const edgeX = trackLeft + revealProg * trackWidth;
+      ctx.save();
+      const revealGrad = ctx.createLinearGradient(edgeX - 48, 0, edgeX + 10, 0);
+      revealGrad.addColorStop(0, 'rgba(56, 189, 248, 0)');
+      revealGrad.addColorStop(0.82, pal.isLight ? 'rgba(2, 132, 199, 0.14)' : 'rgba(56, 189, 248, 0.2)');
+      revealGrad.addColorStop(1, 'rgba(56, 189, 248, 0)');
+      ctx.fillStyle = revealGrad;
+      ctx.fillRect(Math.max(trackLeft, edgeX - 48), padTop, 58, plotHeight);
+
+      ctx.strokeStyle = pal.cyan;
+      ctx.globalAlpha = 0.62 * (1 - revealProg * 0.45);
+      ctx.lineWidth = 1.25;
+      ctx.beginPath();
+      ctx.moveTo(edgeX, padTop);
+      ctx.lineTo(edgeX, h - padBottom);
+      ctx.stroke();
       ctx.restore();
     }
 

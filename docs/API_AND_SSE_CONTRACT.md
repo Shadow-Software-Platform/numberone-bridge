@@ -23,6 +23,13 @@ All `/api/v1/*` endpoints except `/api/v1/health*`, `/api/v1/auth/*` (and `/api/
 - **SSE (`EventSource`)**: `n1b_local_session` / `n1b_session` HttpOnly cookie, `?token=<token>` query parameter, or `Authorization: Bearer <token>` from CLI/proxy clients (`bridge-main-viewer`)
 - **Dev/Demo mode only** (`--dev-auth` or `--demo`): `X-Bridge-Principal: user:raul` header or `?principal=user:raul` query parameter.
 
+## Wire Compression & Payload Scaling
+
+Number One Bridge supports **end-to-end HTTP and SSE compression** (`src/core/compression.ts`) without blocking the Node.js event loop:
+- **REST Responses**: Negotiates `Accept-Encoding` (`br`, `gzip`, `deflate`) in strictly linear `O(n)` time and compresses payloads `>= 512` bytes asynchronously on libuv threadpools (skipping compression if compressed output is not smaller, and emitting `Vary: Accept-Encoding`).
+- **REST Ingestion Requests**: Accepts `Content-Encoding: gzip`, `deflate`, `br`, or `identity` (rejecting multi-encoding chains with `415 UNSUPPORTED_MEDIA_TYPE`). Enforces a **`16 MiB` wire ceiling** (`DEFAULT_MAX_WIRE_BODY_BYTES`) and **`32 MiB` decompressed ceiling** (`DEFAULT_MAX_DECOMPRESSED_BODY_BYTES`) to prevent decompression bombs while scaling cleanly to large batches (~`1.5 MB` adaptive batches from `n1 bridge push`).
+- **Live SSE Streams (`GET /api/v1/sse`)**: Negotiates `gzip` or `deflate` streaming compression (`Z_BEST_SPEED`) and invokes `zlib.constants.Z_SYNC_FLUSH` after every emitted SSE frame for zero-buffering real-time delivery.
+
 ## Server-Sent Events (`GET /api/v1/sse`)
 
 ### Query Parameters
