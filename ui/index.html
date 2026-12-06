@@ -427,6 +427,13 @@
 
       <!-- Center Widescreen Flowing Stream Canvas -->
       <div class="karen-canvas-wrap" id="karen-canvas-wrap">
+        <div class="karen-progress-bar" id="karen-progress-bar" aria-hidden="true">
+          <div class="karen-progress-fill" id="karen-progress-fill"></div>
+        </div>
+        <div class="karen-hydrate-pill mono-stat" id="karen-hydrate-pill" role="status" aria-live="polite" aria-hidden="true">
+          <span class="karen-hydrate-dot" aria-hidden="true"></span>
+          <span id="karen-hydrate-text">HYDRATING HISTORY…</span>
+        </div>
         <div class="karen-legend mono-stat" aria-hidden="true">
           <span title="Upwards vertical green bar = event size (bytes)"><i class="leg-vbar leg-vbar-up"></i>SIZE</span>
           <span title="Downwards vertical red bar = ingest latency (ms)"><i class="leg-vbar leg-vbar-down"></i>LAT</span>

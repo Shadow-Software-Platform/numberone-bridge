@@ -24,6 +24,8 @@ Every entity mutation, permission change, token lifecycle action, and ingested N
 
 - **Zero synchronous filesystem I/O**: Enforced by an automated fitness test across `src/`. Every read, write, append, atomic rename, directory listing, and journal stream uses `node:fs/promises` and async streams (`fs.createReadStream` + `readline`).
 - **FIFO Async Serialization (`AsyncWriteQueue`)**: Concurrent REST mutations and stream ingestions are linearized asynchronously via promise chaining without blocking the Node.js event loop or holding synchronous OS locks.
+- **Asynchronous HTTP/SSE Compression & 32 MiB Scaling (`src/core/compression.ts`)**: Negotiates `br`/`gzip`/`deflate` on libuv worker threads for REST responses, streams `gzip`/`deflate` with `Z_SYNC_FLUSH` per frame on live SSE connections, and accepts compressed ingestion requests up to `16 MiB` wire / `32 MiB` decompressed ceilings without stalling the event loop.
+- **Zero-Cloud Local Auth, Device Security Keys & Update-Proof CLI Auth (`src/server/local-auth.ts`, `src/server/cli-auth.ts`, `src/runtime/cli-credentials.ts`)**: Uses async Node.js `scrypt` password hashing, WebCrypto non-extractable ECDSA P-256 browser keys / Portable Key Files (`.n1b-device-key.json`), and single-use CLI device-code approval persisting revocable credentials to `~/.numberone/credentials.json` (`0o600`).
 - **Asynchronous SSE Fan-Out (`SseHub`)**:
   - Ingestion ACKs (`202 Accepted`) return without blocking on SSE formatting.
   - Fan-out executes via `setImmediate` with per-client bounded write queues (`BRIDGE_SSE_MAX_CLIENT_QUEUE`, default 256).

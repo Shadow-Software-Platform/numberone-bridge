@@ -30,22 +30,41 @@ export function computeActivityStatus(lastActivityAt, nowMs = Date.now()) {
   return 'dormant';
 }
 
+export function annotateEventMeta(ev) {
+  if (!ev || typeof ev !== 'object') return ev;
+  if (ev._tsMs === undefined) {
+    ev._tsMs = Date.parse(ev.ingestedAt || ev.sourceTimestamp || '');
+  }
+  if (ev._latMs === undefined) {
+    if (typeof ev.latencyMs === 'number' && Number.isFinite(ev.latencyMs)) {
+      ev._latMs = Math.max(0, Math.round(ev.latencyMs));
+    } else {
+      const ing = Date.parse(ev.ingestedAt || '');
+      const src = Date.parse(ev.sourceTimestamp || '');
+      ev._latMs =
+        Number.isFinite(ing) && Number.isFinite(src)
+          ? Math.max(0, Math.min(60_000, Math.round(ing - src)))
+          : 0;
+    }
+  }
+  if (ev._sizeBytes === undefined) {
+    ev._sizeBytes = ev.totalBytes || ev.payloadBytes || 0;
+  }
+  return ev;
+}
+
 export function computeEventLatencyMs(ev) {
   if (!ev) return 0;
-  if (typeof ev.latencyMs === 'number' && Number.isFinite(ev.latencyMs)) {
-    return Math.max(0, Math.round(ev.latencyMs));
-  }
-  const ing = Date.parse(ev.ingestedAt || '');
-  const src = Date.parse(ev.sourceTimestamp || '');
-  if (Number.isFinite(ing) && Number.isFinite(src)) {
-    return Math.max(0, Math.min(60_000, Math.round(ing - src)));
-  }
-  return 0;
+  if (typeof ev._latMs === 'number') return ev._latMs;
+  annotateEventMeta(ev);
+  return ev._latMs || 0;
 }
 
 export function getEventTimestampMs(ev) {
   if (!ev) return Number.NaN;
-  return Date.parse(ev.ingestedAt || ev.sourceTimestamp || '');
+  if (typeof ev._tsMs === 'number') return ev._tsMs;
+  annotateEventMeta(ev);
+  return ev._tsMs;
 }
 
 function isTerminalTaskStatus(status) {
@@ -102,30 +121,30 @@ function mergeGrowthSeries(streams, nowMs) {
   return out;
 }
 
+function eventDedupeKey(ev) {
+  return ev.sourceEventId
+    ? `s:${ev.sourceEventId}`
+    : ev.bridgeSeq
+      ? `b:${ev.bridgeSeq}`
+      : `q:${ev.sourceSeq}`;
+}
+
 function mergeEventHistory(existing, incoming) {
   const byKey = new Map();
   for (const ev of existing || []) {
     if (!ev) continue;
-    const key = ev.sourceEventId
-      ? `s:${ev.sourceEventId}`
-      : ev.bridgeSeq
-        ? `b:${ev.bridgeSeq}`
-        : `q:${ev.sourceSeq}`;
-    byKey.set(key, ev);
+    annotateEventMeta(ev);
+    byKey.set(eventDedupeKey(ev), ev);
   }
   for (const ev of incoming || []) {
     if (!ev) continue;
-    const key = ev.sourceEventId
-      ? `s:${ev.sourceEventId}`
-      : ev.bridgeSeq
-        ? `b:${ev.bridgeSeq}`
-        : `q:${ev.sourceSeq}`;
-    byKey.set(key, ev);
+    annotateEventMeta(ev);
+    byKey.set(eventDedupeKey(ev), ev);
   }
   const list = Array.from(byKey.values());
   list.sort((a, b) => {
-    const ta = getEventTimestampMs(a);
-    const tb = getEventTimestampMs(b);
+    const ta = a._tsMs;
+    const tb = b._tsMs;
     if (Number.isFinite(ta) && Number.isFinite(tb) && ta !== tb) return ta - tb;
     return (a.bridgeSeq || 0) - (b.bridgeSeq || 0) || (a.sourceSeq || 0) - (b.sourceSeq || 0);
   });
@@ -513,12 +532,31 @@ export class BridgeStreamStore {
     };
     this.historyStatus = {
       loading: false,
+      phase: 'idle', // 'idle' | 'fetching' | 'hydrating' | 'revealing'
       hydratedSinceMs: null,
       hydratedUntilMs: null,
       deliveredCount: 0,
+      ingestedCount: 0,
       totalMatched: 0,
+      progress: 0,
       truncated: false
     };
+
+    // Non-blocking time-sliced history ingestion queue & progressive reveal choreography
+    this.historyTimeSliceBudgetMs = 3.5;
+    this._historyQueue = [];
+    this._historyQueueOffset = 0;
+    this._historyStaging = new Map(); // repoId -> Map<dedupeKey, ev>
+    this._historyCompletePayload = null;
+    this._historyDrainRaf = null;
+    this.revealState = {
+      active: false,
+      startedAtMs: 0,
+      durationMs: 750,
+      generation: 0
+    };
+    this._viewRevision = 1;
+    this._viewCache = null; // { revision, windowKey, view }
 
     // Category maintenance inline glyph editor state & feedback toast
     this.categoryAction = null; // null | { mode: 'create', tenantId } | { mode: 'edit', groupId } | { mode: 'archive', groupId } | { mode: 'move-stream', repoId }
@@ -653,6 +691,57 @@ export class BridgeStreamStore {
       }
       this._rafId = null;
     }
+    this._cancelHistoryDrain();
+  }
+
+  _bumpViewRevision() {
+    this._viewRevision += 1;
+    this._viewCache = null;
+  }
+
+  _cancelHistoryDrain() {
+    if (this._historyDrainRaf !== null) {
+      if (typeof cancelAnimationFrame === 'function') {
+        cancelAnimationFrame(this._historyDrainRaf);
+      } else {
+        clearTimeout(this._historyDrainRaf);
+      }
+      this._historyDrainRaf = null;
+    }
+  }
+
+  triggerReveal(durationMs = 750) {
+    const reducedMotion =
+      typeof window !== 'undefined' &&
+      typeof window.matchMedia === 'function' &&
+      window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+    const nowPerf = typeof performance !== 'undefined' ? performance.now() : Date.now();
+    this.revealState = {
+      active: !reducedMotion,
+      startedAtMs: nowPerf,
+      durationMs: Math.max(150, durationMs),
+      generation: (this.revealState?.generation || 0) + 1
+    };
+    if (reducedMotion && this.historyStatus.phase === 'revealing') {
+      this.historyStatus.phase = 'idle';
+    }
+  }
+
+  getRevealProgress(nowPerf = typeof performance !== 'undefined' ? performance.now() : Date.now()) {
+    if (!this.revealState || !this.revealState.active) return 1;
+    const elapsed = Math.max(0, nowPerf - this.revealState.startedAtMs);
+    const raw = Math.min(1, elapsed / Math.max(1, this.revealState.durationMs));
+    if (raw >= 1) {
+      this.revealState.active = false;
+      if (this.historyStatus.phase === 'revealing') {
+        this.historyStatus.phase = 'idle';
+        this._dirty.timeRange = true;
+        this.scheduleFlush();
+      }
+      return 1;
+    }
+    // easeOutCubic for silky smooth emergence without jitter
+    return 1 - Math.pow(1 - raw, 3);
   }
 
   scheduleFlush() {
@@ -758,14 +847,24 @@ export class BridgeStreamStore {
     this.tenantFilter = '';
     this.groupFilter = '';
     this.journalBounds = { earliestEventAt: null, latestEventAt: null, totalStreamEvents: 0 };
+    this._cancelHistoryDrain();
+    this._historyQueue = [];
+    this._historyQueueOffset = 0;
+    this._historyStaging.clear();
+    this._historyCompletePayload = null;
     this.historyStatus = {
       loading: false,
+      phase: 'idle',
       hydratedSinceMs: null,
       hydratedUntilMs: null,
       deliveredCount: 0,
+      ingestedCount: 0,
       totalMatched: 0,
+      progress: 0,
       truncated: false
     };
+    this.revealState = { active: false, startedAtMs: 0, durationMs: 750, generation: 0 };
+    this._bumpViewRevision();
 
     this._dirty.structure = true;
     this._dirty.telemetry = true;
@@ -819,19 +918,39 @@ export class BridgeStreamStore {
     this.timeRange = spec ? { ...spec } : { ...DEFAULT_TIME_RANGE };
     const bounds = this.getTimeWindowBounds(nowMs);
     const needsFetch = needsHistoryHydration(bounds, this.historyStatus);
+
+    this._cancelHistoryDrain();
+    this._historyQueue = [];
+    this._historyQueueOffset = 0;
+    this._historyStaging.clear();
+    this._historyCompletePayload = null;
+
     if (needsFetch) {
       this.historyStatus.loading = true;
+      this.historyStatus.phase = 'fetching';
+      this.historyStatus.deliveredCount = 0;
+      this.historyStatus.ingestedCount = 0;
+      this.historyStatus.progress = 0.04;
+      this.revealState.active = false;
+    } else {
+      this.historyStatus.loading = false;
+      this.historyStatus.phase = 'revealing';
+      this.historyStatus.progress = 1;
+      this.triggerReveal(550);
     }
 
+    this._bumpViewRevision();
     this._dirty.timeRange = true;
     this._dirty.telemetry = true;
-    this._dirty.structure = true;
-    this._dirty.rollups = true;
-    this._dirty.poi = true;
-    this._dirty.audit = true;
-    this._dirty.auditFullReset = true;
-    if (this.selectedRepoId) {
-      this._dirty.inspector = true;
+    if (!needsFetch) {
+      this._dirty.structure = true;
+      this._dirty.rollups = true;
+      this._dirty.poi = true;
+      this._dirty.audit = true;
+      this._dirty.auditFullReset = true;
+      if (this.selectedRepoId) {
+        this._dirty.inspector = true;
+      }
     }
     this.scheduleFlush();
 
@@ -851,81 +970,163 @@ export class BridgeStreamStore {
     return this.setTimeRange({ ...DEFAULT_TIME_RANGE }, nowMs);
   }
 
-  applyHistoryBatch(payload) {
-    if (!payload || !Array.isArray(payload.events) || payload.events.length === 0) return;
+  _stageHistoryEvent(ev) {
+    if (!ev || !ev.repoId) return;
+    annotateEventMeta(ev);
+    let repoMap = this._historyStaging.get(ev.repoId);
+    if (!repoMap) {
+      repoMap = new Map();
+      this._historyStaging.set(ev.repoId, repoMap);
+    }
+    repoMap.set(eventDedupeKey(ev), ev);
+  }
 
-    const byRepo = new Map();
-    for (const ev of payload.events) {
-      if (!ev || !ev.repoId) continue;
-      let list = byRepo.get(ev.repoId);
-      if (!list) {
-        list = [];
-        byRepo.set(ev.repoId, list);
+  _updateHistoryProgress() {
+    const estTotal = Math.max(
+      this.historyStatus.deliveredCount || 0,
+      this.historyStatus.totalMatched || 0,
+      this.journalBounds.totalStreamEvents || 0,
+      1
+    );
+    const ratio = Math.min(0.96, Math.max(0.05, (this.historyStatus.ingestedCount || 0) / estTotal));
+    this.historyStatus.progress = ratio;
+  }
+
+  _scheduleHistoryDrain() {
+    if (this._historyDrainRaf !== null) return;
+    const step = () => {
+      this._historyDrainRaf = null;
+      const done = this.drainHistoryStep(this.historyTimeSliceBudgetMs);
+      if (!done) {
+        this._scheduleHistoryDrain();
       }
-      list.push(ev);
+    };
+    this._historyDrainRaf =
+      typeof requestAnimationFrame === 'function' ? requestAnimationFrame(step) : setTimeout(step, 0);
+  }
+
+  /**
+   * Time-sliced non-blocking drain of queued history.batch events.
+   * Respects a strict per-frame millisecond budget (default 3.5ms) so 60fps animations
+   * and pointer interactions never stutter while loading large All-Time datasets.
+   * Returns true when queue is drained.
+   */
+  drainHistoryStep(budgetMs = this.historyTimeSliceBudgetMs) {
+    const t0 = typeof performance !== 'undefined' ? performance.now() : Date.now();
+    const limitMs = Math.max(0.5, Number.isFinite(budgetMs) ? budgetMs : 3.5);
+    let processed = 0;
+
+    while (this._historyQueueOffset < this._historyQueue.length) {
+      const sliceEnd = Math.min(this._historyQueue.length, this._historyQueueOffset + 120);
+      for (let i = this._historyQueueOffset; i < sliceEnd; i++) {
+        this._stageHistoryEvent(this._historyQueue[i]);
+      }
+      const delta = sliceEnd - this._historyQueueOffset;
+      this._historyQueueOffset = sliceEnd;
+      this.historyStatus.ingestedCount += delta;
+      processed += delta;
+
+      const elapsed = (typeof performance !== 'undefined' ? performance.now() : Date.now()) - t0;
+      if (elapsed >= limitMs) break;
     }
 
-    for (const [repoId, incoming] of byRepo.entries()) {
+    if (this._historyQueueOffset >= this._historyQueue.length) {
+      this._historyQueue = [];
+      this._historyQueueOffset = 0;
+    }
+
+    if (processed > 0) {
+      this._updateHistoryProgress();
+      this._dirty.timeRange = true;
+      this.scheduleFlush();
+    }
+
+    if (this._historyQueue.length === 0 && this._historyCompletePayload) {
+      this._finalizeHistoryHydration();
+      return true;
+    }
+
+    return this._historyQueue.length === 0;
+  }
+
+  _finalizeHistoryHydration() {
+    const payload = this._historyCompletePayload;
+    this._historyCompletePayload = null;
+    this._cancelHistoryDrain();
+
+    // Flush any remaining queued events (safety net for synchronous callers)
+    if (this._historyQueueOffset < this._historyQueue.length) {
+      for (let i = this._historyQueueOffset; i < this._historyQueue.length; i++) {
+        this._stageHistoryEvent(this._historyQueue[i]);
+      }
+      this.historyStatus.ingestedCount += this._historyQueue.length - this._historyQueueOffset;
+      this._historyQueue = [];
+      this._historyQueueOffset = 0;
+    }
+
+    // Merge each repo's staged history ONCE (O(N log N) once total, not O(N^2 log N))
+    for (const [repoId, stagedMap] of this._historyStaging.entries()) {
       const stream = this.streamsById.get(repoId);
       if (!stream) continue;
-      stream.liveEvents = mergeEventHistory(stream.liveEvents, incoming);
+      stream.liveEvents = mergeEventHistory(stream.liveEvents, Array.from(stagedMap.values()));
       if (!stream.paused) {
         stream.displayEvents = stream.liveEvents;
       }
+      stream.dataRevision = (stream.dataRevision || 0) + 1;
       this._dirty.dirtyRepoIds.add(repoId);
     }
+    this._historyStaging.clear();
 
-    this.historyStatus.deliveredCount += payload.events.length;
-    this._dirty.telemetry = true;
-    this._dirty.rollups = true;
-    this._dirty.structure = true;
-    this._dirty.timeRange = true;
-    if (this.selectedRepoId && byRepo.has(this.selectedRepoId)) {
-      this._dirty.inspector = true;
-    }
-    this.scheduleFlush();
-  }
+    if (payload) {
+      const prevSince = this.historyStatus.hydratedSinceMs;
+      const nextSince =
+        typeof payload.sinceMs === 'number' && Number.isFinite(payload.sinceMs) ? payload.sinceMs : 0;
+      const nextUntil =
+        typeof payload.untilMs === 'number' && Number.isFinite(payload.untilMs) ? payload.untilMs : null;
 
-  applyHistoryComplete(payload) {
-    if (!payload) return;
-    const prevSince = this.historyStatus.hydratedSinceMs;
-    const nextSince =
-      typeof payload.sinceMs === 'number' && Number.isFinite(payload.sinceMs) ? payload.sinceMs : 0;
-    const nextUntil =
-      typeof payload.untilMs === 'number' && Number.isFinite(payload.untilMs) ? payload.untilMs : null;
-
-    this.historyStatus = {
-      loading: false,
-      hydratedSinceMs: prevSince === null ? nextSince : Math.min(prevSince, nextSince),
-      hydratedUntilMs:
-        nextUntil === null || this.historyStatus.hydratedUntilMs === null
-          ? nextUntil === null
-            ? null
-            : nextUntil
-          : Math.max(this.historyStatus.hydratedUntilMs, nextUntil),
-      deliveredCount: payload.deliveredCount ?? this.historyStatus.deliveredCount,
-      totalMatched: payload.totalMatched ?? 0,
-      truncated: Boolean(payload.truncated)
-    };
-
-    if (payload.journalBounds) {
-      this.journalBounds = {
-        earliestEventAt: payload.journalBounds.earliestEventAt ?? this.journalBounds.earliestEventAt,
-        latestEventAt: payload.journalBounds.latestEventAt ?? this.journalBounds.latestEventAt,
-        totalStreamEvents: payload.journalBounds.totalStreamEvents ?? this.journalBounds.totalStreamEvents
+      this.historyStatus = {
+        loading: false,
+        phase: 'revealing',
+        hydratedSinceMs: prevSince === null ? nextSince : Math.min(prevSince, nextSince),
+        hydratedUntilMs:
+          nextUntil === null || this.historyStatus.hydratedUntilMs === null
+            ? nextUntil === null
+              ? null
+              : nextUntil
+            : Math.max(this.historyStatus.hydratedUntilMs, nextUntil),
+        deliveredCount: payload.deliveredCount ?? this.historyStatus.deliveredCount,
+        ingestedCount: payload.deliveredCount ?? this.historyStatus.ingestedCount,
+        totalMatched: payload.totalMatched ?? 0,
+        progress: 1,
+        truncated: Boolean(payload.truncated)
       };
+
+      if (payload.journalBounds) {
+        this.journalBounds = {
+          earliestEventAt: payload.journalBounds.earliestEventAt ?? this.journalBounds.earliestEventAt,
+          latestEventAt: payload.journalBounds.latestEventAt ?? this.journalBounds.latestEventAt,
+          totalStreamEvents: payload.journalBounds.totalStreamEvents ?? this.journalBounds.totalStreamEvents
+        };
+      }
+
+      if (Array.isArray(payload.auditEvents) && payload.auditEvents.length > 0) {
+        const bySeq = new Map();
+        for (const ev of this.auditEvents) bySeq.set(ev.globalSeq, ev);
+        for (const ev of payload.auditEvents) bySeq.set(ev.globalSeq, ev);
+        this.auditEvents = Array.from(bySeq.values())
+          .sort((a, b) => b.globalSeq - a.globalSeq)
+          .slice(0, MAX_AUDIT_EVENTS);
+        this._dirty.audit = true;
+        this._dirty.auditFullReset = true;
+      }
+    } else {
+      this.historyStatus.loading = false;
+      this.historyStatus.phase = 'revealing';
+      this.historyStatus.progress = 1;
     }
 
-    if (Array.isArray(payload.auditEvents) && payload.auditEvents.length > 0) {
-      const bySeq = new Map();
-      for (const ev of this.auditEvents) bySeq.set(ev.globalSeq, ev);
-      for (const ev of payload.auditEvents) bySeq.set(ev.globalSeq, ev);
-      this.auditEvents = Array.from(bySeq.values())
-        .sort((a, b) => b.globalSeq - a.globalSeq)
-        .slice(0, MAX_AUDIT_EVENTS);
-      this._dirty.audit = true;
-      this._dirty.auditFullReset = true;
-    }
+    this._bumpViewRevision();
+    this.triggerReveal(750);
 
     this._dirty.timeRange = true;
     this._dirty.telemetry = true;
@@ -934,6 +1135,44 @@ export class BridgeStreamStore {
     this._dirty.poi = true;
     if (this.selectedRepoId) this._dirty.inspector = true;
     this.scheduleFlush();
+  }
+
+  applyHistoryBatch(payload) {
+    if (!payload || !Array.isArray(payload.events) || payload.events.length === 0) return;
+
+    this.historyStatus.loading = true;
+    this.historyStatus.phase = 'hydrating';
+    this.historyStatus.deliveredCount += payload.events.length;
+
+    if (typeof requestAnimationFrame === 'function') {
+      // Browser environment: enqueue for strict <= 4ms/frame non-blocking drain (zero DOM jitter)
+      for (let i = 0; i < payload.events.length; i++) {
+        this._historyQueue.push(payload.events[i]);
+      }
+      this._updateHistoryProgress();
+      this._dirty.timeRange = true;
+      this.scheduleFlush();
+      this._scheduleHistoryDrain();
+    } else {
+      // Non-browser / headless unit-test environment: stage immediately
+      for (let i = 0; i < payload.events.length; i++) {
+        this._stageHistoryEvent(payload.events[i]);
+      }
+      this.historyStatus.ingestedCount += payload.events.length;
+      this._updateHistoryProgress();
+      this._dirty.timeRange = true;
+      this.scheduleFlush();
+    }
+  }
+
+  applyHistoryComplete(payload) {
+    if (!payload) return;
+    this._historyCompletePayload = payload;
+    if (typeof requestAnimationFrame !== 'function' || this._historyQueueOffset >= this._historyQueue.length) {
+      this._finalizeHistoryHydration();
+    } else {
+      this._scheduleHistoryDrain();
+    }
   }
 
   // ---- SSE Frame Hydration ----
@@ -1039,10 +1278,12 @@ export class BridgeStreamStore {
         pausedBuffer: paused && prev ? prev.pausedBuffer : [],
         pinned: prev ? prev.pinned : false,
         lastArrivalMs: prev ? prev.lastArrivalMs : 0,
-        lastArrivalSeq: prev ? prev.lastArrivalSeq : 0
+        lastArrivalSeq: prev ? prev.lastArrivalSeq : 0,
+        dataRevision: (prev?.dataRevision || 0) + 1
       });
     }
     this.streamsById = nextStreams;
+    this._bumpViewRevision();
 
     if (this.focusedRepoId && !this.streamsById.has(this.focusedRepoId)) {
       this.focusedRepoId = null;
@@ -1186,9 +1427,11 @@ export class BridgeStreamStore {
       stream.displayEvents = stream.liveEvents;
       stream.displayAgents = stream.liveAgents;
       stream.displayTaskStreams = stream.liveTaskStreams;
+      stream.dataRevision = (stream.dataRevision || 0) + 1;
       const now = Date.now();
       stream.lastArrivalMs = now;
       stream.lastArrivalSeq = payload.bridgeSeq || 0;
+      this._bumpViewRevision();
 
       // Record visual arrival ripple ONLY when highlight FX toggle is explicitly enabled
       if (this.highlightEffectsEnabled) {
@@ -1298,6 +1541,8 @@ export class BridgeStreamStore {
           if (!targetStream.paused) {
             targetStream.displayEvents = targetStream.liveEvents;
           }
+          targetStream.dataRevision = (targetStream.dataRevision || 0) + 1;
+          this._bumpViewRevision();
           this._dirty.dirtyRepoIds.add(mergedTargetId);
           if (this.selectedRepoId === mergedTargetId) {
             this._dirty.inspector = true;
@@ -1422,6 +1667,7 @@ export class BridgeStreamStore {
     const next = Boolean(enabled);
     if (this.showArchived === next) return;
     this.showArchived = next;
+    this._bumpViewRevision();
     this._dirty.structure = true;
     this._dirty.telemetry = true;
     this._dirty.hudChrome = true;
@@ -1620,6 +1866,7 @@ export class BridgeStreamStore {
     if (groupBy !== 'tenant' && groupBy !== 'group' && groupBy !== 'owner') return;
     if (this.groupBy === groupBy) return;
     this.groupBy = groupBy;
+    this._bumpViewRevision();
     this._dirty.structure = true;
     this.scheduleFlush();
   }
@@ -1628,6 +1875,7 @@ export class BridgeStreamStore {
     if (!['stable', 'velocity', 'recent', 'events'].includes(sortBy)) return;
     if (this.sortBy === sortBy) return;
     this.sortBy = sortBy;
+    this._bumpViewRevision();
     this._dirty.structure = true;
     this.scheduleFlush();
   }
@@ -1640,6 +1888,7 @@ export class BridgeStreamStore {
         this.groupFilter = '';
       }
     }
+    this._bumpViewRevision();
     this._dirty.structure = true;
     this._dirty.telemetry = true;
     this._dirty.selectors = true;
@@ -1648,6 +1897,7 @@ export class BridgeStreamStore {
 
   setGroupFilter(groupId) {
     this.groupFilter = groupId || '';
+    this._bumpViewRevision();
     this._dirty.structure = true;
     this._dirty.telemetry = true;
     this.scheduleFlush();
@@ -1655,6 +1905,7 @@ export class BridgeStreamStore {
 
   setStatusFilter(status) {
     this.statusFilter = status || 'all';
+    this._bumpViewRevision();
     this._dirty.structure = true;
     this._dirty.telemetry = true;
     this.scheduleFlush();
@@ -1662,6 +1913,7 @@ export class BridgeStreamStore {
 
   setSearch(search) {
     this.search = search || '';
+    this._bumpViewRevision();
     this._dirty.structure = true;
     this._dirty.telemetry = true;
     this.scheduleFlush();
@@ -1673,6 +1925,7 @@ export class BridgeStreamStore {
     } else {
       this.collapsedBuckets.add(bucketKey);
     }
+    this._bumpViewRevision();
     this._dirty.structure = true;
     this.scheduleFlush();
   }
@@ -1689,6 +1942,8 @@ export class BridgeStreamStore {
       stream.pausedBuffer = [];
       stream.lastArrivalMs = Date.now();
     }
+    stream.dataRevision = (stream.dataRevision || 0) + 1;
+    this._bumpViewRevision();
     this._dirty.dirtyRepoIds.add(repoId);
     this._dirty.telemetry = true;
     this._dirty.rollups = true;
@@ -1836,6 +2091,35 @@ export class BridgeStreamStore {
       this.historyStatus.truncated
     );
     return { bounds, windowEvents, windowTasks, windowMetrics };
+  }
+
+  /**
+   * Memoized view accessor for 60fps Canvas & DOM rendering.
+   * Reuses the last computed view when `this._viewRevision` has not changed and the time window
+   * has not shifted meaningfully (0 recomputations for fixed/all-time ranges; at most 2Hz for rolling).
+   */
+  getCachedView(nowMs = Date.now()) {
+    const bounds = this.getTimeWindowBounds(nowMs);
+    const windowKey =
+      bounds.isAllTime && bounds.isLive
+        ? `all-live:${Math.floor(nowMs / 1000)}`
+        : bounds.isLive
+          ? `live:${Math.floor(nowMs / 500)}`
+          : `fixed:${bounds.startMs}:${bounds.endMs}`;
+    if (
+      this._viewCache &&
+      this._viewCache.revision === this._viewRevision &&
+      this._viewCache.windowKey === windowKey
+    ) {
+      return this._viewCache.view;
+    }
+    const view = this.computeView(nowMs);
+    this._viewCache = {
+      revision: this._viewRevision,
+      windowKey,
+      view
+    };
+    return view;
   }
 
   computeView(nowMs = Date.now()) {

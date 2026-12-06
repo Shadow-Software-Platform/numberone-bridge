@@ -7,6 +7,19 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ## [Unreleased]
 
 ### Added
+- **End-to-End HTTP/SSE Stream Compression & 32 MiB Large-Payload Scaling (`src/core/compression.ts`, `src/server/http-server.ts`, `src/sse/sse-hub.ts`)**:
+  - Added linear-time `Accept-Encoding` negotiation (`br`, `gzip`, `deflate`) with asynchronous libuv-threadpool response compression (`thresholdBytes = 512`) and `Vary: Accept-Encoding` headers.
+  - Added compressed request body ingestion (`Content-Encoding: gzip|deflate|br`) with strict `16 MiB` wire ceiling and `32 MiB` decompressed ceiling (protecting against zip bombs while enabling large multi-project batches).
+  - Added live streaming SSE compression (`gzip` / `deflate` with `Z_BEST_SPEED` + `Z_SYNC_FLUSH` per frame) across `SseHub` and `bridge-main-viewer` SSE clients.
+- **Tenant, Ghost Stream & Entity Deduplication (`src/engine/bridge-engine.ts`, `src/projections/bridge-projection.ts`)**:
+  - Eliminated duplicate tenants, ghost streams, and entity duplicates with strict tenant-wide active stream lookups and idempotent registration checks.
+- **Antigravity Chat Watcher & Prompt Input/Inference/Output Traces (`src/connector/antigravity-connector.ts`, `ui/`)**:
+  - Added `n1-bridge connect-antigravity` and Linux/Windows background service installers to tail local Antigravity `transcript.jsonl` chats with secret redaction and persistent byte-offset checkpoints.
+  - Added secret-redacted `promptTrace` (`input`, `inference`, `output`, `model`, `latencyMs`) projection, SSE fan-out, and `bridge-main-viewer` Stream Inspector rendering.
+- **Glyph Category Maintenance, Splunk-Style SSE History Picker & Subtask/Subprocess Visualization (`ui/`, `src/sse/sse-hub.ts`)**:
+  - Added Splunk-style historical time-window replay over SSE (`historyMode=window`, `since`, `until`, `history.batch`, `history.complete`), live Glyph category management, and real-time subtask/subprocess lineage visualization in `bridge-main-viewer`.
+- **Security & CI Hardening (`scripts/preflight.mjs`, `.github/workflows/`)**:
+  - Resolved CodeQL alert #13, Scorecard workflow alerts, and Dependabot triage `startup_failure`, and added unified local `npm run preflight` (`--codeql`) parity checks.
 - **One-Time Browser & Headless CLI Login (`src/server/cli-auth.ts`, `src/runtime/cli-credentials.ts`, `ui/`)**:
   - Added rate-limited, single-use CLI device-code authorization endpoints (`POST /api/v1/auth/cli/start`, `/poll`, `GET /api/v1/auth/cli/pending/:userCode`, `POST /api/v1/auth/cli/approve`, `/deny`) plus browser approval modal (`/?cliAuth=XXXX-XXXX`) working seamlessly with **Google OAuth**, **1-Click Device Security Keys**, and **Local Email + Password** sessions.
   - Added headless CLI credential exchange (`POST /api/v1/auth/cli/exchange`) accepting Portable Device Security Keys (`.n1b-device-key.json`) or Local Email + Password, plus event-sourced token listing/revocation (`GET /api/v1/tokens`, `DELETE /api/v1/tokens/:tokenId`).
