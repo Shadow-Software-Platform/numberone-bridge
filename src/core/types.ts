@@ -59,10 +59,15 @@ export const NUMBERONE_EVENT_TYPES = [
   'officer.knowledge.rejected',
   'officer.knowledge.updated',
   'officer.knowledge.reverted',
-  // Distributed persistence
+  // Living whitepaper & proof ledger
+  'whitepaper.synced',
+  'whitepaper.verified',
+  // Distributed persistence & release propagation
   'sync.pushed',
   'sync.pulled',
-  'sync.reconciled'
+  'sync.reconciled',
+  'release.published',
+  'release.applied'
 ] as const;
 
 export type NumberOneEventType = (typeof NUMBERONE_EVENT_TYPES)[number];
@@ -101,6 +106,9 @@ export function classifyNumberOneEvent(type: NumberOneEventType): StreamEventCat
   if (type.startsWith('directive.') || type.startsWith('arbitration.')) return 'authority';
   if (type.startsWith('crew.')) return 'crew';
   if (type.startsWith('officer.')) return 'kpi';
+  if (type.startsWith('whitepaper.') || type.startsWith('release.') || type.startsWith('sync.')) {
+    return 'sync';
+  }
   return 'sync';
 }
 

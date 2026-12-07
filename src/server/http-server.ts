@@ -662,7 +662,9 @@ export class BridgeHttpServer {
           sseHistoryWindow: true,
           subtasks: true,
           compression: true,
-          compactViews: true
+          compactViews: true,
+          v12EventTypes: true,
+          chainGapHealing: true
         },
         compression: {
           requestEncodings: SUPPORTED_REQUEST_ENCODINGS,
@@ -700,7 +702,9 @@ export class BridgeHttpServer {
           sseHistoryWindow: true,
           subtasks: true,
           compression: true,
-          compactViews: true
+          compactViews: true,
+          v12EventTypes: true,
+          chainGapHealing: true
         },
         compression: {
           requestEncodings: SUPPORTED_REQUEST_ENCODINGS,

@@ -56,7 +56,11 @@ import {
   planUpdateTenant
 } from '../domain/commands.js';
 import { canReadBridgeEvent, canReadRepo } from '../domain/rbac.js';
-import { BridgeProjection, SerializedBridgeProjection } from '../projections/bridge-projection.js';
+import {
+  BridgeProjection,
+  PROJECTION_SCHEMA_VERSION,
+  SerializedBridgeProjection
+} from '../projections/bridge-projection.js';
 import { SseHub, SseHubOptions } from '../sse/sse-hub.js';
 import { AsyncEventStore } from '../store/async-event-store.js';
 
@@ -179,12 +183,17 @@ export class BridgeEngine {
     this.projection.reset();
     let startSeq = 1;
 
+    let upgradedFromLegacySnapshot = false;
     if (!forceFullReplay) {
       const snap = await this.store.loadSnapshot<SerializedBridgeProjection>();
       const head = this.store.getHead();
       if (snap && snap.lastSeq <= head.lastSeq) {
-        this.projection.loadFromSnapshot(snap.state);
-        startSeq = snap.lastSeq + 1;
+        if (snap.state.projectionSchemaVersion === PROJECTION_SCHEMA_VERSION) {
+          this.projection.loadFromSnapshot(snap.state);
+          startSeq = snap.lastSeq + 1;
+        } else {
+          upgradedFromLegacySnapshot = true;
+        }
       }
     }
 
@@ -192,6 +201,18 @@ export class BridgeEngine {
     for await (const ev of this.store.streamEvents(startSeq)) {
       this.projection.applyEvent(ev);
       replayedEvents++;
+    }
+
+    if (upgradedFromLegacySnapshot && this.projection.lastSeq > 0) {
+      await this.store
+        .saveSnapshot({
+          lastSeq: this.projection.lastSeq,
+          lastHash: this.projection.lastHash,
+          state: this.projection.toSnapshot()
+        })
+        .catch(() => {
+          // Non-fatal on upgrade; journal remains the single source of truth
+        });
     }
 
     this.eventsSinceSnapshot = 0;

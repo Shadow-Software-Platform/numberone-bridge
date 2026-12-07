@@ -20,6 +20,7 @@ import {
   JournalBounds,
   NumberOneActor,
   NumberOneEventType,
+  NumberOneStreamEvent,
   PrincipalRecord,
   PromptTraceView,
   RepoRole,
@@ -41,6 +42,8 @@ const MAX_RECENT_EVENTS_PER_REPO = 80;
 const MAX_AGENTS_PER_REPO = 100;
 const MAX_TASK_STREAMS_PER_REPO = 150;
 const MAX_INGESTED_IDS_SNAPSHOT = 50_000;
+const MAX_PENDING_CHAIN_LINKS = 50_000;
+export const PROJECTION_SCHEMA_VERSION = 2;
 const BUCKET_WINDOW_MS = 10_000; // 10s buckets for responsive realtime growth sparklines
 const BUCKET_COUNT = 24; // 4-minute rolling sparkline window
 const SLIDING_SAMPLE_MAX_AGE_MS = 5 * 60_000; // 5 minutes for 1m/5m velocity
@@ -78,12 +81,34 @@ interface SlidingSample {
   bytes: number;
 }
 
+export interface SourceChainLink {
+  sourceEventId: string;
+  hash: string;
+  prevHash: string;
+  hashValid: boolean;
+}
+
+export interface SerializedRepoChainState {
+  verifiedContiguousSeq: number;
+  verifiedTipHash: string;
+  hasHashMismatch: boolean;
+  hasSeqConflict: boolean;
+  pendingOverflow: boolean;
+  pendingChain: Array<[number, SourceChainLink]>;
+}
+
 interface InternalRepoTracking {
   ingestedIds: Set<string>;
   sessionIds: Set<string>;
   openIssueIds: Set<string>;
   samples: SlidingSample[];
   bucketMap: Map<number, { events: number; bytes: number }>;
+  verifiedContiguousSeq: number;
+  verifiedTipHash: string;
+  pendingChainBySeq: Map<number, SourceChainLink>;
+  hasHashMismatch: boolean;
+  hasSeqConflict: boolean;
+  pendingOverflow: boolean;
 }
 
 function createEmptyCategoryCounts(): Record<StreamEventCategory, number> {
@@ -291,6 +316,7 @@ function computeRollup(streams: RepoStreamSummaryView[], nowMs: number): RollupM
 }
 
 export interface SerializedBridgeProjection {
+  projectionSchemaVersion?: number;
   lastSeq: number;
   lastHash: string;
   principals: Record<string, PrincipalRecord>;
@@ -299,6 +325,7 @@ export interface SerializedBridgeProjection {
   tenants: Record<string, TenantRecord>;
   groups: Record<string, GroupRecord>;
   repos: Record<string, RepoStreamRecord>;
+  repoChainStates?: Record<string, SerializedRepoChainState>;
 }
 
 /**
@@ -336,6 +363,7 @@ export class BridgeProjection implements RbacReadState {
 
   public toSnapshot(): SerializedBridgeProjection {
     const reposCopy: Record<string, RepoStreamRecord> = {};
+    const repoChainStates: Record<string, SerializedRepoChainState> = {};
     for (const [id, repo] of Object.entries(this.repos)) {
       const tracking = this.repoTracking.get(id);
       const ids = tracking
@@ -345,9 +373,20 @@ export class BridgeProjection implements RbacReadState {
         ...repo,
         ingestedSourceEventIds: ids
       };
+      if (tracking && isSafeRecordKey(id)) {
+        repoChainStates[id] = {
+          verifiedContiguousSeq: tracking.verifiedContiguousSeq,
+          verifiedTipHash: tracking.verifiedTipHash,
+          hasHashMismatch: tracking.hasHashMismatch,
+          hasSeqConflict: tracking.hasSeqConflict,
+          pendingOverflow: tracking.pendingOverflow,
+          pendingChain: Array.from(tracking.pendingChainBySeq.entries())
+        };
+      }
     }
 
     return {
+      projectionSchemaVersion: PROJECTION_SCHEMA_VERSION,
       lastSeq: this.lastSeq,
       lastHash: this.lastHash,
       principals: structuredClone(this.principals),
@@ -355,7 +394,8 @@ export class BridgeProjection implements RbacReadState {
       deviceKeys: structuredClone(this.deviceKeys),
       tenants: structuredClone(this.tenants),
       groups: structuredClone(this.groups),
-      repos: structuredClone(reposCopy)
+      repos: structuredClone(reposCopy),
+      repoChainStates: structuredClone(repoChainStates)
     };
   }
 
@@ -390,6 +430,23 @@ export class BridgeProjection implements RbacReadState {
       repo.metrics.subprocessesCount = repo.metrics.subprocessesCount ?? 0;
 
       const tracking = this.getOrCreateTracking(repo.repoId);
+      const savedChain =
+        snap.repoChainStates &&
+        isSafeRecordKey(repo.repoId) &&
+        Object.prototype.hasOwnProperty.call(snap.repoChainStates, repo.repoId)
+          ? snap.repoChainStates[repo.repoId]
+          : undefined;
+      if (savedChain) {
+        tracking.verifiedContiguousSeq = savedChain.verifiedContiguousSeq;
+        tracking.verifiedTipHash = savedChain.verifiedTipHash;
+        tracking.hasHashMismatch = savedChain.hasHashMismatch;
+        tracking.hasSeqConflict = savedChain.hasSeqConflict;
+        tracking.pendingOverflow = savedChain.pendingOverflow;
+        tracking.pendingChainBySeq.clear();
+        for (const [seq, link] of savedChain.pendingChain) {
+          tracking.pendingChainBySeq.set(seq, { ...link });
+        }
+      }
       for (const sourceId of repo.ingestedSourceEventIds) {
         tracking.ingestedIds.add(sourceId);
       }
@@ -417,6 +474,35 @@ export class BridgeProjection implements RbacReadState {
 
   public hasIngestedSourceEvent(repoId: string, sourceEventId: string): boolean {
     return this.repoTracking.get(repoId)?.ingestedIds.has(sourceEventId) ?? false;
+  }
+
+  public canBackfillSourceEvent(
+    repoId: string,
+    sourceEvent: Pick<NumberOneStreamEvent, 'seq' | 'hash' | 'prevHash'>,
+    batchLinks?: ReadonlyMap<number, Pick<SourceChainLink, 'hash' | 'prevHash' | 'hashValid'>>
+  ): boolean {
+    const tracking = this.repoTracking.get(repoId);
+    const repo = this.repos[repoId];
+    if (!tracking || !repo) return false;
+    if (tracking.hasHashMismatch || tracking.hasSeqConflict || tracking.pendingOverflow) return false;
+    const seq = sourceEvent.seq;
+    if (!Number.isSafeInteger(seq) || seq <= 0 || seq >= repo.metrics.lastSourceSeq) return false;
+    if (seq <= tracking.verifiedContiguousSeq) return false;
+    if (tracking.pendingChainBySeq.has(seq)) return false;
+
+    let prevOk = false;
+    if (seq === 1) {
+      prevOk = sourceEvent.prevHash === GENESIS_HASH;
+    } else if (seq - 1 === tracking.verifiedContiguousSeq) {
+      prevOk = sourceEvent.prevHash === tracking.verifiedTipHash;
+    } else {
+      const prevLink = tracking.pendingChainBySeq.get(seq - 1) ?? batchLinks?.get(seq - 1);
+      prevOk = Boolean(prevLink && prevLink.hashValid && sourceEvent.prevHash === prevLink.hash);
+    }
+    if (!prevOk) return false;
+
+    const nextLink = tracking.pendingChainBySeq.get(seq + 1) ?? batchLinks?.get(seq + 1);
+    return Boolean(nextLink && nextLink.hashValid && nextLink.prevHash === sourceEvent.hash);
   }
 
   public getPrincipalDisplayName(principalId: string): string {
@@ -904,6 +990,7 @@ export class BridgeProjection implements RbacReadState {
       blobBytes,
       totalBytes,
       sourceHash,
+      sourcePrevHash,
       chainStatus
     } = view;
 
@@ -919,16 +1006,62 @@ export class BridgeProjection implements RbacReadState {
       m.lastSourceHash = sourceHash;
     }
 
-    if (chainStatus === 'hash_mismatch') {
+    const hashValid = chainStatus !== 'hash_mismatch';
+    if (!hashValid) {
+      tracking.hasHashMismatch = true;
       m.chainIntegrity = 'hash_mismatch';
       m.chainDiscontinuities += 1;
-    } else if (chainStatus === 'gap_detected') {
-      if (m.chainIntegrity !== 'hash_mismatch') {
-        m.chainIntegrity = 'gap_detected';
+    } else {
+      if (chainStatus === 'gap_detected') {
+        if (m.chainIntegrity !== 'hash_mismatch') {
+          m.chainIntegrity = 'gap_detected';
+        }
+        m.chainDiscontinuities += 1;
+      } else if (m.chainIntegrity === 'empty') {
+        m.chainIntegrity = 'verified';
       }
-      m.chainDiscontinuities += 1;
-    } else if (m.chainIntegrity === 'empty') {
-      m.chainIntegrity = 'verified';
+
+      if (sourceSeq <= tracking.verifiedContiguousSeq || tracking.pendingChainBySeq.has(sourceSeq)) {
+        tracking.hasSeqConflict = true;
+      } else if (
+        sourceSeq === tracking.verifiedContiguousSeq + 1 &&
+        sourcePrevHash === tracking.verifiedTipHash
+      ) {
+        tracking.verifiedContiguousSeq = sourceSeq;
+        tracking.verifiedTipHash = sourceHash;
+        while (true) {
+          const nextSeq = tracking.verifiedContiguousSeq + 1;
+          const nextLink = tracking.pendingChainBySeq.get(nextSeq);
+          if (!nextLink || !nextLink.hashValid || nextLink.prevHash !== tracking.verifiedTipHash) {
+            break;
+          }
+          tracking.pendingChainBySeq.delete(nextSeq);
+          tracking.verifiedContiguousSeq = nextSeq;
+          tracking.verifiedTipHash = nextLink.hash;
+        }
+      } else if (tracking.pendingChainBySeq.size < MAX_PENDING_CHAIN_LINKS) {
+        tracking.pendingChainBySeq.set(sourceSeq, {
+          sourceEventId: sourceEventId || event.id,
+          hash: sourceHash,
+          prevHash: sourcePrevHash,
+          hashValid: true
+        });
+      } else {
+        tracking.pendingOverflow = true;
+      }
+
+      if (
+        m.chainIntegrity === 'gap_detected' &&
+        !tracking.hasHashMismatch &&
+        !tracking.hasSeqConflict &&
+        !tracking.pendingOverflow &&
+        m.lastSourceSeq > 0 &&
+        tracking.pendingChainBySeq.size === 0 &&
+        tracking.verifiedContiguousSeq === m.lastSourceSeq
+      ) {
+        m.chainIntegrity = 'verified';
+        m.chainDiscontinuities = 0;
+      }
     }
 
     if (category in m.eventCountsByCategory) {
@@ -1827,7 +1960,13 @@ export class BridgeProjection implements RbacReadState {
         sessionIds: new Set<string>(),
         openIssueIds: new Set<string>(),
         samples: [],
-        bucketMap: new Map()
+        bucketMap: new Map(),
+        verifiedContiguousSeq: 0,
+        verifiedTipHash: GENESIS_HASH,
+        pendingChainBySeq: new Map(),
+        hasHashMismatch: false,
+        hasSeqConflict: false,
+        pendingOverflow: false
       };
       this.repoTracking.set(repoId, tracking);
     }
