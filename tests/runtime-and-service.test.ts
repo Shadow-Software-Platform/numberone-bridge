@@ -192,6 +192,8 @@ describe('Multi-Platform Service Runtime & Port 8080 Default Configuration', () 
         subtasks: boolean;
         compression: boolean;
         compactViews: boolean;
+        v12EventTypes: boolean;
+        chainGapHealing: boolean;
       };
     };
     expect(readyBody.status).toBe('ready');
@@ -205,7 +207,9 @@ describe('Multi-Platform Service Runtime & Port 8080 Default Configuration', () 
       sseHistoryWindow: true,
       subtasks: true,
       compression: true,
-      compactViews: true
+      compactViews: true,
+      v12EventTypes: true,
+      chainGapHealing: true
     });
 
     const healthRes = await fetch(`${addr.url}/api/v1/health`);

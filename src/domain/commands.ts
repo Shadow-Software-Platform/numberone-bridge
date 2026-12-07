@@ -2568,6 +2568,32 @@ export function planIngestStreamEvents(
   let expectedSeq = repo.metrics.lastSourceSeq;
   let expectedPrevHash = repo.metrics.lastSourceHash;
   const seenInBatch = new Set<string>();
+  const recomputedHashById = new Map<string, string>();
+  const batchBackfillLinks = new Map<
+    number,
+    { id: string; hash: string; prevHash: string; hashValid: boolean }
+  >();
+  const conflictedBatchSeqs = new Set<number>();
+
+  for (const item of items) {
+    if (!isFullNumberOneEvent(item)) continue;
+    if (projection.hasIngestedSourceEvent(repoId, item.id)) continue;
+    const recomputed = computeNumberOneEventHash(item);
+    recomputedHashById.set(item.id, recomputed);
+    if (recomputed !== item.hash) continue;
+    const existing = batchBackfillLinks.get(item.seq);
+    if (existing && existing.id !== item.id) {
+      conflictedBatchSeqs.add(item.seq);
+      batchBackfillLinks.delete(item.seq);
+    } else if (!conflictedBatchSeqs.has(item.seq)) {
+      batchBackfillLinks.set(item.seq, {
+        id: item.id,
+        hash: item.hash,
+        prevHash: item.prevHash,
+        hashValid: true
+      });
+    }
+  }
 
   for (const item of items) {
     let sourceEvent: NumberOneStreamEvent;
@@ -2584,14 +2610,25 @@ export function planIngestStreamEvents(
         continue;
       }
 
-      const recomputed = computeNumberOneEventHash(sourceEvent);
+      const recomputed =
+        recomputedHashById.get(sourceEvent.id) ?? computeNumberOneEventHash(sourceEvent);
       if (recomputed !== sourceEvent.hash) {
         chainVerified = false;
         chainStatus = 'hash_mismatch';
       } else if (
-        sourceEvent.seq !== expectedSeq + 1 ||
-        sourceEvent.prevHash !== expectedPrevHash
+        sourceEvent.seq === expectedSeq + 1 &&
+        sourceEvent.prevHash === expectedPrevHash
       ) {
+        chainVerified = true;
+        chainStatus = 'verified';
+      } else if (
+        !conflictedBatchSeqs.has(sourceEvent.seq) &&
+        sourceEvent.seq < expectedSeq &&
+        projection.canBackfillSourceEvent(repoId, sourceEvent, batchBackfillLinks)
+      ) {
+        chainVerified = true;
+        chainStatus = 'verified';
+      } else {
         chainVerified = false;
         chainStatus = 'gap_detected';
       }
