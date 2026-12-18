@@ -399,4 +399,73 @@ describe('Dependabot PR Triage & Merge Policy Engine (scripts/pr-automation.mjs)
       expect(content).toContain('CodeQL');
     }
   });
+
+  it('resolves lightweight tags, annotated tags, prefix-matched tag arrays, and falls back to git ls-remote when gh api fails', async () => {
+    const verifyUrl = pathToFileURL(VERIFY_SCRIPT).href;
+    const { resolveRemoteTagCommitSha } = (await import(verifyUrl)) as {
+      resolveRemoteTagCommitSha: (
+        repo: string,
+        tag: string,
+        ghExec?: (args: string[]) => string,
+        gitExec?: (args: string[]) => string
+      ) => string;
+    };
+
+    const commitSha = 'ed142fd0673e97e23eac54620cfb913e5ce36c25';
+    const tagObjSha = 'a9c7b0f06e461e9d4b4d1711f154ee024b8d7ab8';
+
+    // 1. Prefix-matching array response with annotated tag dereference via gh api
+    const fromArrayAnnotated = resolveRemoteTagCommitSha(
+      'aquasecurity/trivy-action',
+      'v0.36.0',
+      (args) => {
+        if (args[1] === 'repos/aquasecurity/trivy-action/git/ref/tags/v0.36.0') {
+          return JSON.stringify([
+            { ref: 'refs/tags/v0.36.0-rc1', object: { type: 'commit', sha: '0'.repeat(40) } },
+            { ref: 'refs/tags/v0.36.0', object: { type: 'tag', sha: tagObjSha } }
+          ]);
+        }
+        if (args[1] === `repos/aquasecurity/trivy-action/git/tags/${tagObjSha}`) {
+          return JSON.stringify({ object: { type: 'commit', sha: commitSha } });
+        }
+        throw new Error(`unexpected gh api call: ${args.join(' ')}`);
+      },
+      () => {
+        throw new Error('git fallback should not run when gh api succeeds');
+      }
+    );
+    expect(fromArrayAnnotated).toBe(commitSha);
+
+    // 2. Fallback to git ls-remote dereferenced annotated tag (^{}) when gh api throws
+    const fromGitFallback = resolveRemoteTagCommitSha(
+      'aquasecurity/trivy-action',
+      'v0.36.0',
+      () => {
+        throw new Error('HTTP 403: Resource not accessible by integration');
+      },
+      (args) => {
+        expect(args).toEqual([
+          'ls-remote',
+          '--tags',
+          'https://github.com/aquasecurity/trivy-action.git',
+          'refs/tags/v0.36.0',
+          'refs/tags/v0.36.0^{}'
+        ]);
+        return `${tagObjSha}\trefs/tags/v0.36.0\n${commitSha}\trefs/tags/v0.36.0^{}\n`;
+      }
+    );
+    expect(fromGitFallback).toBe(commitSha);
+
+    // 3. Reject invalid repository/tag identifiers in git ls-remote fallback
+    expect(() =>
+      resolveRemoteTagCommitSha(
+        'bad/repo;rm -rf /',
+        'v1.0.0',
+        () => {
+          throw new Error('api failed');
+        },
+        () => ''
+      )
+    ).toThrow(/Invalid repository or tag identifier/);
+  });
 });

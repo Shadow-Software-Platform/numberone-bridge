@@ -71,23 +71,86 @@ export function extractActionUses(content, filePath = '') {
   return uses;
 }
 
-/**
- * Resolve an upstream GitHub tag to its underlying commit SHA via `gh api`.
- */
-export function resolveRemoteTagCommitSha(repo, tag, ghExec = defaultGhExec) {
-  const refJson = JSON.parse(ghExec(['api', `repos/${repo}/git/ref/tags/${tag}`]));
-  const obj = refJson?.object;
+const SAFE_GITHUB_REPO_RX = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
+const SAFE_GIT_TAG_RX = /^[A-Za-z0-9._+-]+$/;
+
+function resolveViaGhApi(repo, tag, ghExec) {
+  const raw = JSON.parse(ghExec(['api', `repos/${repo}/git/ref/tags/${tag}`]));
+  const refEntry = Array.isArray(raw)
+    ? raw.find((item) => item?.ref === `refs/tags/${tag}`)
+    : raw;
+  let obj = refEntry?.object;
   if (!obj?.sha) {
     throw new Error(`Tag ${tag} not found on ${repo}`);
   }
-  if (obj.type === 'tag') {
+  for (let depth = 0; depth < 3 && obj.type === 'tag'; depth++) {
     const tagObj = JSON.parse(ghExec(['api', `repos/${repo}/git/tags/${obj.sha}`]));
     if (!tagObj?.object?.sha) {
       throw new Error(`Annotated tag ${tag} on ${repo} could not be dereferenced`);
     }
-    return String(tagObj.object.sha).toLowerCase();
+    obj = tagObj.object;
+  }
+  if (!SHA40_RX.test(String(obj.sha ?? ''))) {
+    throw new Error(`Resolved object for ${repo}@${tag} is not a 40-char SHA`);
   }
   return String(obj.sha).toLowerCase();
+}
+
+function resolveViaGitLsRemote(repo, tag, gitExec) {
+  if (!SAFE_GITHUB_REPO_RX.test(repo) || !SAFE_GIT_TAG_RX.test(tag)) {
+    throw new Error(`Invalid repository or tag identifier: ${repo}@${tag}`);
+  }
+  const stdout = gitExec([
+    'ls-remote',
+    '--tags',
+    `https://github.com/${repo}.git`,
+    `refs/tags/${tag}`,
+    `refs/tags/${tag}^{}`
+  ]);
+  let directSha = null;
+  let peeledSha = null;
+  for (const line of String(stdout ?? '').split(/\r?\n/)) {
+    const tabIdx = line.indexOf('\t');
+    if (tabIdx <= 0) continue;
+    const sha = line.slice(0, tabIdx).trim();
+    const ref = line.slice(tabIdx + 1).trim();
+    if (!SHA40_RX.test(sha)) continue;
+    if (ref === `refs/tags/${tag}^{}`) {
+      peeledSha = sha.toLowerCase();
+    } else if (ref === `refs/tags/${tag}`) {
+      directSha = sha.toLowerCase();
+    }
+  }
+  const resolved = peeledSha ?? directSha;
+  if (!resolved) {
+    throw new Error(`Tag ${tag} not found via git ls-remote on ${repo}`);
+  }
+  return resolved;
+}
+
+/**
+ * Resolve an upstream GitHub tag to its underlying commit SHA via `gh api`,
+ * falling back to `git ls-remote --tags` when API access to a public upstream
+ * tag object is restricted (e.g., repo-scoped GITHUB_TOKEN on Dependabot PRs).
+ */
+export function resolveRemoteTagCommitSha(
+  repo,
+  tag,
+  ghExec = defaultGhExec,
+  gitExec = defaultGitExec
+) {
+  try {
+    return resolveViaGhApi(repo, tag, ghExec);
+  } catch (apiErr) {
+    if (typeof gitExec !== 'function') {
+      throw apiErr;
+    }
+    try {
+      return resolveViaGitLsRemote(repo, tag, gitExec);
+    } catch (gitErr) {
+      throw new Error(`${apiErr?.message ?? apiErr}; git ls-remote fallback failed: ${gitErr?.message ?? gitErr}`);
+    }
+  }
 }
 
 /**
@@ -102,6 +165,14 @@ function defaultGhExec(args) {
   return execFileSync('gh', args, {
     encoding: 'utf8',
     stdio: ['ignore', 'pipe', 'pipe']
+  });
+}
+
+function defaultGitExec(args) {
+  return execFileSync('git', args, {
+    encoding: 'utf8',
+    stdio: ['ignore', 'pipe', 'pipe'],
+    env: { ...process.env, GIT_TERMINAL_PROMPT: '0' }
   });
 }
 
