@@ -4,6 +4,8 @@ on:
   push:
     tags:
       - 'v*.*.*'
+  release:
+    types: [published]
   workflow_dispatch:
     inputs:
       dry_run:
@@ -72,6 +74,7 @@ jobs:
           REF_TYPE: ${{ github.ref_type }}
           REF_NAME: ${{ github.ref_name }}
           FULL_REF: ${{ github.ref }}
+          RELEASE_EVENT_TAG: ${{ github.event.release.tag_name }}
           INPUT_DRY_RUN: ${{ inputs.dry_run }}
           INPUT_CHECK_OIDC: ${{ inputs.check_oidc }}
           INPUT_NPM_TAG: ${{ inputs.npm_tag }}
@@ -117,7 +120,13 @@ jobs:
             fi
           fi
 
-          if [ "$REF_TYPE" = "tag" ]; then
+          if [ "$EVENT_NAME" = "release" ]; then
+            TAG_VERSION="${RELEASE_EVENT_TAG#v}"
+            if [ "$TAG_VERSION" != "$PKG_VERSION" ]; then
+              echo "GitHub Release tag ${RELEASE_EVENT_TAG} does not match package.json version ${PKG_VERSION}" >&2
+              exit 1
+            fi
+          elif [ "$REF_TYPE" = "tag" ]; then
             TAG_VERSION="${REF_NAME#v}"
             if [ "$TAG_VERSION" != "$PKG_VERSION" ]; then
               echo "Tag ${REF_NAME} does not match package.json version ${PKG_VERSION}" >&2
@@ -275,7 +284,7 @@ jobs:
     needs: verify
     if: ${{ needs.verify.outputs.dry_run != 'true' }}
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 20
     environment:
       name: npm
       url: https://www.npmjs.com/package/${{ needs.verify.outputs.package_name }}/v/${{ needs.verify.outputs.version }}
@@ -429,7 +438,7 @@ jobs:
                 `- **Presented workflow**: \`release.yml\` (\`${claims.job_workflow_ref}\`)`,
                 `- **Presented environment**: \`${claims.environment ?? "(none)"}\``,
                 ``,
-                `For initial publish, add \`NPM_TOKEN\` to the \`npm\` environment or publish once and configure Trusted Publishing:`,
+                `For initial publish, add \`NPM_TOKEN\` to the \`npm\` environment or publish once and configure Trusted Publishing (npm >= 11.15.0):`,
                 `\`\`\`bash`,
                 `npm trust github ${pkg} --repo ${claims.repository} --file release.yml --env ${claims.environment || "npm"} --allow-publish --yes`,
                 `\`\`\``
@@ -450,17 +459,40 @@ jobs:
           PKG_VERSION: ${{ needs.verify.outputs.version }}
         run: |
           set -euo pipefail
-          for attempt in 1 2 3 4 5 6; do
-            if LIVE_VER="$(npm view "${PKG_NAME}@${PKG_VERSION}" version --registry https://registry.npmjs.org 2>/dev/null)" && [ "$LIVE_VER" = "$PKG_VERSION" ]; then
-              echo "Verified ${PKG_NAME}@${LIVE_VER} is live on https://www.npmjs.com/package/${PKG_NAME}/v/${LIVE_VER}"
-              npm view "${PKG_NAME}@${PKG_VERSION}" dist.tarball dist.attestations.url --registry https://registry.npmjs.org || true
-              exit 0
-            fi
-            echo "Waiting for npm registry propagation (attempt ${attempt}/6)..."
-            sleep 5
-          done
-          echo "Published version ${PKG_NAME}@${PKG_VERSION} did not become visible on npm registry within timeout." >&2
-          exit 1
+          # npm OIDC/provenance publishes commonly return HTTP 202 Accepted while
+          # async malware scanning, indexing, and CDN replication complete (2-6 min).
+          # Poll uncached direct version metadata for up to 10 minutes.
+          node --input-type=module -e '
+            const pkg = process.env.PKG_NAME;
+            const ver = process.env.PKG_VERSION;
+            const escapedPkg = encodeURIComponent(pkg).replace(/^%40/, "@");
+            const verUrl = `https://registry.npmjs.org/${escapedPkg}/${encodeURIComponent(ver)}`;
+            const maxAttempts = 60;
+            const delayMs = 10_000;
+
+            for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+              try {
+                const res = await fetch(verUrl, {
+                  headers: { Accept: "application/json", "Cache-Control": "no-cache" }
+                });
+                if (res.ok) {
+                  const data = await res.json();
+                  if (data?.version === ver) {
+                    console.log(`Verified ${pkg}@${ver} is live on https://www.npmjs.com/package/${pkg}/v/${ver} (attempt ${attempt}/${maxAttempts})`);
+                    if (data?.dist?.tarball) console.log(`dist.tarball: ${data.dist.tarball}`);
+                    if (data?.dist?.attestations?.url) console.log(`dist.attestations.url: ${data.dist.attestations.url}`);
+                    process.exit(0);
+                  }
+                }
+              } catch {}
+              console.log(`Waiting for npm registry HTTP 202 async propagation (attempt ${attempt}/${maxAttempts})...`);
+              if (attempt < maxAttempts) {
+                await new Promise((r) => setTimeout(r, delayMs));
+              }
+            }
+            console.error(`Published version ${pkg}@${ver} did not become visible on npm registry within ${(maxAttempts * delayMs) / 1000}s.`);
+            process.exit(1);
+          '
 
   github-release:
     name: Publish GitHub Release & Artifact Attestations

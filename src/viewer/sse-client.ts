@@ -142,7 +142,7 @@ export class BridgeViewerSseClient {
   private server: ViewerServerMeta = {
     viewerName: 'bridge-main-viewer',
     platform: 'unknown',
-    version: '0.2.0',
+    version: '0.3.0',
     listenPort: 8080,
     devHeaderAuth: false,
     simulatorAvailable: false,
