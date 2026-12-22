@@ -326,7 +326,10 @@ describe('Dependabot PR Triage & Merge Policy Engine (scripts/pr-automation.mjs)
       }
     }
 
-    const releaseWf = fs.readFileSync(path.join(REPO_ROOT, '.github/workflows/release.yml'), 'utf8');
+    const releaseWf = fs.readFileSync(path.join(REPO_ROOT, '.github/workflows/release.yml'), 'utf8').replace(/\r\n/g, '\n');
+    expect(releaseWf).toContain("tags:\n      - 'v*.*.*'");
+    expect(releaseWf).toContain('release:\n    types: [published]');
+    expect(releaseWf).toContain('RELEASE_EVENT_TAG: ${{ github.event.release.tag_name }}');
     expect(releaseWf).toContain('check_oidc:');
     expect(releaseWf).toContain('preflight-oidc:');
     expect(releaseWf).toContain('oidc/token/exchange/package/');
@@ -334,6 +337,23 @@ describe('Dependabot PR Triage & Merge Policy Engine (scripts/pr-automation.mjs)
     expect(releaseWf).toContain('--loglevel verbose');
     expect(releaseWf).toContain('find "$(pwd)/release-artifacts"');
     expect(releaseWf).toContain('sha256sum -c SHA256SUMS.txt');
+    expect(releaseWf).toContain('const maxAttempts = 60;');
+    expect(releaseWf).toContain('const delayMs = 10_000;');
+    expect(releaseWf).toContain('Cache-Control');
+
+    const releaseRunBlocks = releaseWf.split(/^\s*run:\s*\|$/m).slice(1);
+    for (const block of releaseRunBlocks) {
+      for (const line of block.split(/\r?\n/)) {
+        if (/^\s{0,6}[a-z_-]+:/i.test(line)) break;
+        expect(line).not.toMatch(/\$\{\{\s*inputs\./);
+        expect(line).not.toMatch(/\$\{\{\s*github\.event\.release\./);
+      }
+    }
+
+    const pkg = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, 'package.json'), 'utf8')) as {
+      files?: string[];
+    };
+    expect(pkg.files).toEqual(expect.arrayContaining(['dist', '!dist/**/*.map']));
 
     // verify-workflows.mjs must reject unsafe workflow_run checkouts, top-level write permissions, and unpinned npm install
     const ws = createTempDir('n1-bridge-wf-hardening-');
@@ -467,5 +487,103 @@ describe('Dependabot PR Triage & Merge Policy Engine (scripts/pr-automation.mjs)
         () => ''
       )
     ).toThrow(/Invalid repository or tag identifier/);
+  });
+
+  it('deterministically prepares releases via scripts/release.mjs (dry-run, apply, lockstep sync, and fail-closed validation)', async () => {
+    const releaseScript = path.resolve(REPO_ROOT, 'scripts/release.mjs');
+    const releaseMod = (await import(pathToFileURL(releaseScript).href)) as {
+      parseSemver: (v: string) => { major: number; minor: number; patch: number; prerelease: string | null };
+      computeNextVersion: (cur: string, target: string) => string;
+      promoteChangelog: (md: string, nextVer: string, date: string) => string;
+    };
+
+    expect(releaseMod.parseSemver('0.3.0-rc.1')).toMatchObject({
+      major: 0,
+      minor: 3,
+      patch: 0,
+      prerelease: 'rc.1'
+    });
+    expect(() => releaseMod.parseSemver('0.3.0-01')).toThrow();
+    expect(releaseMod.computeNextVersion('0.2.0', 'patch')).toBe('0.2.1');
+    expect(releaseMod.computeNextVersion('0.2.0', 'minor')).toBe('0.3.0');
+    expect(releaseMod.computeNextVersion('0.2.0', 'major')).toBe('1.0.0');
+    expect(() => releaseMod.computeNextVersion('0.2.0', '0.2.0')).toThrow();
+
+    const sampleChangelog = [
+      '# Changelog',
+      '',
+      '## [Unreleased]',
+      '',
+      '### Added',
+      '- Automated OIDC npm release pipeline.',
+      '',
+      '## [0.2.0] - 2026-12-03',
+      '',
+      '### Added',
+      '- Prior release.',
+      ''
+    ].join('\n');
+
+    const promoted = releaseMod.promoteChangelog(sampleChangelog, '0.3.0', '2026-12-22');
+    expect(promoted).toContain('## [Unreleased]\n\n## [0.3.0] - 2026-12-22\n\n### Added\n- Automated OIDC npm release pipeline.');
+    expect(() => releaseMod.promoteChangelog(promoted, '0.3.0', '2026-12-22')).toThrow(/already contains/);
+    expect(() => releaseMod.promoteChangelog(promoted, '0.4.0', '2026-12-22')).toThrow(/is empty/);
+
+    const ws = createTempDir('n1-bridge-release-prepare-');
+    writeFile(
+      ws,
+      'package.json',
+      JSON.stringify(
+        {
+          name: '@shadow-software-platform/numberone-bridge',
+          version: '0.2.0',
+          files: ['dist', '!dist/**/*.map']
+        },
+        null,
+        2
+      ) + '\n'
+    );
+    writeFile(
+      ws,
+      'package-lock.json',
+      JSON.stringify(
+        {
+          name: '@shadow-software-platform/numberone-bridge',
+          version: '0.2.0',
+          packages: { '': { name: '@shadow-software-platform/numberone-bridge', version: '0.2.0' } }
+        },
+        null,
+        2
+      ) + '\n'
+    );
+    writeFile(ws, 'src/cli.ts', "return parsed.version ?? '0.2.0';\n");
+    writeFile(ws, 'src/server/http-server.ts', "this.version = options.version ?? '0.2.0';\n");
+    writeFile(ws, 'src/sse/sse-hub.ts', "version: meta.version ?? '0.2.0',\n");
+    writeFile(
+      ws,
+      'src/viewer/cli.ts',
+      "return (JSON.parse(raw) as { version?: string }).version ?? '0.2.0';\n} catch {\n  return '0.2.0';\n}\n"
+    );
+    writeFile(ws, 'src/viewer/sse-client.ts', "platform: 'unknown',\n  version: '0.2.0',\n");
+    writeFile(ws, 'src/viewer/web-proxy.ts', "this.version = options.version ?? '0.2.0';\n");
+    writeFile(ws, 'CHANGELOG.md', sampleChangelog);
+
+    const dryRun = runNodeScript(releaseScript, ['minor', '--date', '2026-12-22', '--root', ws, '--json']);
+    expect(dryRun.status).toBe(0);
+    expect(JSON.parse(dryRun.stdout).applied).toBe(false);
+    expect(JSON.parse(fs.readFileSync(path.join(ws, 'package.json'), 'utf8')).version).toBe('0.2.0');
+
+    const applyRun = runNodeScript(releaseScript, ['minor', '--apply', '--date', '2026-12-22', '--root', ws, '--json']);
+    expect(applyRun.status).toBe(0);
+    expect(JSON.parse(applyRun.stdout).version).toBe('0.3.0');
+    expect(JSON.parse(fs.readFileSync(path.join(ws, 'package.json'), 'utf8')).version).toBe('0.3.0');
+    expect(JSON.parse(fs.readFileSync(path.join(ws, 'package-lock.json'), 'utf8')).version).toBe('0.3.0');
+    expect(fs.readFileSync(path.join(ws, 'src/cli.ts'), 'utf8')).toContain("'0.3.0'");
+    expect(fs.readFileSync(path.join(ws, 'src/server/http-server.ts'), 'utf8')).toContain("'0.3.0'");
+    expect(fs.readFileSync(path.join(ws, 'src/sse/sse-hub.ts'), 'utf8')).toContain("'0.3.0'");
+    expect(fs.readFileSync(path.join(ws, 'src/viewer/cli.ts'), 'utf8')).not.toContain("'0.2.0'");
+    expect(fs.readFileSync(path.join(ws, 'src/viewer/sse-client.ts'), 'utf8')).toContain("'0.3.0'");
+    expect(fs.readFileSync(path.join(ws, 'src/viewer/web-proxy.ts'), 'utf8')).toContain("'0.3.0'");
+    expect(fs.readFileSync(path.join(ws, 'CHANGELOG.md'), 'utf8')).toContain('## [0.3.0] - 2026-12-22');
   });
 });

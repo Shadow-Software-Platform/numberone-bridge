@@ -1,6 +1,6 @@
 {
   "name": "@shadow-software-platform/numberone-bridge",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Event-sourced, non-blocking aggregation bridge and real-time SSE control plane for Number One (n1) streams — grouped by Tenant, Group, and Owner with hierarchical RBAC.",
   "type": "module",
   "main": "dist/index.js",
@@ -14,6 +14,7 @@
   },
   "files": [
     "dist",
+    "!dist/**/*.map",
     "ui",
     "deploy",
     "README.md",
@@ -52,6 +53,7 @@
     "preflight": "node scripts/preflight.mjs",
     "preflight:fix": "node scripts/preflight.mjs --fix",
     "preflight:full": "node scripts/preflight.mjs --full",
+    "release:prepare": "node scripts/release.mjs",
     "pr:triage": "node scripts/pr-automation.mjs sweep --dry-run --verify-remote-tags",
     "pr:merge": "node scripts/pr-automation.mjs sweep --apply --verify-remote-tags",
     "hooks:install": "bash scripts/install-n1-hooks.sh",

@@ -203,6 +203,64 @@ export function auditMetadataAndReleaseParity(rootDir, { fix = false } = {}) {
       }
       return null;
     });
+
+    if (Array.isArray(pkg.files) && pkg.files.includes('dist') && !pkg.files.includes('!dist/**/*.map')) {
+      errors.push({
+        file: 'package.json',
+        code: 'missing-map-exclusion',
+        message: 'package.json `files` includes `dist` without `!dist/**/*.map` exclusion.'
+      });
+    }
+
+    const fallbackTargets = [
+      {
+        rel: 'src/cli.ts',
+        rx: /(return\s+parsed\.version\s*\?\?\s*')(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)(';)/
+      },
+      {
+        rel: 'src/server/http-server.ts',
+        rx: /(this\.version\s*=\s*options\.version\s*\?\?\s*')(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)(';)/
+      },
+      {
+        rel: 'src/sse/sse-hub.ts',
+        rx: /(version:\s*meta\.version\s*\?\?\s*')(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)(')/
+      },
+      {
+        rel: 'src/viewer/cli.ts',
+        rx: /(version\?:\s*string\s*\}\)\.version\s*\?\?\s*')(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)(';[\s\S]{0,80}?return\s+')(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)(';)/,
+        dual: true
+      },
+      {
+        rel: 'src/viewer/sse-client.ts',
+        rx: /(platform:\s*'unknown',\s*\r?\n\s*version:\s*')(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)(')/
+      },
+      {
+        rel: 'src/viewer/web-proxy.ts',
+        rx: /(this\.version\s*=\s*options\.version\s*\?\?\s*')(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)(';)/
+      }
+    ];
+
+    for (const target of fallbackTargets) {
+      readAndOptionallyRewriteFile(path.join(rootDir, target.rel), fix, (raw) => {
+        const m = target.rx.exec(raw);
+        if (!m) return null;
+        const drifted = target.dual ? m[2] !== pkgVersion || m[4] !== pkgVersion : m[2] !== pkgVersion;
+        if (!drifted) return null;
+        if (fix) {
+          remediated.push(`Synced ${target.rel} fallback version to ${pkgVersion}`);
+          if (target.dual) {
+            return raw.replace(m[0], `${m[1]}${pkgVersion}${m[3]}${pkgVersion}${m[5]}`);
+          }
+          return raw.replace(m[0], `${m[1]}${pkgVersion}${m[3]}`);
+        }
+        errors.push({
+          file: target.rel,
+          code: 'fallback-version-drift',
+          message: `${target.rel} fallback version (${m[2]}) does not match package.json (${pkgVersion}). Run \`npm run preflight:fix\`.`
+        });
+        return null;
+      });
+    }
   }
 
   const changelog = pkgVersion ? readFileIfExists(path.join(rootDir, 'CHANGELOG.md')) : null;

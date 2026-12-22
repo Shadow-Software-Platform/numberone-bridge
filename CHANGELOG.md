@@ -6,7 +6,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-22
+
 ### Added
+- **Automated Zero-Secret OIDC npm Release Pipeline (`.github/workflows/release.yml`, `scripts/release.mjs`, `package.json`)**:
+  - Wired GitHub `release: [published]` events alongside `v*.*.*` tag pushes and `workflow_dispatch`, excluded `!dist/**/*.map` from packed npm tarballs, and widened uncached npm registry propagation polling to `600 s` (`HTTP 202 Accepted` async publish resilience) with SLSA v1 provenance and GitHub Artifact Attestations.
+  - Added deterministic `npm run release:prepare` (`scripts/release.mjs`) and fallback version lockstep checks in `scripts/preflight.mjs` across `package.json`, `package-lock.json`, `CHANGELOG.md`, and runtime/viewer version defaults.
 - **End-to-End HTTP/SSE Stream Compression & 32 MiB Large-Payload Scaling (`src/core/compression.ts`, `src/server/http-server.ts`, `src/sse/sse-hub.ts`)**:
   - Added linear-time `Accept-Encoding` negotiation (`br`, `gzip`, `deflate`) with asynchronous libuv-threadpool response compression (`thresholdBytes = 512`) and `Vary: Accept-Encoding` headers.
   - Added compressed request body ingestion (`Content-Encoding: gzip|deflate|br`) with strict `16 MiB` wire ceiling and `32 MiB` decompressed ceiling (protecting against zip bombs while enabling large multi-project batches).
