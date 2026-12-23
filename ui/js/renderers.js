@@ -1179,6 +1179,8 @@ export class BridgeRenderer {
   _buildCreateCategoryForm(tenantId, tenantLabel, store) {
     const form = document.createElement('form');
     form.className = 'cat-inline-form';
+    form.dataset.catFormMode = 'create';
+    form.dataset.tenantId = tenantId;
     form.innerHTML = `
       <span class="cat-inline-badge mono-stat">${svgGlyph('tag', 'glyph glyph-xs')}NEW CATEGORY</span>
       <input name="name" class="text-input text-xs cat-input-name" placeholder="Category name (e.g. Platform Core)" required maxlength="80" autocomplete="off" />
@@ -1228,6 +1230,8 @@ export class BridgeRenderer {
     const group = store.groupsById.get(groupId);
     const form = document.createElement('form');
     form.className = 'cat-inline-form';
+    form.dataset.catFormMode = 'edit';
+    form.dataset.groupId = groupId;
     form.innerHTML = `
       <span class="cat-inline-badge mono-stat">${svgGlyph('edit', 'glyph glyph-xs')}EDIT</span>
       <input name="name" class="text-input text-xs cat-input-name" value="${escapeHtml(group?.name || '')}" placeholder="Category name" required maxlength="80" autocomplete="off" />
@@ -1274,6 +1278,8 @@ export class BridgeRenderer {
 
     const bar = document.createElement('form');
     bar.className = 'cat-inline-form cat-archive-confirm';
+    bar.dataset.catFormMode = 'archive';
+    bar.dataset.groupId = groupId;
 
     if (activeStreams.length === 0) {
       bar.innerHTML = `
@@ -1703,6 +1709,7 @@ export class BridgeRenderer {
       if (isMoving && moveTargets.length > 0) {
         const form = document.createElement('form');
         form.className = 'cat-inline-form move-cat-bar';
+        form.dataset.catFormMode = 'move-stream';
         const opts = moveTargets
           .map((g) => {
             const lbl = store.isArchivedGroup(g.groupId) ? `${g.name} (Hidden)` : g.name;
@@ -1726,12 +1733,19 @@ export class BridgeRenderer {
           btn.disabled = true;
           const res = await this.actions.onMoveStreamCategory(stream.repoId, targetGroupId);
           btn.disabled = false;
-          if (res?.ok) store.setCategoryAction(null);
+          if (
+            res?.ok &&
+            store.categoryAction?.mode === 'move-stream' &&
+            store.categoryAction.repoId === stream.repoId
+          ) {
+            store.setCategoryAction(null);
+          }
         });
         r.moveSlot.appendChild(form);
       } else if (isMerging && mergeTargets.length > 0) {
         const form = document.createElement('form');
         form.className = 'cat-inline-form move-cat-bar merge-stream-bar';
+        form.dataset.catFormMode = 'merge-stream';
         const opts = mergeTargets
           .map((t) => {
             const evCount = t.displayMetrics?.totalEvents || 0;
@@ -1756,12 +1770,19 @@ export class BridgeRenderer {
           btn.disabled = true;
           const res = await this.actions.onMergeStream?.(stream.repoId, targetRepoId);
           btn.disabled = false;
-          if (res?.ok) store.setCategoryAction(null);
+          if (
+            res?.ok &&
+            store.categoryAction?.mode === 'merge-stream' &&
+            store.categoryAction.repoId === stream.repoId
+          ) {
+            store.setCategoryAction(null);
+          }
         });
         r.moveSlot.appendChild(form);
       } else if (isDeleting && canManageRepo) {
         const form = document.createElement('form');
         form.className = 'cat-inline-form move-cat-bar cat-archive-confirm delete-stream-bar';
+        form.dataset.catFormMode = 'delete-stream';
         form.innerHTML = `
           <span class="cat-inline-badge cat-badge-danger mono-stat">${svgGlyph('trash', 'glyph glyph-xs')}DELETE</span>
           <span class="cat-confirm-text">Delete stream <code>${escapeHtml(stream.name)}</code> (${cumulativeEvents} ev)? Audit journal stays intact.</span>
@@ -1777,7 +1798,13 @@ export class BridgeRenderer {
           btn.disabled = true;
           const res = await this.actions.onDeleteStream?.(stream.repoId);
           btn.disabled = false;
-          if (res?.ok) store.setCategoryAction(null);
+          if (
+            res?.ok &&
+            store.categoryAction?.mode === 'delete-stream' &&
+            store.categoryAction.repoId === stream.repoId
+          ) {
+            store.setCategoryAction(null);
+          }
         });
         r.moveSlot.appendChild(form);
       }
