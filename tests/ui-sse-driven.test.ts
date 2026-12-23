@@ -433,4 +433,89 @@ describe('100% SSE-Driven UI Pipeline & Client Stream Store', () => {
     await walk(uiRoot);
     expect(violations).toEqual([]);
   });
+
+  it('tags inline category forms with distinct data-cat-form-mode values and preserves newer categoryAction when create resolves after SSE', async () => {
+    const { BridgeStreamStore } = (await import(new URL('../ui/js/stream-store.js', import.meta.url).href)) as {
+      BridgeStreamStore: new (cb: () => void) => {
+        groupsById: Map<string, { groupId: string; name: string; description?: string; status: string }>;
+        categoryAction: Record<string, unknown> | null;
+        setCategoryAction: (action: Record<string, unknown> | null) => void;
+        showCategoryNotice: (msg: string, isErr?: boolean) => void;
+        stopClock: () => void;
+      };
+    };
+    const { BridgeRenderer } = (await import(new URL('../ui/js/renderers.js', import.meta.url).href)) as {
+      BridgeRenderer: new (actions: Record<string, unknown>) => {
+        _buildCreateCategoryForm: (tenantId: string, label: string, store: unknown) => {
+          dataset: Record<string, string>;
+          listeners: Record<string, Array<(e: unknown) => unknown>>;
+          fields: Record<string, { value: string }>;
+        };
+        _buildEditCategoryForm: (groupId: string, store: unknown) => {
+          dataset: Record<string, string>;
+        };
+      };
+    };
+
+    const prevDocument = (globalThis as Record<string, unknown>).document;
+    const makeFakeForm = () => {
+      const listeners: Record<string, Array<(e: unknown) => unknown>> = {};
+      const fields: Record<string, { value: string; disabled?: boolean; focus: () => void; select: () => void; addEventListener: (ev: string, fn: () => void) => void }> = {
+        '[name="name"]': { value: 'Gamma QA', focus: () => {}, select: () => {}, addEventListener: () => {} },
+        '[name="slug"]': { value: 'gamma-qa', focus: () => {}, select: () => {}, addEventListener: () => {} },
+        '[name="description"]': { value: '', focus: () => {}, select: () => {}, addEventListener: () => {} },
+        '.cat-confirm-btn': { value: '', disabled: false, focus: () => {}, select: () => {}, addEventListener: () => {} },
+        '.cat-cancel-btn': { value: '', focus: () => {}, select: () => {}, addEventListener: () => {} }
+      };
+      return {
+        className: '',
+        dataset: {} as Record<string, string>,
+        innerHTML: '',
+        listeners,
+        fields,
+        querySelector: (sel: string) => fields[sel] ?? null,
+        addEventListener: (ev: string, fn: (e: unknown) => unknown) => {
+          (listeners[ev] ??= []).push(fn);
+        }
+      };
+    };
+    (globalThis as Record<string, unknown>).document = { createElement: () => makeFakeForm() };
+
+    try {
+      let resolveCreate!: (val: { ok: boolean }) => void;
+      const createPromise = new Promise<{ ok: boolean }>((r) => {
+        resolveCreate = r;
+      });
+      const store = new BridgeStreamStore(() => {});
+      store.groupsById.set('grp-gamma', { groupId: 'grp-gamma', name: 'Gamma QA', description: '', status: 'active' });
+      const renderer = new BridgeRenderer({
+        onCreateCategory: () => createPromise,
+        onUpdateCategory: async () => ({ ok: true })
+      });
+
+      store.setCategoryAction({ mode: 'create', tenantId: 'ten-1' });
+      const createForm = renderer._buildCreateCategoryForm('ten-1', 'Tenant 1', store);
+      const editForm = renderer._buildEditCategoryForm('grp-gamma', store);
+
+      expect(createForm.dataset.catFormMode).toBe('create');
+      expect(createForm.dataset.tenantId).toBe('ten-1');
+      expect(editForm.dataset.catFormMode).toBe('edit');
+      expect(editForm.dataset.groupId).toBe('grp-gamma');
+
+      // Submit create form; before HTTP POST resolves, SSE renders Gamma QA and user clicks Edit
+      const submitPromise = createForm.listeners.submit?.[0]?.({ preventDefault: () => {} });
+      store.setCategoryAction({ mode: 'edit', groupId: 'grp-gamma' });
+      resolveCreate({ ok: true });
+      await submitPromise;
+
+      expect(store.categoryAction).toEqual({ mode: 'edit', groupId: 'grp-gamma' });
+      store.stopClock();
+    } finally {
+      if (prevDocument === undefined) {
+        delete (globalThis as Record<string, unknown>).document;
+      } else {
+        (globalThis as Record<string, unknown>).document = prevDocument;
+      }
+    }
+  });
 });

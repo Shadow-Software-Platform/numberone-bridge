@@ -549,9 +549,13 @@ describeBrowser('Real Headless Chromium Browser E2E — Category Maintenance, Mo
 
     // 3. Category Create (+) & Rename (✎) glyphs
     await browser.eval(`document.getElementById('dash-add-category-btn').click()`);
-    await browser.waitForCondition(`document.querySelector('.cat-inline-form input[name="name"]') !== null`, 5000, 'create category form');
+    await browser.waitForCondition(
+      `document.querySelector('.cat-inline-form[data-cat-form-mode="create"] input[name="name"]') !== null`,
+      5000,
+      'create category form'
+    );
     await browser.eval(`(() => {
-      const f = document.querySelector('.cat-inline-form');
+      const f = document.querySelector('.cat-inline-form[data-cat-form-mode="create"]');
       const n = f.querySelector('input[name="name"]');
       n.value = 'Gamma QA';
       n.dispatchEvent(new Event('input', { bubbles: true }));
@@ -570,11 +574,21 @@ describeBrowser('Real Headless Chromium Browser E2E — Category Maintenance, Mo
       );
       band.querySelector('button[aria-label^="Edit category"]').click();
     })()`);
-    await browser.waitForCondition(`document.querySelector('.cat-inline-form input[name="name"]')?.value === 'Gamma QA'`, 5000, 'edit category form');
+    await browser.waitForCondition(
+      `(() => {
+        const f = document.querySelector('.group-band .cat-inline-form[data-cat-form-mode="edit"]');
+        const n = f?.querySelector('input[name="name"]');
+        const btn = f?.querySelector('button[type="submit"]');
+        return n?.value === 'Gamma QA' && Boolean(btn) && !btn.disabled;
+      })()`,
+      5000,
+      'edit category form'
+    );
     await browser.eval(`(() => {
-      const f = document.querySelector('.cat-inline-form');
+      const f = document.querySelector('.group-band .cat-inline-form[data-cat-form-mode="edit"]');
       const n = f.querySelector('input[name="name"]');
       n.value = 'Gamma Verified';
+      n.dispatchEvent(new Event('input', { bubbles: true }));
       f.querySelector('button[type="submit"]').click();
     })()`);
     await browser.waitForCondition(
@@ -922,9 +936,13 @@ describeBrowser('Real Headless Chromium Browser E2E — Category Maintenance, Mo
 
     // 5. Execute an Admin write mutation authenticated purely via HttpOnly OAuth cookie
     await browser.eval(`document.getElementById('dash-add-category-btn').click()`);
-    await browser.waitForCondition(`document.querySelector('.cat-inline-form input[name="name"]') !== null`, 5000, 'admin add category form');
+    await browser.waitForCondition(
+      `document.querySelector('.cat-inline-form[data-cat-form-mode="create"] input[name="name"]') !== null`,
+      5000,
+      'admin add category form'
+    );
     await browser.eval(`(() => {
-      const f = document.querySelector('.cat-inline-form');
+      const f = document.querySelector('.cat-inline-form[data-cat-form-mode="create"]');
       const n = f.querySelector('input[name="name"]');
       n.value = 'OAuth Verified';
       n.dispatchEvent(new Event('input', { bubbles: true }));
