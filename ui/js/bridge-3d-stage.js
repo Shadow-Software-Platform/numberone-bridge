@@ -778,7 +778,6 @@ export class Bridge3DStage {
 
   _syncLiveVisuals(dataset) {
     if (!this.webglReady || !dataset) return;
-    const { THREE } = this.T;
     const entryById = new Map(dataset.allStreams.map((s) => [s.id, s]));
 
     // 1. Refresh Biosphere country metadata live (labels, status, active agents, epm)
