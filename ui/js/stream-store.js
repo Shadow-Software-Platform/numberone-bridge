@@ -47,10 +47,9 @@ export function annotateEventMeta(ev) {
     } else {
       const ing = Date.parse(ev.ingestedAt || '');
       const src = Date.parse(ev.sourceTimestamp || '');
-      ev._latMs =
-        Number.isFinite(ing) && Number.isFinite(src)
-          ? Math.max(0, Math.min(60_000, Math.round(ing - src)))
-          : 0;
+      const delta = Number.isFinite(ing) && Number.isFinite(src) ? Math.round(ing - src) : -1;
+      // Ignore offline backfill sync age (> 15s) so historical pushes do not skew live latency
+      ev._latMs = delta >= 0 && delta <= 15_000 ? delta : 0;
     }
   }
   if (ev._sizeBytes === undefined) {
@@ -1903,13 +1902,8 @@ export class BridgeStreamStore {
 
   setFocusedRepo(repoId) {
     this.focusedRepoId = this.focusedRepoId === repoId ? null : repoId || null;
-    if (this.focusedRepoId) {
-      const s = this.streamsById.get(this.focusedRepoId);
-      const latest = s?.displayEvents?.[s.displayEvents.length - 1] || null;
-      this.lockedPoint = latest ? { repoId: this.focusedRepoId, event: latest } : null;
-    } else {
-      this.lockedPoint = null;
-    }
+    // Always unlock stale point pin on stream focus so live TIP events on the focused stream update in real time
+    this.lockedPoint = null;
     this._dirty.poi = true;
     this._dirty.structure = true;
     this.scheduleFlush();
@@ -2166,10 +2160,15 @@ export class BridgeStreamStore {
     const events = stream?.displayEvents || [];
     const windowEvents = bounds.isAllTime && bounds.isLive
       ? events
-      : events.filter((ev) => {
-          const ts = getEventTimestampMs(ev);
-          return Number.isFinite(ts) && ts >= bounds.startMs && ts <= bounds.endMs;
-        });
+      : bounds.isLive
+        ? events.filter((ev) => {
+            const ts = getEventTimestampMs(ev);
+            return Number.isFinite(ts) && ts >= bounds.startMs;
+          })
+        : events.filter((ev) => {
+            const ts = getEventTimestampMs(ev);
+            return Number.isFinite(ts) && ts >= bounds.startMs && ts <= bounds.endMs;
+          });
     const windowTasks = deriveWindowTasks(stream, windowEvents, bounds);
     const windowMetrics = computeStreamWindowMetrics(
       stream,
@@ -2247,10 +2246,15 @@ export class BridgeStreamStore {
       const windowEvents =
         bounds.isAllTime && bounds.isLive
           ? stream.displayEvents || []
-          : (stream.displayEvents || []).filter((ev) => {
-              const ts = getEventTimestampMs(ev);
-              return Number.isFinite(ts) && ts >= bounds.startMs && ts <= bounds.endMs;
-            });
+          : bounds.isLive
+            ? (stream.displayEvents || []).filter((ev) => {
+                const ts = getEventTimestampMs(ev);
+                return Number.isFinite(ts) && ts >= bounds.startMs;
+              })
+            : (stream.displayEvents || []).filter((ev) => {
+                const ts = getEventTimestampMs(ev);
+                return Number.isFinite(ts) && ts >= bounds.startMs && ts <= bounds.endMs;
+              });
       const windowTasks = deriveWindowTasks(stream, windowEvents, bounds);
       const windowMetrics = computeStreamWindowMetrics(
         stream,
@@ -2464,7 +2468,7 @@ export class BridgeStreamStore {
     const events = stream?.windowEvents || stream?.displayEvents || [];
     for (const ev of events) {
       const ts = getEventTimestampMs(ev);
-      if (!Number.isFinite(ts) || ts < startMs || ts > bounds.endMs + 1000) continue;
+      if (!Number.isFinite(ts) || ts < startMs || (!bounds.isLive && ts > bounds.endMs + 1000)) continue;
       const idx = Math.min(count - 1, Math.max(0, Math.floor((ts - startMs) / bucketMs)));
       const b = buckets[idx];
       const sz = ev.totalBytes || ev.payloadBytes || 0;
@@ -2495,7 +2499,8 @@ export class BridgeStreamStore {
     if (bounds.isAllTime && bounds.isLive) return this.auditEvents;
     return this.auditEvents.filter((ev) => {
       const ts = Date.parse(ev.timestamp || '');
-      return !Number.isFinite(ts) || (ts >= bounds.startMs && ts <= bounds.endMs);
+      if (!Number.isFinite(ts)) return true;
+      return bounds.isLive ? ts >= bounds.startMs : ts >= bounds.startMs && ts <= bounds.endMs;
     });
   }
 }

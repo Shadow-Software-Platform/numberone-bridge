@@ -265,8 +265,10 @@ describe('Production Three.js 3-Mode Bridge UI, Click-to-Focus & Non-Grid Teleme
         waterPct: number;
         quakeType: string | null;
         tsunamiType: string | null;
+        liveEventPulseCount: number;
         detailsText: string;
-      } = { waterPct: 70, quakeType: null, tsunamiType: null, detailsText: '' };
+        poiText: string;
+      } = { waterPct: 70, quakeType: null, tsunamiType: null, liveEventPulseCount: 0, detailsText: '', poiText: '' };
       const geoDeadline = Date.now() + 5_000;
       while (Date.now() < geoDeadline) {
         geoCheck = await evalJs<typeof geoCheck>(`(() => {
@@ -275,10 +277,18 @@ describe('Production Three.js 3-Mode Bridge UI, Click-to-Focus & Non-Grid Teleme
             waterPct: st?.waterPct ?? 70,
             quakeType: st?.quakeActive?.eventType || null,
             tsunamiType: st?.tsunamiActive?.eventType || null,
-            detailsText: document.getElementById('viz-focus-details')?.textContent || ''
+            liveEventPulseCount: st?.liveEventPulseCount ?? 0,
+            detailsText: document.getElementById('viz-focus-details')?.textContent || '',
+            poiText: document.getElementById('hud-poi-panel')?.textContent || ''
           };
         })()`);
-        if (geoCheck.quakeType === 'exec.crashed' && geoCheck.tsunamiType === 'release.published' && geoCheck.waterPct < 70) {
+        if (
+          geoCheck.quakeType === 'exec.crashed' &&
+          geoCheck.tsunamiType === 'release.published' &&
+          geoCheck.waterPct < 70 &&
+          geoCheck.liveEventPulseCount >= 2 &&
+          geoCheck.poiText.includes('Published release v1.4.0 across fleet')
+        ) {
           break;
         }
         await new Promise((r) => setTimeout(r, 80));
@@ -287,8 +297,10 @@ describe('Production Three.js 3-Mode Bridge UI, Click-to-Focus & Non-Grid Teleme
       expect(geoCheck.quakeType).toBe('exec.crashed');
       expect(geoCheck.tsunamiType).toBe('release.published');
       expect(geoCheck.waterPct).toBeLessThan(70);
+      expect(geoCheck.liveEventPulseCount).toBeGreaterThanOrEqual(2);
       expect(geoCheck.detailsText).toContain('QUAKE · exec.crashed');
       expect(geoCheck.detailsText).toContain('TSUNAMI · release.published');
+      expect(geoCheck.poiText).toContain('Published release v1.4.0 across fleet');
 
       // Clicking "Inspect" inside Visualization Details still opens the full Inspector Drawer cleanly
       await evalJs('document.getElementById("viz-det-inspect-btn")?.click()');

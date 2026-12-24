@@ -559,13 +559,15 @@ export class SseHub {
   private buildClientSnapshotPayload(client: SseClient) {
     const meta = this.runtimeMetaProvider();
     const compact = Boolean(client.filter.compact);
+    const repoCount = Object.keys(this.projection.repos).length;
     const aggregated = this.projection.buildAggregatedView(client.actor, {
       groupBy: client.filter.groupBy,
       tenantId: client.filter.tenantId,
       groupId: client.filter.groupId,
       ownerId: client.filter.ownerId,
       repoId: client.filter.repoId,
-      compact
+      compact,
+      ...(repoCount > 24 ? { maxRecentEventsPerRepo: 20 } : {})
     });
 
     const allPrincipals = compact ? [] : this.projection.listActiveSanitizedPrincipals();
@@ -639,6 +641,7 @@ export class SseHub {
         listenPort: meta.listenPort ?? 8080,
         heartbeatMs: this.heartbeatMs,
         writeQueueDepth: this.store.getWriteQueueDepth(),
+        now: new Date().toISOString(),
         sse: this.getStats()
       }
     };

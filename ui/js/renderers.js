@@ -973,7 +973,7 @@ export class BridgeRenderer {
         : view.visibleStreams;
       let newest = null;
       for (const s of candidates) {
-        const list = s.windowEvents || [];
+        const list = s.windowEvents?.length ? s.windowEvents : store.focusedRepoId ? (s.displayEvents || []) : [];
         const last = list[list.length - 1];
         if (last && (!newest || (last.bridgeSeq || 0) > (newest.event.bridgeSeq || 0))) {
           newest = { repoId: s.repoId, event: last };
