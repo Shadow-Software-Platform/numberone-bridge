@@ -2187,23 +2187,33 @@ export class BridgeStreamStore {
    * has not shifted meaningfully (0 recomputations for fixed/all-time ranges; at most 2Hz for rolling).
    */
   getCachedView(nowMs = Date.now()) {
+    const halfSec = Math.floor(nowMs / 500);
+    if (
+      this._viewCache &&
+      this._viewCache.revision === this._viewRevision &&
+      this._viewCache.halfSec === halfSec
+    ) {
+      return this._viewCache.view;
+    }
     const bounds = this.getTimeWindowBounds(nowMs);
     const windowKey =
       bounds.isAllTime && bounds.isLive
         ? `all-live:${Math.floor(nowMs / 1000)}`
         : bounds.isLive
-          ? `live:${Math.floor(nowMs / 500)}`
+          ? `live:${halfSec}`
           : `fixed:${bounds.startMs}:${bounds.endMs}`;
     if (
       this._viewCache &&
       this._viewCache.revision === this._viewRevision &&
       this._viewCache.windowKey === windowKey
     ) {
+      this._viewCache.halfSec = halfSec;
       return this._viewCache.view;
     }
     const view = this.computeView(nowMs);
     this._viewCache = {
       revision: this._viewRevision,
+      halfSec,
       windowKey,
       view
     };

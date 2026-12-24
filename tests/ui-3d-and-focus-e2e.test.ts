@@ -186,19 +186,24 @@ describe('Production Three.js 3-Mode Bridge UI, Click-to-Focus & Non-Grid Teleme
       expect(firstRepoId).toBeTruthy();
 
       await evalJs(`document.querySelector('.stream-entry[data-repo-id="${firstRepoId}"] .matrix-row').click()`);
-      await new Promise((r) => setTimeout(r, 250));
 
-      const focusCheck = await evalJs<{
-        focusedRow: boolean;
-        drawerOpen: boolean;
-        detailsText: string;
-        clearBtnVisible: boolean;
-      }>(`({
-        focusedRow: document.querySelector('.stream-entry[data-repo-id="${firstRepoId}"] .matrix-row')?.classList.contains('is-focused') || false,
-        drawerOpen: document.getElementById('inspector-drawer')?.classList.contains('is-open') || false,
-        detailsText: document.getElementById('viz-focus-details')?.textContent || '',
-        clearBtnVisible: !(document.getElementById('viz3d-clear-focus-btn')?.hidden ?? true)
-      })`);
+      let focusCheck = {
+        focusedRow: false,
+        drawerOpen: false,
+        detailsText: '',
+        clearBtnVisible: false
+      };
+      const focusDeadline = Date.now() + 5_000;
+      while (Date.now() < focusDeadline) {
+        focusCheck = await evalJs<typeof focusCheck>(`({
+          focusedRow: document.querySelector('.stream-entry[data-repo-id="${firstRepoId}"] .matrix-row')?.classList.contains('is-focused') || false,
+          drawerOpen: document.getElementById('inspector-drawer')?.classList.contains('is-open') || false,
+          detailsText: document.getElementById('viz-focus-details')?.textContent || '',
+          clearBtnVisible: !(document.getElementById('viz3d-clear-focus-btn')?.hidden ?? true)
+        })`);
+        if (focusCheck.focusedRow && focusCheck.detailsText.includes('p50 / p95')) break;
+        await new Promise((r) => setTimeout(r, 80));
+      }
 
       expect(focusCheck.focusedRow).toBe(true);
       expect(focusCheck.drawerOpen).toBe(false);
@@ -210,10 +215,15 @@ describe('Production Three.js 3-Mode Bridge UI, Click-to-Focus & Non-Grid Teleme
 
       // Clicking "Inspect" inside Visualization Details still opens the full Inspector Drawer cleanly
       await evalJs('document.getElementById("viz-det-inspect-btn")?.click()');
-      await new Promise((r) => setTimeout(r, 200));
-      const inspectorOpen = await evalJs<boolean>(
-        'document.getElementById("inspector-drawer")?.classList.contains("is-open") || false'
-      );
+      let inspectorOpen = false;
+      const inspDeadline = Date.now() + 5_000;
+      while (Date.now() < inspDeadline) {
+        inspectorOpen = await evalJs<boolean>(
+          'document.getElementById("inspector-drawer")?.classList.contains("is-open") || false'
+        );
+        if (inspectorOpen) break;
+        await new Promise((r) => setTimeout(r, 80));
+      }
       expect(inspectorOpen).toBe(true);
 
       // Zero console or page exceptions (including graceful --disable-gpu WebGL handling!)
