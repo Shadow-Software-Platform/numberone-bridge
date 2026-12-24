@@ -47,6 +47,7 @@ import { assertCookieCsrfSafe } from './google-oauth.js';
 
 const MODULE_DIR = path.dirname(fileURLToPath(import.meta.url));
 const DEFAULT_UI_DIR = path.resolve(MODULE_DIR, '../../ui');
+const DEFAULT_UI_VENDOR_DIR = path.resolve(MODULE_DIR, '../../dist/ui-vendor');
 
 const STATIC_MIME_TYPES: Record<string, string> = {
   '.html': 'text/html; charset=utf-8',
@@ -664,7 +665,9 @@ export class BridgeHttpServer {
           compression: true,
           compactViews: true,
           v12EventTypes: true,
-          chainGapHealing: true
+          chainGapHealing: true,
+          highResTelemetry: true,
+          threeDVisualization: true
         },
         compression: {
           requestEncodings: SUPPORTED_REQUEST_ENCODINGS,
@@ -704,7 +707,9 @@ export class BridgeHttpServer {
           compression: true,
           compactViews: true,
           v12EventTypes: true,
-          chainGapHealing: true
+          chainGapHealing: true,
+          highResTelemetry: true,
+          threeDVisualization: true
         },
         compression: {
           requestEncodings: SUPPORTED_REQUEST_ENCODINGS,
@@ -2064,10 +2069,16 @@ export class BridgeHttpServer {
     }
 
     const cleanRel = decodedPath === '/' ? 'index.html' : decodedPath.replace(/^\/+/, '');
-    const resolved = path.resolve(this.uiDir, cleanRel);
-    const uiDirWithSep = this.uiDir.endsWith(path.sep) ? this.uiDir : this.uiDir + path.sep;
+    let baseDir = this.uiDir;
+    let relUnderBase = cleanRel;
+    if (cleanRel.startsWith('vendor/')) {
+      baseDir = DEFAULT_UI_VENDOR_DIR;
+      relUnderBase = cleanRel.slice('vendor/'.length);
+    }
+    const resolved = path.resolve(baseDir, relUnderBase);
+    const baseDirWithSep = baseDir.endsWith(path.sep) ? baseDir : baseDir + path.sep;
 
-    if (resolved !== this.uiDir && !resolved.startsWith(uiDirWithSep)) {
+    if (resolved !== baseDir && !resolved.startsWith(baseDirWithSep)) {
       sendJson(res, 403, { error: { code: 'FORBIDDEN', message: 'Path traversal denied.' } });
       return;
     }
@@ -2080,7 +2091,7 @@ export class BridgeHttpServer {
       }
     } catch {
       // Only SPA-fallback clean extension-less routes; missing files return 404
-      if (path.extname(cleanRel)) {
+      if (path.extname(relUnderBase) || baseDir !== this.uiDir) {
         sendJson(res, 404, { error: { code: 'NOT_FOUND', message: 'Static asset not found.' } });
         return;
       }

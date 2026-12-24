@@ -1,24 +1,24 @@
 :root {
-  --bg-canvas: hsl(216, 26%, 6.5%);
-  --bg-stage: radial-gradient(ellipse at 50% 42%, hsl(210, 28%, 10.5%) 0%, hsl(216, 26%, 6.5%) 76%);
-  --bg-surface: hsl(216, 22%, 9.2%);
-  --bg-surface-warm: hsl(215, 20%, 11.5%);
-  --bg-elevated: hsl(215, 18%, 15%);
-  --bg-tail: hsl(217, 25%, 7.6%);
-  --border-subtle: hsla(206, 36%, 80%, 0.1);
-  --border-strong: hsla(200, 56%, 76%, 0.24);
-  --text-primary: hsl(210, 25%, 94%);
-  --text-secondary: hsl(212, 16%, 74%);
-  --text-muted: hsl(214, 14%, 52%);
-  --accent-cyan: hsl(198, 88%, 60%);
-  --accent-cyan-soft: hsla(198, 88%, 60%, 0.12);
-  --accent-amber: hsl(36, 92%, 56%);
-  --accent-amber-soft: hsla(36, 92%, 56%, 0.13);
-  --accent-emerald: hsl(160, 72%, 46%);
-  --accent-emerald-soft: hsla(160, 72%, 46%, 0.13);
-  --accent-coral: hsl(10, 82%, 62%);
-  --accent-coral-soft: hsla(10, 82%, 62%, 0.13);
-  --accent-slate: hsl(215, 18%, 56%);
+  --bg-canvas: #080b11;
+  --bg-stage: radial-gradient(ellipse at 50% 42%, #0e1522 0%, #070a10 78%);
+  --bg-surface: #0f141e;
+  --bg-surface-warm: #141b28;
+  --bg-elevated: #1a2334;
+  --bg-tail: #0b0f17;
+  --border-subtle: rgba(148, 163, 184, 0.13);
+  --border-strong: rgba(148, 163, 184, 0.28);
+  --text-primary: #eef2f8;
+  --text-secondary: #a8b6cb;
+  --text-muted: #76869e;
+  --accent-cyan: #4e8ef7;
+  --accent-cyan-soft: rgba(78, 142, 247, 0.14);
+  --accent-amber: #d6953a;
+  --accent-amber-soft: rgba(214, 149, 58, 0.14);
+  --accent-emerald: #28a87d;
+  --accent-emerald-soft: rgba(40, 168, 125, 0.14);
+  --accent-coral: #dc5555;
+  --accent-coral-soft: rgba(220, 85, 85, 0.14);
+  --accent-slate: #64748b;
   --font-sans: 'Plus Jakarta Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
   --font-serif: 'Newsreader', Georgia, serif;
   --font-mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace;
@@ -409,11 +409,11 @@ code, pre, .mono-stat {
    ========================================================================== */
 .karen-stage {
   position: relative;
-  flex: 1 1 56%;
-  min-height: 250px;
+  flex: 1 1 58%;
+  min-height: 270px;
   background: var(--bg-stage);
   display: grid;
-  grid-template-columns: 174px minmax(0, 1fr) 244px;
+  grid-template-columns: 158px minmax(0, 1fr) 338px;
   overflow: hidden;
   transition: flex-basis 0.22s ease;
 }
@@ -440,12 +440,40 @@ code, pre, .mono-stat {
 
 /* Peripheral Telemetry Wings Framing the Canvas */
 .hud-wing {
-  padding: 0.78rem 0.8rem;
+  padding: 0.68rem 0.72rem;
   display: flex;
   flex-direction: column;
-  gap: 0.72rem;
+  gap: 0.56rem;
   overflow-y: auto;
   z-index: 4;
+  scrollbar-width: thin;
+  scrollbar-color: color-mix(in srgb, var(--border-strong) 85%, transparent) transparent;
+}
+
+.hud-wing::-webkit-scrollbar,
+.poi-diff-pre::-webkit-scrollbar,
+.tenant-dashboard-body::-webkit-scrollbar {
+  width: 5px;
+  height: 5px;
+}
+
+.hud-wing::-webkit-scrollbar-track,
+.poi-diff-pre::-webkit-scrollbar-track,
+.tenant-dashboard-body::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.hud-wing::-webkit-scrollbar-thumb,
+.poi-diff-pre::-webkit-scrollbar-thumb,
+.tenant-dashboard-body::-webkit-scrollbar-thumb {
+  background: color-mix(in srgb, var(--border-strong) 85%, transparent);
+  border-radius: 999px;
+}
+
+.hud-wing::-webkit-scrollbar-thumb:hover,
+.poi-diff-pre::-webkit-scrollbar-thumb:hover,
+.tenant-dashboard-body::-webkit-scrollbar-thumb:hover {
+  background: color-mix(in srgb, var(--accent-cyan) 48%, var(--border-strong));
 }
 
 .hud-wing-left { border-right: 1px solid var(--border-subtle); }
@@ -569,6 +597,362 @@ code, pre, .mono-stat {
   display: block;
   width: 100%;
   height: 100%;
+}
+
+/* Three.js Studio-PBR 3-Mode Viewport & Floating Enterprise HUD Controls */
+.bridge-3d-viewport {
+  position: absolute;
+  inset: 0;
+  z-index: 2;
+  overflow: hidden;
+}
+
+.bridge-3d-webgl-canvas {
+  display: block;
+  width: 100%;
+  height: 100%;
+}
+
+.viz3d-label-layer {
+  position: absolute;
+  inset: 0;
+  z-index: 6;
+  pointer-events: none;
+  overflow: hidden;
+}
+
+.viz3d-label {
+  position: absolute;
+  transform: translate(-50%, -50%);
+  padding: 2px 7px;
+  border-radius: 4px;
+  border: 1px solid var(--border-strong);
+  background: color-mix(in srgb, var(--bg-surface) 84%, transparent);
+  backdrop-filter: blur(8px);
+  -webkit-backdrop-filter: blur(8px);
+  font-family: var(--font-mono);
+  font-size: 0.69rem;
+  color: var(--text-primary);
+  white-space: nowrap;
+  pointer-events: none;
+}
+
+.viz3d-label.lbl-planet {
+  border-color: color-mix(in srgb, var(--accent-cyan) 62%, transparent);
+  color: var(--accent-cyan);
+  font-weight: 600;
+}
+
+.viz3d-label.lbl-focus {
+  border-color: color-mix(in srgb, var(--accent-emerald) 75%, transparent);
+  color: var(--text-primary);
+  font-weight: 700;
+}
+
+.viz3d-top-left {
+  position: absolute;
+  top: 9px;
+  left: 10px;
+  z-index: 14;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.viz3d-mode-tabs {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px;
+  border-radius: 6px;
+  border: 1px solid var(--border-subtle);
+  background: color-mix(in srgb, var(--bg-surface) 86%, transparent);
+  backdrop-filter: blur(10px);
+}
+
+.viz3d-tab {
+  border: none;
+  background: transparent;
+  color: var(--text-secondary);
+  font-family: var(--font-mono);
+  font-size: 0.68rem;
+  font-weight: 600;
+  padding: 3px 8px;
+  border-radius: 4px;
+  cursor: pointer;
+  transition: background-color 0.14s ease, color 0.14s ease;
+}
+
+.viz3d-tab:hover { color: var(--text-primary); }
+.viz3d-tab.is-active {
+  background: var(--accent-cyan);
+  color: #080c14;
+}
+
+.viz3d-pill-btn {
+  padding: 4px 8px;
+  border-radius: 5px;
+  border: 1px solid var(--border-strong);
+  background: color-mix(in srgb, var(--bg-surface) 88%, transparent);
+  color: var(--text-primary);
+  font-size: 0.67rem;
+  cursor: pointer;
+}
+.viz3d-pill-btn:hover { border-color: var(--accent-cyan); }
+
+.viz3d-geo-bar {
+  position: absolute;
+  top: 9px;
+  right: 10px;
+  z-index: 14;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 8px;
+  border-radius: 6px;
+  border: 1px solid var(--border-subtle);
+  background: color-mix(in srgb, var(--bg-surface) 86%, transparent);
+  backdrop-filter: blur(10px);
+  font-size: 0.67rem;
+}
+
+.viz3d-geo-bar input[type="range"] {
+  width: 64px;
+  accent-color: var(--accent-cyan);
+  cursor: pointer;
+}
+
+.viz3d-hydro-ok { color: var(--accent-emerald); font-weight: 600; }
+.viz3d-hydro-warn { color: var(--accent-amber); font-weight: 600; }
+.viz3d-hydro-err { color: var(--accent-coral); font-weight: 600; }
+
+.viz3d-geo-btn {
+  padding: 2px 6px;
+  border-radius: 4px;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-canvas);
+  font-family: var(--font-mono);
+  font-size: 0.65rem;
+  cursor: pointer;
+}
+.viz3d-geo-btn.is-ok { color: var(--accent-emerald); }
+.viz3d-geo-btn.is-warn { color: var(--accent-amber); }
+.viz3d-geo-btn.is-err { color: var(--accent-coral); }
+.viz3d-geo-btn.is-pri { color: var(--accent-cyan); }
+.viz3d-geo-btn:hover { border-color: currentColor; }
+
+.viz3d-nav-bar {
+  position: absolute;
+  bottom: 9px;
+  left: 10px;
+  z-index: 14;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px 7px;
+  border-radius: 6px;
+  border: 1px solid var(--border-subtle);
+  background: color-mix(in srgb, var(--bg-surface) 86%, transparent);
+  backdrop-filter: blur(10px);
+  font-size: 0.67rem;
+}
+
+.viz3d-nav-btn {
+  border: none;
+  background: transparent;
+  color: var(--text-secondary);
+  font-family: var(--font-mono);
+  font-size: 0.67rem;
+  padding: 2px 6px;
+  border-radius: 4px;
+  cursor: pointer;
+}
+.viz3d-nav-btn:hover { background: var(--bg-elevated); color: var(--text-primary); }
+.viz3d-nav-hint { color: var(--text-muted); padding-left: 4px; font-size: 0.64rem; }
+
+.viz3d-fps-pill {
+  position: absolute;
+  bottom: 9px;
+  right: 10px;
+  z-index: 14;
+  padding: 3px 8px;
+  border-radius: 6px;
+  border: 1px solid var(--border-subtle);
+  background: color-mix(in srgb, var(--bg-surface) 84%, transparent);
+  color: var(--text-muted);
+  font-size: 0.66rem;
+  pointer-events: none;
+}
+
+/* Docked Right Visualization Details Panel (Non-Grid High-Res Telemetry) */
+.hud-tok-val { color: var(--accent-cyan); font-weight: 600; }
+.viz-focus-details {
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+  padding-bottom: 0.55rem;
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+.viz-det-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 0.4rem;
+}
+
+.viz-det-eyebrow {
+  font-family: var(--font-mono);
+  font-size: 0.63rem;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--accent-cyan);
+  font-weight: 600;
+}
+
+.viz-det-title {
+  margin: 0.1rem 0 0;
+  font-size: 0.88rem;
+  font-weight: 600;
+  color: var(--text-primary);
+  line-height: 1.25;
+}
+
+.viz-det-head-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.25rem;
+  flex-shrink: 0;
+}
+
+.viz-kpi-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 0.36rem;
+}
+
+.viz-kpi-grid.cols-2 {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+
+.viz-kpi-card {
+  padding: 0.36rem 0.46rem;
+  border-radius: 6px;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-canvas);
+  font-family: var(--font-mono);
+}
+
+.viz-kpi-k { font-size: 0.6rem; color: var(--text-muted); letter-spacing: 0.05em; }
+.viz-kpi-v { font-size: 0.76rem; font-weight: 700; color: var(--text-primary); margin-top: 2px; }
+.viz-kpi-sub { font-size: 0.62rem; color: var(--text-secondary); margin-top: 1px; }
+.viz-c-ok { color: var(--accent-emerald); }
+.viz-c-pri { color: var(--accent-cyan); }
+.viz-c-warn { color: var(--accent-amber); }
+.viz-c-err { color: var(--accent-coral); }
+
+.viz-det-actions {
+  display: flex;
+  gap: 0.35rem;
+}
+
+.viz-det-actions button {
+  flex: 1;
+}
+
+.viz-det-box {
+  padding: 0.44rem 0.52rem;
+  border-radius: 6px;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-canvas);
+  display: flex;
+  flex-direction: column;
+  gap: 0.28rem;
+}
+
+.viz-det-box-title {
+  font-family: var(--font-mono);
+  font-size: 0.61rem;
+  letter-spacing: 0.06em;
+  color: var(--text-muted);
+  font-weight: 600;
+}
+
+.viz-session-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 0.4rem;
+  padding: 0.2rem 0.36rem;
+  border-radius: 4px;
+  background: var(--bg-surface);
+  font-family: var(--font-mono);
+  font-size: 0.66rem;
+}
+
+.viz-tool-row {
+  display: grid;
+  grid-template-columns: 82px 1fr 30px;
+  align-items: center;
+  gap: 0.4rem;
+  font-family: var(--font-mono);
+  font-size: 0.65rem;
+}
+
+.viz-tool-track {
+  height: 4px;
+  border-radius: 999px;
+  background: var(--bg-elevated);
+  overflow: hidden;
+}
+
+.viz-tool-fill {
+  height: 100%;
+  background: var(--accent-amber);
+  border-radius: 999px;
+}
+
+.poi-tool-list {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  margin-top: 4px;
+}
+
+.poi-tool-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 2px 6px;
+  border-radius: 4px;
+  background: var(--bg-canvas);
+  border: 1px solid var(--border-subtle);
+  font-family: var(--font-mono);
+  font-size: 0.64rem;
+}
+
+.poi-diff-pre {
+  margin: 4px 0 0;
+  padding: 4px 6px;
+  border-radius: 4px;
+  background: var(--bg-canvas);
+  border: 1px solid var(--border-subtle);
+  color: var(--accent-emerald);
+  font-family: var(--font-mono);
+  font-size: 0.63rem;
+  overflow-x: auto;
+  white-space: pre-wrap;
+}
+
+.stream-row {
+  cursor: pointer;
+}
+
+.stream-row.is-focused {
+  box-shadow: inset 3px 0 0 var(--accent-cyan);
+  background: color-mix(in srgb, var(--accent-cyan) 10%, var(--bg-surface));
 }
 
 /* Zero-CLS Non-Blocking History Hydration Progress Ribbon & Optical Status Pill */
@@ -1269,6 +1653,7 @@ code, pre, .mono-stat {
   align-items: center;
   gap: 0.8rem;
   padding: 0.46rem 1rem 0.46rem 1.05rem;
+  cursor: pointer;
   transition:
     background-color 220ms cubic-bezier(0.22, 1, 0.36, 1),
     padding-left 220ms cubic-bezier(0.22, 1, 0.36, 1);

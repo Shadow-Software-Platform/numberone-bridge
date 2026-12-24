@@ -31,21 +31,28 @@ import {
   StreamAgentMeta,
   StreamEnrichmentMeta,
   StreamEventCategory,
+  StreamEventTelemetryDetail,
   StreamMetrics,
+  StreamSessionSummary,
   StreamTaskMeta,
   TenantRecord,
-  TenantRole
+  TenantRole,
+  TopToolCount
 } from '../core/types.js';
 import { canReadGroup, canReadRepo, canReadTenant, evaluateRepoAuthority, RbacReadState } from '../domain/rbac.js';
 
-const MAX_RECENT_EVENTS_PER_REPO = 80;
+const MAX_RECENT_EVENTS_PER_REPO = 250;
+const MAX_SNAPSHOT_RECENT_EVENTS = 60;
 const MAX_AGENTS_PER_REPO = 100;
 const MAX_TASK_STREAMS_PER_REPO = 150;
+const MAX_SESSIONS_PER_REPO_TRACKED = 64;
+const MAX_SESSIONS_PER_REPO_VIEW = 30;
+const MAX_LATENCY_SAMPLES_PER_REPO = 200;
 const MAX_INGESTED_IDS_SNAPSHOT = 50_000;
 const MAX_PENDING_CHAIN_LINKS = 50_000;
-export const PROJECTION_SCHEMA_VERSION = 2;
-const BUCKET_WINDOW_MS = 10_000; // 10s buckets for responsive realtime growth sparklines
-const BUCKET_COUNT = 24; // 4-minute rolling sparkline window
+export const PROJECTION_SCHEMA_VERSION = 3;
+const BUCKET_WINDOW_MS = 4_000; // 4s high-resolution buckets for responsive telemetry sparklines
+const BUCKET_COUNT = 60; // 4-minute rolling high-res window (60 x 4s)
 const SLIDING_SAMPLE_MAX_AGE_MS = 5 * 60_000; // 5 minutes for 1m/5m velocity
 
 function isTerminalAgentStatus(status: string): boolean {
@@ -79,6 +86,34 @@ function trimBoundedMap<T extends { status: string; updatedAt: string }>(
 interface SlidingSample {
   tsMs: number;
   bytes: number;
+  tokens: number;
+}
+
+interface HighResBucketData {
+  events: number;
+  bytes: number;
+  tokens: number;
+  latencySumMs: number;
+  latencyCount: number;
+  toolCalls: number;
+  errors: number;
+}
+
+interface InternalSessionRecord {
+  sessionId: string;
+  eventCount: number;
+  totalBytes: number;
+  inputTokens: number;
+  outputTokens: number;
+  cacheReadTokens: number;
+  toolCallsCount: number;
+  errorsCount: number;
+  lastModel?: string;
+  lastHarness: string;
+  lastEventType: NumberOneEventType;
+  lastSummary: string;
+  firstActivityAt: string;
+  lastActivityAt: string;
 }
 
 export interface SourceChainLink {
@@ -102,13 +137,60 @@ interface InternalRepoTracking {
   sessionIds: Set<string>;
   openIssueIds: Set<string>;
   samples: SlidingSample[];
-  bucketMap: Map<number, { events: number; bytes: number }>;
+  bucketMap: Map<number, HighResBucketData>;
+  latencySamplesMs: number[];
+  toolCounts: Map<string, number>;
+  sessions: Map<string, InternalSessionRecord>;
   verifiedContiguousSeq: number;
   verifiedTipHash: string;
   pendingChainBySeq: Map<number, SourceChainLink>;
   hasHashMismatch: boolean;
   hasSeqConflict: boolean;
   pendingOverflow: boolean;
+}
+
+function computeQuantileSorted(sorted: number[], p: number): number | null {
+  if (sorted.length === 0) return null;
+  const idx = Math.min(sorted.length - 1, Math.max(0, Math.floor((sorted.length - 1) * p)));
+  return Math.round(sorted[idx]!);
+}
+
+function extractEventLatencyMs(view: IngestedStreamEventView): number | null {
+  const candidates = [
+    view.durationMs,
+    view.promptTrace?.latencyMs,
+    view.telemetry?.latencyMs,
+    view.telemetry?.ingestLatencyMs
+  ];
+  for (const c of candidates) {
+    if (typeof c === 'number' && Number.isFinite(c) && c >= 0) {
+      return Math.round(c);
+    }
+  }
+  return null;
+}
+
+function isErrorStreamEvent(view: IngestedStreamEventView): boolean {
+  return (
+    view.type === 'exec.failed' ||
+    view.type === 'exec.crashed' ||
+    view.type === 'attempt.failed' ||
+    !view.chainVerified
+  );
+}
+
+function computeStreamHealthScore(m: StreamMetrics, p95LatencyMs: number | null): number {
+  let score = 100;
+  if (m.chainIntegrity === 'hash_mismatch') score -= 45;
+  else if (m.chainIntegrity === 'gap_detected') score -= 22;
+  score -= Math.min(25, m.crashesCount * 8);
+  score -= Math.min(15, m.openIssuesCount * 3);
+  if (p95LatencyMs !== null) {
+    if (p95LatencyMs > 1500) score -= 20;
+    else if (p95LatencyMs > 500) score -= 10;
+    else if (p95LatencyMs > 250) score -= 4;
+  }
+  return Math.max(0, Math.min(100, Math.round(score)));
 }
 
 function createEmptyCategoryCounts(): Record<StreamEventCategory, number> {
@@ -165,6 +247,21 @@ export function createEmptyStreamMetrics(): StreamMetrics {
       security: null,
       bridge: null
     },
+    totalInputTokens: 0,
+    totalOutputTokens: 0,
+    totalCacheReadTokens: 0,
+    totalTokens: 0,
+    tokensPerMinute: 0,
+    toolCallsCount: 0,
+    topTools: [],
+    linesAdded: 0,
+    linesRemoved: 0,
+    avgLatencyMs: null,
+    p50LatencyMs: null,
+    p95LatencyMs: null,
+    maxLatencyMs: null,
+    healthScore: 100,
+    sessions: [],
     firstActivityAt: null,
     lastActivityAt: null,
     activityStatus: 'dormant'
@@ -183,7 +280,7 @@ function computeActivityStatus(lastActivityAt: string | null, nowMs: number): Ac
 }
 
 function buildGrowthSeries(
-  bucketMap: Map<number, { events: number; bytes: number }>,
+  bucketMap: Map<number, HighResBucketData>,
   nowMs: number
 ): GrowthBucket[] {
   const currentBucket = Math.floor(nowMs / BUCKET_WINDOW_MS) * BUCKET_WINDOW_MS;
@@ -197,7 +294,11 @@ function buildGrowthSeries(
       bucketStartMs: bMs,
       bucketIso: new Date(bMs).toISOString(),
       events: hit?.events ?? 0,
-      bytes: hit?.bytes ?? 0
+      bytes: hit?.bytes ?? 0,
+      tokens: hit?.tokens ?? 0,
+      avgLatencyMs: hit && hit.latencyCount > 0 ? Math.round(hit.latencySumMs / hit.latencyCount) : 0,
+      toolCalls: hit?.toolCalls ?? 0,
+      errors: hit?.errors ?? 0
     });
   }
 
@@ -207,13 +308,28 @@ function buildGrowthSeries(
 function mergeGrowthSeries(streams: RepoStreamSummaryView[], nowMs: number): GrowthBucket[] {
   const currentBucket = Math.floor(nowMs / BUCKET_WINDOW_MS) * BUCKET_WINDOW_MS;
   const startBucket = currentBucket - (BUCKET_COUNT - 1) * BUCKET_WINDOW_MS;
-  const merged = new Map<number, { events: number; bytes: number }>();
+  const merged = new Map<number, HighResBucketData>();
 
   for (const s of streams) {
     for (const b of s.metrics.growthSeries) {
-      const existing = merged.get(b.bucketStartMs) ?? { events: 0, bytes: 0 };
+      const existing = merged.get(b.bucketStartMs) ?? {
+        events: 0,
+        bytes: 0,
+        tokens: 0,
+        latencySumMs: 0,
+        latencyCount: 0,
+        toolCalls: 0,
+        errors: 0
+      };
       existing.events += b.events;
       existing.bytes += b.bytes;
+      existing.tokens += b.tokens ?? 0;
+      if (b.avgLatencyMs && b.avgLatencyMs > 0) {
+        existing.latencySumMs += b.avgLatencyMs * Math.max(1, b.events);
+        existing.latencyCount += Math.max(1, b.events);
+      }
+      existing.toolCalls += b.toolCalls ?? 0;
+      existing.errors += b.errors ?? 0;
       merged.set(b.bucketStartMs, existing);
     }
   }
@@ -226,7 +342,11 @@ function mergeGrowthSeries(streams: RepoStreamSummaryView[], nowMs: number): Gro
       bucketStartMs: bMs,
       bucketIso: new Date(bMs).toISOString(),
       events: hit?.events ?? 0,
-      bytes: hit?.bytes ?? 0
+      bytes: hit?.bytes ?? 0,
+      tokens: hit?.tokens ?? 0,
+      avgLatencyMs: hit && hit.latencyCount > 0 ? Math.round(hit.latencySumMs / hit.latencyCount) : 0,
+      toolCalls: hit?.toolCalls ?? 0,
+      errors: hit?.errors ?? 0
     });
   }
   return out;
@@ -235,6 +355,7 @@ function mergeGrowthSeries(streams: RepoStreamSummaryView[], nowMs: number): Gro
 function computeRollup(streams: RepoStreamSummaryView[], nowMs: number): RollupMetrics {
   const categoryTotals = createEmptyCategoryCounts();
   const harnessCounts = new Map<string, number>();
+  const toolCounts = new Map<string, number>();
 
   let hotStreamCount = 0;
   let activeStreamCount = 0;
@@ -251,6 +372,16 @@ function computeRollup(streams: RepoStreamSummaryView[], nowMs: number): RollupM
   let activeTasksCount = 0;
   let totalTasksCount = 0;
   let subprocessesCount = 0;
+  let totalInputTokens = 0;
+  let totalOutputTokens = 0;
+  let totalCacheReadTokens = 0;
+  let totalTokens = 0;
+  let tokensPerMinute = 0;
+  let toolCallsCount = 0;
+  let linesAdded = 0;
+  let linesRemoved = 0;
+  const avgLatencies: number[] = [];
+  const p95Latencies: number[] = [];
   let lastActivityAt: string | null = null;
 
   for (const s of streams) {
@@ -272,6 +403,20 @@ function computeRollup(streams: RepoStreamSummaryView[], nowMs: number): RollupM
     activeTasksCount += m.activeTasksCount ?? 0;
     totalTasksCount += m.totalTasksCount ?? 0;
     subprocessesCount += m.subprocessesCount ?? 0;
+    totalInputTokens += m.totalInputTokens ?? 0;
+    totalOutputTokens += m.totalOutputTokens ?? 0;
+    totalCacheReadTokens += m.totalCacheReadTokens ?? 0;
+    totalTokens += m.totalTokens ?? 0;
+    tokensPerMinute += m.tokensPerMinute ?? 0;
+    toolCallsCount += m.toolCallsCount ?? 0;
+    linesAdded += m.linesAdded ?? 0;
+    linesRemoved += m.linesRemoved ?? 0;
+    if (typeof m.avgLatencyMs === 'number' && Number.isFinite(m.avgLatencyMs)) {
+      avgLatencies.push(m.avgLatencyMs);
+    }
+    if (typeof m.p95LatencyMs === 'number' && Number.isFinite(m.p95LatencyMs)) {
+      p95Latencies.push(m.p95LatencyMs);
+    }
 
     for (const cat of STREAM_EVENT_CATEGORIES) {
       categoryTotals[cat] += m.eventCountsByCategory[cat] ?? 0;
@@ -279,6 +424,10 @@ function computeRollup(streams: RepoStreamSummaryView[], nowMs: number): RollupM
 
     for (const [h, info] of Object.entries(m.harnesses)) {
       harnessCounts.set(h, (harnessCounts.get(h) ?? 0) + info.count);
+    }
+
+    for (const tc of m.topTools ?? []) {
+      toolCounts.set(tc.name, (toolCounts.get(tc.name) ?? 0) + tc.count);
     }
 
     if (m.lastActivityAt && (!lastActivityAt || m.lastActivityAt > lastActivityAt)) {
@@ -290,6 +439,18 @@ function computeRollup(streams: RepoStreamSummaryView[], nowMs: number): RollupM
     .sort((a, b) => b[1] - a[1])
     .slice(0, 8)
     .map(([harness, count]) => ({ harness, count }));
+
+  const topTools: TopToolCount[] = Array.from(toolCounts.entries())
+    .sort((a, b) => b[1] - a[1])
+    .slice(0, 10)
+    .map(([name, count]) => ({ name, count }));
+
+  const avgLatencyMs =
+    avgLatencies.length > 0
+      ? Math.round(avgLatencies.reduce((acc, v) => acc + v, 0) / avgLatencies.length)
+      : null;
+  p95Latencies.sort((a, b) => a - b);
+  const p95LatencyMs = computeQuantileSorted(p95Latencies, 0.95);
 
   return {
     streamCount: streams.length,
@@ -308,6 +469,17 @@ function computeRollup(streams: RepoStreamSummaryView[], nowMs: number): RollupM
     activeTasksCount,
     totalTasksCount,
     subprocessesCount,
+    totalInputTokens,
+    totalOutputTokens,
+    totalCacheReadTokens,
+    totalTokens,
+    tokensPerMinute: Math.round(tokensPerMinute),
+    toolCallsCount,
+    topTools,
+    linesAdded,
+    linesRemoved,
+    avgLatencyMs,
+    p95LatencyMs,
     topHarnesses,
     categoryTotals,
     growthSeries: mergeGrowthSeries(streams, nowMs),
@@ -452,17 +624,49 @@ export class BridgeProjection implements RbacReadState {
       }
       for (const ev of repo.recentEvents) {
         tracking.sessionIds.add(ev.sessionId);
+        const evTokens = ev.telemetry?.totalTokens ?? ((ev.telemetry?.inputTokens ?? 0) + (ev.telemetry?.outputTokens ?? 0));
+        const evLat = extractEventLatencyMs(ev);
+        if (evLat !== null) {
+          tracking.latencySamplesMs.push(evLat);
+          if (tracking.latencySamplesMs.length > MAX_LATENCY_SAMPLES_PER_REPO) {
+            tracking.latencySamplesMs.shift();
+          }
+        }
+        for (const tc of ev.telemetry?.toolCalls ?? []) {
+          tracking.toolCounts.set(tc.name, (tracking.toolCounts.get(tc.name) ?? 0) + 1);
+        }
+        this.recordSessionEvent(tracking, ev, evTokens);
         const tsMs = Date.parse(ev.ingestedAt);
         if (Number.isFinite(tsMs)) {
-          tracking.samples.push({ tsMs, bytes: ev.totalBytes });
+          tracking.samples.push({ tsMs, bytes: ev.totalBytes, tokens: evTokens });
           const bMs = Math.floor(tsMs / BUCKET_WINDOW_MS) * BUCKET_WINDOW_MS;
-          const b = tracking.bucketMap.get(bMs) ?? { events: 0, bytes: 0 };
+          const b = tracking.bucketMap.get(bMs) ?? {
+            events: 0,
+            bytes: 0,
+            tokens: 0,
+            latencySumMs: 0,
+            latencyCount: 0,
+            toolCalls: 0,
+            errors: 0
+          };
           b.events += 1;
           b.bytes += ev.totalBytes;
+          b.tokens += evTokens;
+          if (evLat !== null) {
+            b.latencySumMs += evLat;
+            b.latencyCount += 1;
+          }
+          b.toolCalls += ev.telemetry?.toolCallCount ?? ev.telemetry?.toolCalls?.length ?? 0;
+          if (isErrorStreamEvent(ev)) b.errors += 1;
           tracking.bucketMap.set(bMs, b);
         }
       }
       tracking.samples.sort((a, b) => a.tsMs - b.tsMs);
+      for (const tt of repo.metrics.topTools ?? []) {
+        if (!tracking.toolCounts.has(tt.name)) {
+          tracking.toolCounts.set(tt.name, tt.count);
+        }
+      }
     }
   }
 
@@ -1120,17 +1324,65 @@ export class BridgeProjection implements RbacReadState {
       m.lastActivityAt = event.timestamp;
     }
 
+    // High-resolution token, tool-call, code churn, latency & per-session telemetry aggregation
+    const tel = view.telemetry;
+    const evInTok = tel?.inputTokens ?? 0;
+    const evOutTok = tel?.outputTokens ?? 0;
+    const evCacheTok = tel?.cacheReadTokens ?? 0;
+    const evTotTok = tel?.totalTokens ?? (evInTok + evOutTok);
+    const evToolCallCount = tel?.toolCallCount ?? tel?.toolCalls?.length ?? 0;
+    const evLinesAdded = tel?.linesAdded ?? tel?.insertions ?? 0;
+    const evLinesRemoved = tel?.linesRemoved ?? tel?.deletions ?? 0;
+    const evLatMs = extractEventLatencyMs(view);
+    const evIsError = isErrorStreamEvent(view);
+
+    m.totalInputTokens = (m.totalInputTokens ?? 0) + evInTok;
+    m.totalOutputTokens = (m.totalOutputTokens ?? 0) + evOutTok;
+    m.totalCacheReadTokens = (m.totalCacheReadTokens ?? 0) + evCacheTok;
+    m.totalTokens = (m.totalTokens ?? 0) + evTotTok;
+    m.toolCallsCount = (m.toolCallsCount ?? 0) + evToolCallCount;
+    m.linesAdded = (m.linesAdded ?? 0) + evLinesAdded;
+    m.linesRemoved = (m.linesRemoved ?? 0) + evLinesRemoved;
+
+    if (tel?.toolCalls && tel.toolCalls.length > 0) {
+      for (const tc of tel.toolCalls) {
+        tracking.toolCounts.set(tc.name, (tracking.toolCounts.get(tc.name) ?? 0) + 1);
+      }
+    }
+    if (evLatMs !== null) {
+      tracking.latencySamplesMs.push(evLatMs);
+      if (tracking.latencySamplesMs.length > MAX_LATENCY_SAMPLES_PER_REPO) {
+        tracking.latencySamplesMs.shift();
+      }
+    }
+    this.recordSessionEvent(tracking, view, evTotTok);
+
     const tsMs = Date.parse(event.timestamp);
     if (Number.isFinite(tsMs)) {
       const prevSample = tracking.samples[tracking.samples.length - 1];
-      tracking.samples.push({ tsMs, bytes: totalBytes });
+      tracking.samples.push({ tsMs, bytes: totalBytes, tokens: evTotTok });
       if (prevSample && tsMs < prevSample.tsMs) {
         tracking.samples.sort((a, b) => a.tsMs - b.tsMs);
       }
       const bMs = Math.floor(tsMs / BUCKET_WINDOW_MS) * BUCKET_WINDOW_MS;
-      const b = tracking.bucketMap.get(bMs) ?? { events: 0, bytes: 0 };
+      const b = tracking.bucketMap.get(bMs) ?? {
+        events: 0,
+        bytes: 0,
+        tokens: 0,
+        latencySumMs: 0,
+        latencyCount: 0,
+        toolCalls: 0,
+        errors: 0
+      };
       b.events += 1;
       b.bytes += totalBytes;
+      b.tokens += evTotTok;
+      if (evLatMs !== null) {
+        b.latencySumMs += evLatMs;
+        b.latencyCount += 1;
+      }
+      b.toolCalls += evToolCallCount;
+      if (evIsError) b.errors += 1;
       tracking.bucketMap.set(bMs, b);
 
       // Trim expired buckets (> 10 minutes old relative to latest activity) to bound memory
@@ -1245,6 +1497,12 @@ export class BridgeProjection implements RbacReadState {
       typeof p.durationMs === 'number' && Number.isFinite(p.durationMs)
         ? Math.max(0, Math.round(p.durationMs))
         : taskStream?.durationMs;
+    const officerRole = typeof p.officerRole === 'string' && p.officerRole ? p.officerRole : undefined;
+    const kpiScore = typeof p.kpiScore === 'number' && Number.isFinite(p.kpiScore) ? p.kpiScore : undefined;
+    const telemetry =
+      p.telemetry && typeof p.telemetry === 'object' && !Array.isArray(p.telemetry)
+        ? (p.telemetry as StreamEventTelemetryDetail)
+        : undefined;
 
     return {
       bridgeSeq: event.globalSeq,
@@ -1282,7 +1540,10 @@ export class BridgeProjection implements RbacReadState {
       ...(command ? { command } : {}),
       ...(pid !== undefined ? { pid } : {}),
       ...(exitCode !== undefined ? { exitCode } : {}),
-      ...(durationMs !== undefined ? { durationMs } : {})
+      ...(durationMs !== undefined ? { durationMs } : {}),
+      ...(officerRole ? { officerRole } : {}),
+      ...(kpiScore !== undefined ? { kpiScore } : {}),
+      ...(telemetry ? { telemetry } : {})
     };
   }
 
@@ -1464,6 +1725,7 @@ export class BridgeProjection implements RbacReadState {
     let eventsLast1m = 0;
     let eventsLast5m = 0;
     let bytesLast1m = 0;
+    let tokensLast1m = 0;
 
     if (tracking) {
       const cutoff5m = nowMs - 5 * 60_000;
@@ -1477,10 +1739,43 @@ export class BridgeProjection implements RbacReadState {
           if (sample.tsMs >= cutoff1m) {
             eventsLast1m++;
             bytesLast1m += sample.bytes;
+            tokensLast1m += sample.tokens;
           }
         }
       }
     }
+
+    const latSamples = tracking?.latencySamplesMs ?? [];
+    let avgLatencyMs: number | null = null;
+    let p50LatencyMs: number | null = null;
+    let p95LatencyMs: number | null = null;
+    let maxLatencyMs: number | null = null;
+    if (latSamples.length > 0) {
+      const sorted = [...latSamples].sort((a, b) => a - b);
+      avgLatencyMs = Math.round(sorted.reduce((acc, v) => acc + v, 0) / sorted.length);
+      p50LatencyMs = computeQuantileSorted(sorted, 0.5);
+      p95LatencyMs = computeQuantileSorted(sorted, 0.95);
+      maxLatencyMs = Math.round(sorted[sorted.length - 1]!);
+    }
+
+    const topTools: TopToolCount[] = tracking
+      ? Array.from(tracking.toolCounts.entries())
+          .sort((a, b) => b[1] - a[1])
+          .slice(0, 12)
+          .map(([name, count]) => ({ name, count }))
+      : (m.topTools ?? []);
+
+    const sessions: StreamSessionSummary[] = tracking
+      ? Array.from(tracking.sessions.values())
+          .sort((a, b) => b.lastActivityAt.localeCompare(a.lastActivityAt))
+          .slice(0, MAX_SESSIONS_PER_REPO_VIEW)
+          .map((s) => ({
+            ...s,
+            status: computeActivityStatus(s.lastActivityAt, nowMs)
+          }))
+      : [];
+
+    const healthScore = computeStreamHealthScore(m, p95LatencyMs);
 
     return {
       ...m,
@@ -1489,6 +1784,21 @@ export class BridgeProjection implements RbacReadState {
       bytesLast1m,
       eventsPerMinute: eventsLast1m,
       bytesPerMinute: bytesLast1m,
+      tokensPerMinute: tokensLast1m,
+      totalInputTokens: m.totalInputTokens ?? 0,
+      totalOutputTokens: m.totalOutputTokens ?? 0,
+      totalCacheReadTokens: m.totalCacheReadTokens ?? 0,
+      totalTokens: m.totalTokens ?? 0,
+      toolCallsCount: m.toolCallsCount ?? 0,
+      topTools,
+      linesAdded: m.linesAdded ?? 0,
+      linesRemoved: m.linesRemoved ?? 0,
+      avgLatencyMs,
+      p50LatencyMs,
+      p95LatencyMs,
+      maxLatencyMs,
+      healthScore,
+      sessions,
       growthSeries: tracking ? buildGrowthSeries(tracking.bucketMap, nowMs) : [],
       eventCountsByCategory: { ...m.eventCountsByCategory },
       eventCountsByType: { ...m.eventCountsByType },
@@ -1557,8 +1867,8 @@ export class BridgeProjection implements RbacReadState {
       ...(repo.mergedIntoRepoId ? { mergedIntoRepoId: repo.mergedIntoRepoId } : {}),
       members: { ...repo.members },
       effectiveAuthority: authority,
-      metrics: this.computeLiveMetrics(repoId, nowMs),
-      recentEvents: compact ? [] : repo.recentEvents.slice(-25),
+      metrics: compact ? { ...this.computeLiveMetrics(repoId, nowMs), sessions: [] } : this.computeLiveMetrics(repoId, nowMs),
+      recentEvents: compact ? [] : repo.recentEvents.slice(-MAX_SNAPSHOT_RECENT_EVENTS),
       agents,
       taskStreams
     };
@@ -1952,6 +2262,63 @@ export class BridgeProjection implements RbacReadState {
     };
   }
 
+  private recordSessionEvent(
+    tracking: InternalRepoTracking,
+    view: IngestedStreamEventView,
+    evTokens: number
+  ): void {
+    const sid = view.sessionId || 'default';
+    const existing = tracking.sessions.get(sid);
+    const tel = view.telemetry;
+    const isErr = isErrorStreamEvent(view);
+    const toolCount = tel?.toolCallCount ?? tel?.toolCalls?.length ?? 0;
+    const model = tel?.model ?? view.promptTrace?.model;
+    if (existing) {
+      existing.eventCount += 1;
+      existing.totalBytes += view.totalBytes;
+      existing.inputTokens += tel?.inputTokens ?? 0;
+      existing.outputTokens += tel?.outputTokens ?? 0;
+      existing.cacheReadTokens += tel?.cacheReadTokens ?? 0;
+      existing.toolCallsCount += toolCount;
+      if (isErr) existing.errorsCount += 1;
+      if (model) existing.lastModel = model;
+      existing.lastHarness = view.harness;
+      existing.lastEventType = view.type;
+      existing.lastSummary = view.summary.slice(0, 180);
+      if (view.ingestedAt < existing.firstActivityAt) existing.firstActivityAt = view.ingestedAt;
+      if (view.ingestedAt > existing.lastActivityAt) existing.lastActivityAt = view.ingestedAt;
+      void evTokens;
+      return;
+    }
+
+    tracking.sessions.set(sid, {
+      sessionId: sid,
+      eventCount: 1,
+      totalBytes: view.totalBytes,
+      inputTokens: tel?.inputTokens ?? 0,
+      outputTokens: tel?.outputTokens ?? 0,
+      cacheReadTokens: tel?.cacheReadTokens ?? 0,
+      toolCallsCount: toolCount,
+      errorsCount: isErr ? 1 : 0,
+      ...(model ? { lastModel: model } : {}),
+      lastHarness: view.harness,
+      lastEventType: view.type,
+      lastSummary: view.summary.slice(0, 180),
+      firstActivityAt: view.ingestedAt,
+      lastActivityAt: view.ingestedAt
+    });
+
+    if (tracking.sessions.size > MAX_SESSIONS_PER_REPO_TRACKED) {
+      const oldest = Array.from(tracking.sessions.values()).sort((a, b) =>
+        a.lastActivityAt.localeCompare(b.lastActivityAt)
+      );
+      const dropCount = tracking.sessions.size - MAX_SESSIONS_PER_REPO_TRACKED;
+      for (let i = 0; i < dropCount; i++) {
+        tracking.sessions.delete(oldest[i]!.sessionId);
+      }
+    }
+  }
+
   private getOrCreateTracking(repoId: string): InternalRepoTracking {
     let tracking = this.repoTracking.get(repoId);
     if (!tracking) {
@@ -1961,6 +2328,9 @@ export class BridgeProjection implements RbacReadState {
         openIssueIds: new Set<string>(),
         samples: [],
         bucketMap: new Map(),
+        latencySamplesMs: [],
+        toolCounts: new Map(),
+        sessions: new Map(),
         verifiedContiguousSeq: 0,
         verifiedTipHash: GENESIS_HASH,
         pendingChainBySeq: new Map(),
