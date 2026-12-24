@@ -775,8 +775,12 @@ export class BridgeRenderer {
       const totCache = t.totalCacheReadTokens || 0;
       const cachePct = totIn > 0 ? Math.round((totCache / totIn) * 100) : 0;
       const waterPct = stageState.waterPct ?? 70;
+      const hydroLevel = stageState.hydrologyLevel || 'GREEN';
+      const hydroDrivers = Array.isArray(stageState.hydrologyDrivers) ? stageState.hydrologyDrivers : ['nominal'];
+      const fleetQuake = stageState.quakeActive || null;
+      const fleetTsunami = stageState.tsunamiActive || null;
       const p95 = t.p95LatencyMs ?? t.avgLatencyMs ?? 0;
-      const sig = `fleet:${modeLabel}:${t.tenantCount}:${t.groupCount}:${t.streamCount}:${waterPct}:${p95}:${totIn}:${totOut}:${t.linesAdded || 0}:${t.linesRemoved || 0}:${t.activeAgentsCount || 0}:${t.toolCallsCount || 0}`;
+      const sig = `fleet:${modeLabel}:${t.tenantCount}:${t.groupCount}:${t.streamCount}:${waterPct}:${hydroLevel}:${fleetQuake?.reason || ''}:${fleetTsunami?.reason || ''}:${p95}:${totIn}:${totOut}:${t.linesAdded || 0}:${t.linesRemoved || 0}:${t.activeAgentsCount || 0}:${t.toolCallsCount || 0}`;
       if (sig === this.lastFocusDetailsSig) return;
       this.lastFocusDetailsSig = sig;
 
@@ -793,9 +797,9 @@ export class BridgeRenderer {
         </div>
         <div class="viz-kpi-grid cols-2">
           <div class="viz-kpi-card">
-            <div class="viz-kpi-k">WATER / LAND</div>
+            <div class="viz-kpi-k">WATER / LAND (${escapeHtml(hydroLevel)})</div>
             <div class="viz-kpi-v ${waterCls}">${waterPct}% / ${100 - waterPct}%</div>
-            <div class="viz-kpi-sub">${tm?.serverActiveClients || 1} client · ${Number(tm?.serverEventLoopLagMs || 0).toFixed(1)}ms lag</div>
+            <div class="viz-kpi-sub">${escapeHtml(hydroDrivers.slice(0, 2).join(' · '))}</div>
           </div>
           <div class="viz-kpi-card">
             <div class="viz-kpi-k">FLEET p95 LAT</div>
@@ -813,6 +817,18 @@ export class BridgeRenderer {
             <div class="viz-kpi-sub">${formatBytes(t.totalBytes || 0)} total</div>
           </div>
         </div>
+        ${fleetQuake || fleetTsunami ? `
+          <div class="viz-geo-strip mono-stat">
+            <div class="viz-geo-cell${fleetQuake ? ' is-quake' : ''}">
+              <span class="viz-kpi-k">SEISMIC (LIVE)</span>
+              <span class="${fleetQuake ? 'viz-c-err' : 'viz-c-ok'}">${fleetQuake ? `QUAKE · ${escapeHtml(fleetQuake.reason)} @ ${escapeHtml(fleetQuake.streamName)}` : 'QUIET'}</span>
+            </div>
+            <div class="viz-geo-cell${fleetTsunami ? ' is-tsunami' : ''}">
+              <span class="viz-kpi-k">SURGE (LIVE)</span>
+              <span class="${fleetTsunami ? 'viz-c-pri' : 'viz-c-ok'}">${fleetTsunami ? `TSUNAMI · ${escapeHtml(fleetTsunami.reason)} @ ${escapeHtml(fleetTsunami.streamName)}` : 'NOMINAL'}</span>
+            </div>
+          </div>
+        ` : ''}
         ${topTools.length > 0 ? `
           <div class="viz-det-box">
             <div class="viz-det-box-title">FLEET TOP TOOLS</div>
@@ -854,7 +870,9 @@ export class BridgeRenderer {
     const topTools = (m.topTools?.length ? m.topTools : dm.topTools || []).slice(0, 5);
     const maxTool = Math.max(1, ...topTools.map((x) => x.count || 0));
 
-    const sig = `focus:${snap.repoId}:${modeLabel}:${m.totalEvents}:${p50}:${p95}:${inTok}:${outTok}:${addL}:${delL}:${agentsCount}:${consumersCount}:${sessions.length}:${topTools.length}`;
+    const quakeHere = stageState.quakeActive?.streamId === snap.repoId ? stageState.quakeActive : null;
+    const tsunamiHere = stageState.tsunamiActive?.streamId === snap.repoId ? stageState.tsunamiActive : null;
+    const sig = `focus:${snap.repoId}:${modeLabel}:${m.totalEvents}:${p50}:${p95}:${inTok}:${outTok}:${addL}:${delL}:${agentsCount}:${consumersCount}:${sessions.length}:${topTools.length}:${stageState.waterPct}:${quakeHere?.reason || ''}:${tsunamiHere?.reason || ''}`;
     if (sig === this.lastFocusDetailsSig) return;
     this.lastFocusDetailsSig = sig;
 
@@ -901,9 +919,15 @@ export class BridgeRenderer {
         </div>
       </div>
 
-      <div class="viz-det-actions mono-stat">
-        <button type="button" id="viz-det-quake-btn" class="viz3d-geo-btn is-err">Sim Quake Here</button>
-        <button type="button" id="viz-det-tsunami-btn" class="viz3d-geo-btn is-pri">Sim Tsunami Here</button>
+      <div class="viz-geo-strip mono-stat">
+        <div class="viz-geo-cell${quakeHere ? ' is-quake' : ''}">
+          <span class="viz-kpi-k">SEISMIC (LIVE)</span>
+          <span class="${quakeHere ? 'viz-c-err' : 'viz-c-ok'}">${quakeHere ? `QUAKE · ${escapeHtml(quakeHere.reason)}` : 'QUIET · 0 faults'}</span>
+        </div>
+        <div class="viz-geo-cell${tsunamiHere ? ' is-tsunami' : ''}">
+          <span class="viz-kpi-k">SURGE (LIVE)</span>
+          <span class="${tsunamiHere ? 'viz-c-pri' : 'viz-c-ok'}">${tsunamiHere ? `TSUNAMI · ${escapeHtml(tsunamiHere.reason)}` : 'NOMINAL · steady'}</span>
+        </div>
       </div>
 
       ${sessions.length > 0 ? `
@@ -934,8 +958,6 @@ export class BridgeRenderer {
 
     $('viz-det-inspect-btn')?.addEventListener('click', () => this.actions.onInspectStream?.(snap.repoId));
     $('viz-det-unfocus-btn')?.addEventListener('click', () => this.actions.onClearFocus?.());
-    $('viz-det-quake-btn')?.addEventListener('click', () => this.actions.onSimQuake?.(snap.repoId));
-    $('viz-det-tsunami-btn')?.addEventListener('click', () => this.actions.onSimTsunami?.(snap.repoId));
   }
 
   renderPointOfInterestCallout(view, store) {

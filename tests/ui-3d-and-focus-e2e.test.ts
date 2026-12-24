@@ -172,6 +172,20 @@ describe('Production Three.js 3-Mode Bridge UI, Click-to-Focus & Non-Grid Teleme
       }
       expect(rowCount).toBeGreaterThanOrEqual(6);
 
+      // Verify ZERO manual user geophysical configuration controls exist in DOM (strictly event-driven)
+      const manualControlsCount = await evalJs<number>(`
+        [
+          'viz3d-stress-slider',
+          'viz3d-btn-green',
+          'viz3d-btn-drought',
+          'viz3d-btn-quake',
+          'viz3d-btn-tsunami',
+          'viz-det-quake-btn',
+          'viz-det-tsunami-btn'
+        ].filter((id) => Boolean(document.getElementById(id))).length
+      `);
+      expect(manualControlsCount).toBe(0);
+
       // Verify initial Fleet Telemetry Details panel renders non-grid metrics & 70% green water ratio
       const fleetText = await evalJs<string>('document.getElementById("viz-focus-details")?.textContent || ""');
       expect(fleetText).toContain('WATER / LAND');
@@ -210,8 +224,71 @@ describe('Production Three.js 3-Mode Bridge UI, Click-to-Focus & Non-Grid Teleme
       expect(focusCheck.clearBtnVisible).toBe(true);
       expect(focusCheck.detailsText).toContain('p50 / p95');
       expect(focusCheck.detailsText).toContain('AGENTS / SAT');
-      expect(focusCheck.detailsText).toContain('Sim Quake Here');
-      expect(focusCheck.detailsText).toContain('Sim Tsunami Here');
+      expect(focusCheck.detailsText).toContain('SEISMIC (LIVE)');
+      expect(focusCheck.detailsText).toContain('SURGE (LIVE)');
+      expect(focusCheck.detailsText).not.toContain('Sim Quake Here');
+      expect(focusCheck.detailsText).not.toContain('Sim Tsunami Here');
+
+      // Emit a REAL exec.crashed + high-latency event via HTTP API -> verifies live SSE automatically triggers Earthquake + Drought water recession
+      const crashRes = await fetch(`${url}/api/v1/repos/${encodeURIComponent(firstRepoId)}/streams/events`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: 'Bearer admin-tok'
+        },
+        body: JSON.stringify({
+          type: 'exec.crashed',
+          harness: 'antigravity',
+          summary: 'Fatal SIGSEGV in test runner',
+          payload: { exitCode: 139, latencyMs: 2400 }
+        })
+      });
+      expect(crashRes.status).toBe(202);
+
+      // Emit a REAL release.published event via HTTP API -> verifies live SSE automatically triggers Tsunami wave
+      const waveRes = await fetch(`${url}/api/v1/repos/${encodeURIComponent(firstRepoId)}/streams/events`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: 'Bearer admin-tok'
+        },
+        body: JSON.stringify({
+          type: 'release.published',
+          harness: 'github',
+          summary: 'Published release v1.4.0 across fleet',
+          payload: { version: '1.4.0' }
+        })
+      });
+      expect(waveRes.status).toBe(202);
+
+      let geoCheck: {
+        waterPct: number;
+        quakeType: string | null;
+        tsunamiType: string | null;
+        detailsText: string;
+      } = { waterPct: 70, quakeType: null, tsunamiType: null, detailsText: '' };
+      const geoDeadline = Date.now() + 5_000;
+      while (Date.now() < geoDeadline) {
+        geoCheck = await evalJs<typeof geoCheck>(`(() => {
+          const st = window.__BRIDGE_3D__?.getState();
+          return {
+            waterPct: st?.waterPct ?? 70,
+            quakeType: st?.quakeActive?.eventType || null,
+            tsunamiType: st?.tsunamiActive?.eventType || null,
+            detailsText: document.getElementById('viz-focus-details')?.textContent || ''
+          };
+        })()`);
+        if (geoCheck.quakeType === 'exec.crashed' && geoCheck.tsunamiType === 'release.published' && geoCheck.waterPct < 70) {
+          break;
+        }
+        await new Promise((r) => setTimeout(r, 80));
+      }
+
+      expect(geoCheck.quakeType).toBe('exec.crashed');
+      expect(geoCheck.tsunamiType).toBe('release.published');
+      expect(geoCheck.waterPct).toBeLessThan(70);
+      expect(geoCheck.detailsText).toContain('QUAKE · exec.crashed');
+      expect(geoCheck.detailsText).toContain('TSUNAMI · release.published');
 
       // Clicking "Inspect" inside Visualization Details still opens the full Inspector Drawer cleanly
       await evalJs('document.getElementById("viz-det-inspect-btn")?.click()');

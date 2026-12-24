@@ -450,14 +450,11 @@
           <button type="button" id="viz3d-clear-focus-btn" class="viz3d-pill-btn mono-stat" hidden title="Return to 3D Overview [Esc]">Reset Focus [Esc]</button>
         </div>
 
-        <!-- Top-Right Biosphere Geophysical Hydrology & Incident Controls -->
-        <div class="viz3d-geo-bar mono-stat" id="viz3d-biosphere-controls">
-          <span id="viz3d-hydro-readout" class="viz3d-hydro-ok">WATER 70%</span>
-          <input id="viz3d-stress-slider" type="range" min="0" max="100" value="0" aria-label="Simulate system resource stress (Drought)" title="Simulate system load drought (drains ocean from 70% water)" />
-          <button type="button" id="viz3d-btn-green" class="viz3d-geo-btn is-ok" title="Restore live 70% green hydrology">Green</button>
-          <button type="button" id="viz3d-btn-drought" class="viz3d-geo-btn is-warn" title="Simulate low-resource drought">Drought</button>
-          <button type="button" id="viz3d-btn-quake" class="viz3d-geo-btn is-err" title="Simulate crash / fracture earthquake">Quake</button>
-          <button type="button" id="viz3d-btn-tsunami" class="viz3d-geo-btn is-pri" title="Simulate ingestion flood tsunami">Tsunami</button>
+        <!-- Top-Right Live Event-Driven Biosphere Geophysical Telemetry (Read-Only) -->
+        <div class="viz3d-geo-bar mono-stat" id="viz3d-biosphere-controls" role="status" aria-live="polite" title="Live event-driven geophysical telemetry: Water drops on system strain, Earthquakes respond to crashes/failures/fractures, Tsunamis respond to ingestion surges/bulk waves">
+          <span id="viz3d-hydro-readout" class="viz3d-hydro-ok">WATER 70% · GREEN</span>
+          <span id="viz3d-quake-badge" class="viz3d-event-pill is-err" hidden></span>
+          <span id="viz3d-tsunami-badge" class="viz3d-event-pill is-pri" hidden></span>
         </div>
 
         <!-- 2D Legend (visible only in 2D optical fallback mode) -->
