@@ -141,4 +141,104 @@ describe('Pure Event-Driven Geophysical Telemetry (Drought, Earthquake, Tsunami)
     const release = classifyTsunamiSurge({ type: 'release.published', totalBytes: 900 }, [now], now);
     expect(release?.reason).toBe('release.published');
   });
+
+  it('includes live SSE stream.growth events immediately under +5s server-ahead clock skew and keeps focused POI unlocked', async () => {
+    const storeUrl = pathToFileURL(path.resolve(process.cwd(), 'ui/js/stream-store.js')).href;
+    const { BridgeStreamStore } = (await import(storeUrl)) as {
+      BridgeStreamStore: new (onFlush: () => void) => {
+        applySnapshot: (snap: Record<string, unknown>, kind: string) => void;
+        applyStreamGrowth: (payload: Record<string, unknown>) => boolean;
+        setFocusedRepo: (repoId: string | null) => void;
+        lockedPoint: unknown;
+        getCachedView: (nowMs: number) => {
+          totals: { totalEvents: number };
+          visibleStreams: Array<{ repoId: string; windowEvents: Array<{ summary: string }> }>;
+        };
+        getAlignedTelemetryBars: (stream: unknown, nowMs: number) => Array<{ sizeBytes: number }>;
+      };
+    };
+
+    const nowMs = Date.now();
+    const store = new BridgeStreamStore(() => {});
+    store.applySnapshot(
+      {
+        bridgeSeq: 10,
+        tenants: [{ tenantId: 'ten_1', slug: 't1', name: 'Tenant 1', status: 'active', ownerId: 'u1', members: {} }],
+        groups: [{ groupId: 'grp_1', tenantId: 'ten_1', slug: 'g1', name: 'Group 1', status: 'active', members: {} }],
+        aggregated: {
+          buckets: [
+            {
+              streams: [
+                {
+                  repoId: 'rep_1',
+                  tenantId: 'ten_1',
+                  tenantName: 'Tenant 1',
+                  groupId: 'grp_1',
+                  groupName: 'Group 1',
+                  ownerId: 'u1',
+                  ownerDisplayName: 'User',
+                  slug: 'stream-1',
+                  name: 'stream-1',
+                  status: 'active',
+                  metrics: { totalEvents: 1, totalBytes: 100, lastActivityAt: new Date(nowMs - 10_000).toISOString() },
+                  recentEvents: [
+                    {
+                      bridgeSeq: 10,
+                      sourceSeq: 1,
+                      sourceEventId: 'ev_old',
+                      type: 'fs.modified',
+                      category: 'filesystem',
+                      summary: 'Old event before focus',
+                      totalBytes: 100,
+                      ingestedAt: new Date(nowMs - 10_000).toISOString()
+                    }
+                  ],
+                  agents: [],
+                  taskStreams: []
+                }
+              ]
+            }
+          ]
+        }
+      },
+      'snapshot'
+    );
+
+    // Focus stream -> must NOT freeze lockedPoint on stale event
+    store.setFocusedRepo('rep_1');
+    expect(store.lockedPoint).toBeNull();
+
+    // Remote server clock is +5,000 ms ahead of local browser Date.now()
+    const skewedFutureIso = new Date(nowMs + 5_000).toISOString();
+    const applied = store.applyStreamGrowth({
+      bridgeSeq: 11,
+      bridgeEventId: 'be_11',
+      timestamp: skewedFutureIso,
+      repoId: 'rep_1',
+      repoName: 'stream-1',
+      tenantId: 'ten_1',
+      tenantName: 'Tenant 1',
+      groupId: 'grp_1',
+      groupName: 'Group 1',
+      streamEvent: {
+        bridgeSeq: 11,
+        sourceSeq: 2,
+        sourceEventId: 'ev_live_skew',
+        type: 'chat.turn',
+        category: 'chat',
+        summary: 'Fresh live event from clock-ahead server',
+        totalBytes: 512,
+        ingestedAt: skewedFutureIso
+      },
+      metrics: { totalEvents: 2, totalBytes: 612, lastActivityAt: skewedFutureIso }
+    });
+    expect(applied).toBe(true);
+
+    const view = store.getCachedView(nowMs);
+    expect(view.totals.totalEvents).toBe(2);
+    const s = view.visibleStreams[0]!;
+    expect(s.windowEvents.map((e) => e.summary)).toContain('Fresh live event from clock-ahead server');
+    const bars = store.getAlignedTelemetryBars(s, nowMs);
+    expect(bars[bars.length - 1]!.sizeBytes).toBeGreaterThanOrEqual(512);
+  });
 });

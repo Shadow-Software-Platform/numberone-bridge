@@ -62,20 +62,22 @@ export function computeLiveDroughtStress({
   const dropStress = droppedFrames > 0 ? Math.min(0.45, droppedFrames / 20) : 0;
   if (dropStress > 0.02) drivers.push(`${Math.round(droppedFrames)} drop`);
 
-  const latStress = p95LatencyMs > 650 ? (p95LatencyMs - 650) / 1500 : 0;
+  const latStress = p95LatencyMs > 650 && p95LatencyMs <= 30_000 ? (p95LatencyMs - 650) / 1500 : 0;
   if (latStress > 0.02) drivers.push(`p95 ${Math.round(p95LatencyMs)}ms`);
 
   let degradedStreams = 0;
   for (const s of visibleStreams) {
-    const dm = s?.raw?.displayMetrics || s?.displayMetrics || s?.windowMetrics || {};
+    const wm = s?.raw?.windowMetrics || s?.windowMetrics || null;
+    const dm = s?.raw?.displayMetrics || s?.displayMetrics || wm || {};
     const chain = dm.chainIntegrity || s?.chainIntegrity || 'verified';
+    const windowCrashes = Number(wm ? wm.crashesCount || 0 : dm.crashesCount || 0);
+    const hasWindowEvents = wm ? Number(wm.totalEvents || 0) > 0 : true;
     const health = typeof dm.healthScore === 'number' ? dm.healthScore : 100;
-    const crashes = Number(dm.crashesCount || 0);
     if (
       chain === 'gap_detected' ||
       chain === 'hash_mismatch' ||
-      crashes > 0 ||
-      health < 75
+      windowCrashes > 0 ||
+      (hasWindowEvents && health < 75)
     ) {
       degradedStreams += 1;
     }

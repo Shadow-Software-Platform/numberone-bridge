@@ -156,16 +156,20 @@ function computeQuantileSorted(sorted: number[], p: number): number | null {
 }
 
 function extractEventLatencyMs(view: IngestedStreamEventView): number | null {
-  const candidates = [
+  const explicitCandidates = [
     view.durationMs,
     view.promptTrace?.latencyMs,
-    view.telemetry?.latencyMs,
-    view.telemetry?.ingestLatencyMs
+    view.telemetry?.latencyMs
   ];
-  for (const c of candidates) {
+  for (const c of explicitCandidates) {
     if (typeof c === 'number' && Number.isFinite(c) && c >= 0) {
       return Math.round(c);
     }
+  }
+  // Only count ingestLatencyMs when <= 15s (live streaming latency, not offline backfill sync age)
+  const ingestLat = view.telemetry?.ingestLatencyMs;
+  if (typeof ingestLat === 'number' && Number.isFinite(ingestLat) && ingestLat >= 0 && ingestLat <= 15_000) {
+    return Math.round(ingestLat);
   }
   return null;
 }
@@ -1813,7 +1817,7 @@ export class BridgeProjection implements RbacReadState {
     actor: AuthenticatedPrincipal,
     repoId: string,
     nowMs = Date.now(),
-    viewOptions?: { compact?: boolean }
+    viewOptions?: { compact?: boolean; maxRecentEvents?: number }
   ): RepoStreamSummaryView | null {
     const repo = this.repos[repoId];
     if (!repo) return null;
@@ -1823,6 +1827,34 @@ export class BridgeProjection implements RbacReadState {
     const tenant = this.tenants[repo.tenantId];
     const group = this.groups[repo.groupId];
     const compact = Boolean(viewOptions?.compact);
+    const maxRecent = Math.max(
+      1,
+      Math.min(MAX_SNAPSHOT_RECENT_EVENTS, viewOptions?.maxRecentEvents ?? MAX_SNAPSHOT_RECENT_EVENTS)
+    );
+    const recentSlice = compact
+      ? []
+      : maxRecent < MAX_SNAPSHOT_RECENT_EVENTS
+        ? repo.recentEvents.slice(-maxRecent).map((ev) => {
+            if (!ev.telemetry) return ev;
+            const t = ev.telemetry;
+            if (
+              (!t.diffPreview || t.diffPreview.length <= 240) &&
+              (!t.stdoutExcerpt || t.stdoutExcerpt.length <= 240) &&
+              (!t.stderrExcerpt || t.stderrExcerpt.length <= 240)
+            ) {
+              return ev;
+            }
+            return {
+              ...ev,
+              telemetry: {
+                ...t,
+                ...(t.diffPreview && t.diffPreview.length > 240 ? { diffPreview: t.diffPreview.slice(0, 240) } : {}),
+                ...(t.stdoutExcerpt && t.stdoutExcerpt.length > 240 ? { stdoutExcerpt: t.stdoutExcerpt.slice(0, 240) } : {}),
+                ...(t.stderrExcerpt && t.stderrExcerpt.length > 240 ? { stderrExcerpt: t.stderrExcerpt.slice(0, 240) } : {})
+              }
+            };
+          })
+        : repo.recentEvents.slice(-MAX_SNAPSHOT_RECENT_EVENTS);
 
     const agents = compact
       ? []
@@ -1868,7 +1900,7 @@ export class BridgeProjection implements RbacReadState {
       members: { ...repo.members },
       effectiveAuthority: authority,
       metrics: compact ? { ...this.computeLiveMetrics(repoId, nowMs), sessions: [] } : this.computeLiveMetrics(repoId, nowMs),
-      recentEvents: compact ? [] : repo.recentEvents.slice(-MAX_SNAPSHOT_RECENT_EVENTS),
+      recentEvents: recentSlice,
       agents,
       taskStreams
     };
@@ -1903,6 +1935,7 @@ export class BridgeProjection implements RbacReadState {
       search?: string;
       includeArchived?: boolean;
       compact?: boolean;
+      maxRecentEventsPerRepo?: number;
       nowMs?: number;
     }
   ): AggregatedView {
@@ -1923,7 +1956,10 @@ export class BridgeProjection implements RbacReadState {
       if (!includeArchived && isArchivedSystemGroup(this.groups[repo.groupId])) continue;
 
       const view = this.buildRepoStreamView(actor, repo.repoId, nowMs, {
-        compact: options.compact
+        compact: options.compact,
+        ...(options.maxRecentEventsPerRepo !== undefined
+          ? { maxRecentEvents: options.maxRecentEventsPerRepo }
+          : {})
       });
       if (!view) continue;
 

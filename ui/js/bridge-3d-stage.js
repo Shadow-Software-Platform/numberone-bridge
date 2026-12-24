@@ -149,9 +149,9 @@ const BAKE_FS = `
     float bWarp = (noise3(dir * 9.5 + uSeed) - 0.5) * 0.032;
     float bestD = -999.0;
     float secondD = -999.0;
-    for (int j = 0; j < 96; j++) {
+    for (int j = 0; j < 192; j++) {
       if (j >= uCountryCount) break;
-      float u = (float(j) + 0.5) / 128.0;
+      float u = (float(j) + 0.5) / 256.0;
       vec4 c0 = texture2D(uCountryTex, vec2(u, 0.25));
       vec4 c1 = texture2D(uCountryTex, vec2(u, 0.75));
       float sameCont = abs(c1.x - float(bestContIdx)) < 0.2 ? 0.14 : -0.25;
@@ -227,10 +227,13 @@ export class Bridge3DStage {
 
     this.planetSystems = [];
     this.countryMetaByStreamId = new Map();
+    this.planetArrivalPulses = [];
     this.neuralNodePosByStreamId = new Map();
+    this.neuralOrbByStreamId = new Map();
     this.neuralOrbMeshes = [];
     this.neuralPackets = [];
     this.deckPosByStreamId = new Map();
+    this.deckTowerByStreamId = new Map();
     this.deckMonolithMeshes = [];
     this.deckArcPackets = [];
     this._disposables = [];
@@ -244,6 +247,8 @@ export class Bridge3DStage {
     this.tsunamiActive = null; // { streamId, streamName, tenantId, eventType, reason, summary, intensity, epicenter, startTime, duration }
     this.geoHydrated = false;
     this.lastGeoBridgeSeq = 0;
+    this.lastLiveEventSeq = 0;
+    this.liveEventPulseCount = 0;
     this.lastChainByStream = new Map();
     this.recentArrivalsByStream = new Map();
     this.fpsText = 'THREE · -- fps';
@@ -452,9 +457,11 @@ export class Bridge3DStage {
     this.deckSceneGroup.visible = false;
     this.scene.add(this.planetSceneGroup, this.neuralSceneGroup, this.deckSceneGroup);
 
-    // Reusable solar array texture & sculpted architectural humanoid geometry
+    // Reusable solar array texture, sculpted humanoid geometry, & live arrival pulse ring
     this._solarTex = this._createSolarPanelTexture();
     this._personGeo = this._buildSculptedAgentGeometry();
+    this._pulseRingGeo = new THREE.RingGeometry(0.18, 0.30, 32);
+    this._pulseRingGeo.rotateX(-Math.PI / 2);
 
     this.syncTheme();
     this._bindPointerPicking();
@@ -579,17 +586,17 @@ export class Bridge3DStage {
     });
     this._disposables.push(rt);
 
-    const cData = new Float32Array(128 * 2 * 4);
-    for (let j = 0; j < allCountries.length && j < 96; j++) {
+    const cData = new Float32Array(256 * 2 * 4);
+    for (let j = 0; j < allCountries.length && j < 192; j++) {
       const c = allCountries[j];
       const row0 = j * 4;
       cData[row0] = c.dir.x;
       cData[row0 + 1] = c.dir.y;
       cData[row0 + 2] = c.dir.z;
       cData[row0 + 3] = c.weight;
-      cData[(128 + j) * 4] = c.contIdx;
+      cData[(256 + j) * 4] = c.contIdx;
     }
-    const cTex = new THREE.DataTexture(cData, 128, 2, THREE.RGBAFormat, THREE.FloatType);
+    const cTex = new THREE.DataTexture(cData, 256, 2, THREE.RGBAFormat, THREE.FloatType);
     cTex.minFilter = THREE.NearestFilter;
     cTex.magFilter = THREE.NearestFilter;
     cTex.needsUpdate = true;
@@ -612,7 +619,7 @@ export class Bridge3DStage {
           uContCount: { value: continents.length },
           uContData: { value: contVecs },
           uContBiome: { value: contBiomes },
-          uCountryCount: { value: Math.min(96, allCountries.length) },
+          uCountryCount: { value: Math.min(192, allCountries.length) },
           uCountryTex: { value: cTex },
           uMinElev: { value: minElev },
           uElevSpan: { value: elevSpan }
@@ -651,10 +658,20 @@ export class Bridge3DStage {
     this._disposables = [];
     this.planetSystems = [];
     this.countryMetaByStreamId.clear();
+    for (const p of this.planetArrivalPulses) {
+      try {
+        p.mat?.dispose?.();
+      } catch {
+        // ignore
+      }
+    }
+    this.planetArrivalPulses = [];
     this.neuralNodePosByStreamId.clear();
+    this.neuralOrbByStreamId.clear();
     this.neuralOrbMeshes = [];
     this.neuralPackets = [];
     this.deckPosByStreamId.clear();
+    this.deckTowerByStreamId.clear();
     this.deckMonolithMeshes = [];
     this.deckArcPackets = [];
   }
@@ -733,14 +750,17 @@ export class Bridge3DStage {
     const dataset = this._collectDataset(nowMs);
     this._latestDataset = dataset;
 
-    // Rebuild 3D topology first when WebGL is active so country epicenters exist for new streams
+    // Rebuild 3D geometry only when structural membership changes (tenants/groups/streams)
+    // Live event arrivals update meshes, heights, labels, and arrival pulses in-place at 60fps
     if (this.webglReady) {
       const sig = dataset.tenants
-        .map((t) => `${t.id}:${t.streams.map((s) => `${s.id}:${s.groupId}:${s.status}:${s.activeAgents}`).join(',')}`)
+        .map((t) => `${t.id}:${t.streams.map((s) => `${s.id}:${s.groupId}`).join(',')}`)
         .join('|');
       if (sig !== this.topologySig) {
         this.topologySig = sig;
         this._rebuildAllScenes(dataset, transportMetrics);
+      } else {
+        this._syncLiveVisuals(dataset);
       }
 
       // Sync camera flight when store.focusedRepoId changes (e.g., from bottom grid click!)
@@ -752,8 +772,92 @@ export class Bridge3DStage {
       }
     }
 
-    // Pure live event-driven geophysics (Drought, Earthquake, Tsunami) — runs in both 3D and 2D fallback modes
+    // Pure live event-driven geophysics (Drought, Earthquake, Tsunami) & live arrival pulses
     this._evaluateLiveGeophysics(dataset, transportMetrics, nowMs);
+  }
+
+  _syncLiveVisuals(dataset) {
+    if (!this.webglReady || !dataset) return;
+    const entryById = new Map(dataset.allStreams.map((s) => [s.id, s]));
+
+    // 1. Refresh Biosphere country metadata live (labels, status, active agents, epm)
+    for (const ps of this.planetSystems) {
+      for (const c of ps.allCountries) {
+        const fresh = entryById.get(c.stream.id);
+        if (fresh) c.stream = fresh;
+      }
+    }
+
+    // 2. Refresh Neural Mesh orb target scales & status colors smoothly
+    for (const [streamId, rec] of this.neuralOrbByStreamId.entries()) {
+      const s = entryById.get(streamId);
+      if (!s) continue;
+      rec.targetScale = s.status === 'hot' ? 1.06 : s.status === 'active' ? 0.74 : 0.48;
+      rec.baseEmissive = s.status === 'hot' ? 0.16 : s.status === 'active' ? 0.06 : 0.02;
+      const hex = s.status === 'hot' ? 0x26a67b : s.status === 'active' ? 0x4b87d6 : s.status === 'idle' ? 0xc88d3c : 0x3b485b;
+      rec.mat.color.setHex(hex);
+      rec.mat.emissive.setHex(hex);
+    }
+
+    // 3. Refresh Spatial Decks tower target heights & illuminated status crowns smoothly
+    for (const [streamId, rec] of this.deckTowerByStreamId.entries()) {
+      const s = entryById.get(streamId);
+      if (!s) continue;
+      rec.targetH = Math.min(8.8, 1.15 + Math.log10(1 + s.events) * 1.42 + s.epm * 0.13);
+      rec.baseEmissive = s.status === 'hot' ? 0.44 : s.status === 'active' ? 0.24 : 0.06;
+      const hex = s.status === 'hot' ? 0x26a67b : s.status === 'active' ? 0x4b87d6 : s.status === 'idle' ? 0xc88d3c : 0x46556b;
+      rec.capMat.color.setHex(hex);
+      rec.capMat.emissive.setHex(hex);
+      if (this.deckPosByStreamId.has(streamId)) {
+        this.deckPosByStreamId.get(streamId).set(rec.wx, 0.72 + rec.targetH + 0.24, rec.wz);
+      }
+    }
+  }
+
+  _triggerArrivalPulse(stream, ev, seq) {
+    this.liveEventPulseCount += 1;
+    if (seq > this.lastLiveEventSeq) this.lastLiveEventSeq = seq;
+    if (!this.webglReady) return;
+    const { THREE } = this.T;
+
+    // Pulse Neural Mesh orb
+    const orbRec = this.neuralOrbByStreamId.get(stream.id);
+    if (orbRec) orbRec.pulseAmp = 1.0;
+
+    // Pulse Spatial Deck tower crown
+    const deckRec = this.deckTowerByStreamId.get(stream.id);
+    if (deckRec) deckRec.pulseAmp = 1.0;
+
+    // Spawn expanding surface beacon ring on Biosphere Planet
+    const meta = this.countryMetaByStreamId.get(stream.id);
+    if (meta && meta.planetRoot && this._pulseRingGeo) {
+      if (this.planetArrivalPulses.length >= 24) {
+        const oldest = this.planetArrivalPulses.shift();
+        oldest.mesh.parent?.remove(oldest.mesh);
+        oldest.mat.dispose();
+      }
+      const isFault = ev?.type === 'exec.crashed' || ev?.type === 'exec.failed' || ev?.type === 'attempt.failed';
+      const isChat = ev?.category === 'chat' || ev?.category === 'memory';
+      const hex = isFault ? 0xe05555 : isChat ? 0x5ea2ff : 0x38ba8b;
+      const mat = new THREE.MeshBasicMaterial({
+        color: hex,
+        side: THREE.DoubleSide,
+        transparent: true,
+        opacity: 0.92,
+        depthWrite: false
+      });
+      const mesh = new THREE.Mesh(this._pulseRingGeo, mat);
+      const upVec = new THREE.Vector3(0, 1, 0);
+      mesh.position.copy(meta.dir).multiplyScalar((meta.surfaceR || meta.baseRadius * 1.02) + 0.08);
+      mesh.quaternion.setFromUnitVectors(upVec, meta.dir);
+      meta.planetRoot.add(mesh);
+      this.planetArrivalPulses.push({
+        mesh,
+        mat,
+        startTime: performance.now() / 1000,
+        duration: 1.7
+      });
+    }
   }
 
   _evaluateLiveGeophysics(dataset, transportMetrics, nowMs) {
@@ -818,11 +922,13 @@ export class Bridge3DStage {
       freshEvents.sort((a, b) => a.seq - b.seq);
       this.lastGeoBridgeSeq = maxSeqSeen;
 
-      for (const { stream, ev } of freshEvents) {
+      for (const { stream, ev, seq } of freshEvents) {
         const arr = this.recentArrivalsByStream.get(stream.id) || [];
         arr.push(nowMs);
         while (arr.length > 0 && nowMs - arr[0] > 6_000) arr.shift();
         this.recentArrivalsByStream.set(stream.id, arr);
+
+        this._triggerArrivalPulse(stream, ev, seq);
 
         const seismic = classifySeismicEvent(ev);
         if (seismic) {
@@ -1635,6 +1741,14 @@ export class Bridge3DStage {
       orb.userData = { kind: 'neural-stream', streamId: s.id };
       this.neuralSceneGroup.add(orb);
       this.neuralOrbMeshes.push(orb);
+      this.neuralOrbByStreamId.set(s.id, {
+        orb,
+        mat,
+        currentScale: r,
+        targetScale: r,
+        baseEmissive: s.status === 'hot' ? 0.14 : 0.03,
+        pulseAmp: 0
+      });
 
       const mid = pos.clone().lerp(hub, 0.5).addScaledVector(pos.clone().normalize(), 1.4);
       const c = new THREE.QuadraticBezierCurve3(pos, mid, hub);
@@ -1792,42 +1906,63 @@ export class Bridge3DStage {
       this.deckSceneGroup.add(bayEdge);
 
       const bayStreams = [...grp.streams].sort((a, b) => b.epm - a.epm || b.events - a.events);
-      const sCols = Math.max(2, Math.min(4, Math.ceil(Math.sqrt(bayStreams.length))));
-      bayStreams.slice(0, 16).forEach((s, idx) => {
+      const visibleBayStreams = bayStreams.slice(0, 64);
+      const sCols = Math.max(2, Math.min(8, Math.ceil(Math.sqrt(visibleBayStreams.length))));
+      const sRows = Math.max(1, Math.ceil(visibleBayStreams.length / sCols));
+      const stepX = Math.min(3.5, 14.4 / Math.max(1, sCols));
+      const stepZ = Math.min(3.5, 13.4 / Math.max(1, sRows));
+      const towerScaleXZ = Math.min(1, stepX / 2.2);
+      visibleBayStreams.forEach((s, idx) => {
         const cx = (idx % sCols) - (sCols - 1) / 2;
-        const cz = Math.floor(idx / sCols) - (Math.ceil(Math.min(16, bayStreams.length) / sCols) - 1) / 2;
-        const wx = bx + cx * 3.5;
-        const wz = bz + cz * 3.5;
+        const cz = Math.floor(idx / sCols) - (sRows - 1) / 2;
+        const wx = bx + cx * stepX;
+        const wz = bz + cz * stepZ;
         const h = Math.min(8.8, 1.15 + Math.log10(1 + s.events) * 1.42 + s.epm * 0.13);
 
         const accentHex = s.status === 'hot' ? 0x26a67b : s.status === 'active' ? 0x4b87d6 : s.status === 'idle' ? 0xc88d3c : 0x46556b;
         const accentCol = new THREE.Color(accentHex);
 
         const plinth = new THREE.Mesh(plinthGeo, plinthMat);
+        plinth.scale.set(towerScaleXZ, 1, towerScaleXZ);
         plinth.position.set(wx, 0.65, wz);
         this.deckSceneGroup.add(plinth);
 
         const monolith = new THREE.Mesh(bodyGeo, obsidianMat);
-        monolith.scale.set(1, h, 1);
+        monolith.scale.set(towerScaleXZ, h, towerScaleXZ);
         monolith.position.set(wx, 0.72 + h * 0.5, wz);
         monolith.userData = { kind: 'deck-stream', streamId: s.id };
         this.deckSceneGroup.add(monolith);
         this.deckMonolithMeshes.push(monolith);
 
+        const baseEmissive = s.status === 'hot' ? 0.42 : s.status === 'active' ? 0.22 : 0.06;
         const capMat = new THREE.MeshPhysicalMaterial({
           color: accentCol,
           emissive: accentCol,
-          emissiveIntensity: s.status === 'hot' ? 0.42 : s.status === 'active' ? 0.22 : 0.06,
+          emissiveIntensity: baseEmissive,
           roughness: 0.2,
           metalness: 0.3,
           clearcoat: 1.0
         });
         this._disposables.push(capMat);
         const cap = new THREE.Mesh(capGeo, capMat);
+        cap.scale.set(towerScaleXZ, 1, towerScaleXZ);
         cap.position.set(wx, 0.72 + h + 0.11, wz);
         cap.userData = { kind: 'deck-stream', streamId: s.id };
         this.deckSceneGroup.add(cap);
         this.deckMonolithMeshes.push(cap);
+
+        this.deckTowerByStreamId.set(s.id, {
+          monolith,
+          cap,
+          capMat,
+          wx,
+          wz,
+          towerScaleXZ,
+          currentH: h,
+          targetH: h,
+          baseEmissive,
+          pulseAmp: 0
+        });
 
         if (s.status === 'hot' || s.status === 'active') {
           const edge = new THREE.LineSegments(
@@ -2074,7 +2209,9 @@ export class Bridge3DStage {
             candidates.push({
               x: (tmpV.x * 0.5 + 0.5) * w,
               y: (-tmpV.y * 0.5 + 0.5) * h,
-              text: `${c.stream.name} · ${c.stream.activeAgents} ag`,
+              text: c.stream.epm > 0
+                ? `${c.stream.name} · ${c.stream.epm}/m · ${c.stream.activeAgents} ag`
+                : `${c.stream.name} · ${c.stream.activeAgents} ag`,
               priority: isFocus ? 200 : c.stream.epm + 1,
               cls: isFocus ? 'lbl-focus' : 'lbl-node'
             });
@@ -2208,11 +2345,33 @@ export class Bridge3DStage {
             sat.beamLine.geometry.attributes.position.needsUpdate = true;
           }
         }
+
+        // Animate live surface arrival beacon rings
+        for (let i = this.planetArrivalPulses.length - 1; i >= 0; i--) {
+          const p = this.planetArrivalPulses[i];
+          const age = elapsed - p.startTime;
+          if (age >= p.duration) {
+            p.mesh.parent?.remove(p.mesh);
+            p.mat.dispose();
+            this.planetArrivalPulses.splice(i, 1);
+          } else {
+            const prog = age / p.duration;
+            const scale = 1.0 + prog * 4.5;
+            p.mesh.scale.setScalar(scale);
+            p.mat.opacity = (1 - prog) * (1 - prog) * 0.92;
+          }
+        }
       }
 
       if (this.neuralSceneGroup.visible && this.neuralSceneGroup.userData.core) {
         if (!this.store.focusedRepoId) this.neuralSceneGroup.rotation.y += dt * 0.035;
         this.neuralSceneGroup.userData.core.rotation.y -= dt * 0.42;
+        for (const rec of this.neuralOrbByStreamId.values()) {
+          rec.pulseAmp = Math.max(0, rec.pulseAmp - dt * 1.4);
+          rec.currentScale += (rec.targetScale - rec.currentScale) * Math.min(1, dt * 5.0);
+          rec.orb.scale.setScalar(rec.currentScale * (1 + rec.pulseAmp * 0.42));
+          rec.mat.emissiveIntensity = rec.baseEmissive + rec.pulseAmp * 0.85;
+        }
         const pkPts = this.neuralSceneGroup.userData.packetPoints;
         if (pkPts && this.neuralPackets.length > 0) {
           const arr = pkPts.geometry.attributes.position.array;
@@ -2230,6 +2389,16 @@ export class Bridge3DStage {
 
       if (this.deckSceneGroup.visible && this.deckSceneGroup.userData.nexus) {
         this.deckSceneGroup.userData.nexus.rotation.y += dt * 0.55;
+        for (const rec of this.deckTowerByStreamId.values()) {
+          rec.pulseAmp = Math.max(0, rec.pulseAmp - dt * 1.3);
+          if (Math.abs(rec.targetH - rec.currentH) > 0.005) {
+            rec.currentH += (rec.targetH - rec.currentH) * Math.min(1, dt * 4.5);
+            rec.monolith.scale.set(rec.towerScaleXZ, rec.currentH, rec.towerScaleXZ);
+            rec.monolith.position.y = 0.72 + rec.currentH * 0.5;
+            rec.cap.position.y = 0.72 + rec.currentH + 0.11;
+          }
+          rec.capMat.emissiveIntensity = rec.baseEmissive + rec.pulseAmp * 0.95;
+        }
         const dPts = this.deckSceneGroup.userData.arcPoints;
         if (dPts && this.deckArcPackets.length > 0) {
           const arr = dPts.geometry.attributes.position.array;
@@ -2323,6 +2492,8 @@ export class Bridge3DStage {
       hydrologyDrivers: geo.drivers,
       quakeActive: geo.quakeActive,
       tsunamiActive: geo.tsunamiActive,
+      liveEventPulseCount: this.liveEventPulseCount,
+      lastLiveEventSeq: this.lastLiveEventSeq,
       fpsText: this.fpsText
     };
   }
