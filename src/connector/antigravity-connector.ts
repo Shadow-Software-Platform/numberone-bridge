@@ -287,6 +287,7 @@ export function parseAntigravityTranscriptLine(
   if (!record) return null;
 
   const nestedMessage = asRecord(record.message);
+  const rawSource = String(record.source ?? '').trim().toLowerCase();
   const rawRole = String(
     record.role ??
       record.author ??
@@ -309,6 +310,46 @@ export function parseAntigravityTranscriptLine(
     .trim()
     .toLowerCase();
 
+  // Extract native Antigravity `tool_calls[]` (and camelCase `toolCalls[]`) array for high-res telemetry
+  const rawToolCallsArr = Array.isArray(record.tool_calls)
+    ? record.tool_calls
+    : Array.isArray(record.toolCalls)
+      ? record.toolCalls
+      : [];
+  const parsedToolCalls: Array<{
+    name: string;
+    argsPreview?: string;
+    status?: 'ok' | 'error' | 'pending';
+    durationMs?: number;
+  }> = [];
+  for (const tcRaw of rawToolCallsArr.slice(0, 12)) {
+    const tc = asRecord(tcRaw);
+    if (!tc) continue;
+    const tcName = typeof tc.name === 'string' && tc.name.trim() ? tc.name.trim().slice(0, 96) : null;
+    if (!tcName) continue;
+    let argsPreview: string | undefined;
+    if (tc.args !== undefined && tc.args !== null) {
+      const rawArgs = typeof tc.args === 'string' ? tc.args : JSON.stringify(tc.args);
+      const cleanArgs = collapseWhitespace(redactSecrets(rawArgs));
+      if (cleanArgs) argsPreview = truncateText(cleanArgs, 180);
+    }
+    const tcStatusRaw = typeof tc.status === 'string' ? tc.status.toLowerCase() : '';
+    const status: 'ok' | 'error' | 'pending' =
+      tcStatusRaw === 'error' || tcStatusRaw === 'failed' || tc.isError === true
+        ? 'error'
+        : tcStatusRaw === 'pending'
+          ? 'pending'
+          : 'ok';
+    const dur = tc.durationMs ?? tc.duration_ms;
+    const durationMs = typeof dur === 'number' && Number.isFinite(dur) && dur >= 0 ? Math.round(dur) : undefined;
+    parsedToolCalls.push({
+      name: tcName,
+      ...(argsPreview ? { argsPreview } : {}),
+      status,
+      ...(durationMs !== undefined ? { durationMs } : {})
+    });
+  }
+
   const fnCall = asRecord(record.functionCall ?? record.function_call ?? record.toolCall ?? record.tool_call);
   const fnResp = asRecord(record.functionResponse ?? record.function_response ?? record.toolResult ?? record.tool_result);
   const toolNameCandidate =
@@ -317,6 +358,7 @@ export function parseAntigravityTranscriptLine(
     (typeof record.tool === 'string' ? record.tool : asRecord(record.tool)?.name) ??
     fnCall?.name ??
     fnResp?.name ??
+    (parsedToolCalls.length === 1 ? parsedToolCalls[0]!.name : undefined) ??
     (rawRole === 'tool' || rawType.includes('tool') ? record.name : undefined);
   const toolName = typeof toolNameCandidate === 'string' && toolNameCandidate.trim().length > 0
     ? toolNameCandidate.trim()
@@ -327,11 +369,22 @@ export function parseAntigravityTranscriptLine(
     ? modelCandidate.trim()
     : undefined;
 
+  // High-resolution token & step counters from native Antigravity transcript schema
+  const rawInTok = record.input_tokens ?? record.inputTokens;
+  const rawOutTok = record.output_tokens ?? record.outputTokens;
+  const rawCacheTok = record.cache_read_tokens ?? record.cacheReadTokens;
+  const rawStepIdx = record.step_index ?? record.stepIndex;
+  const inputTokens = typeof rawInTok === 'number' && Number.isFinite(rawInTok) && rawInTok >= 0 ? Math.round(rawInTok) : undefined;
+  const outputTokens = typeof rawOutTok === 'number' && Number.isFinite(rawOutTok) && rawOutTok >= 0 ? Math.round(rawOutTok) : undefined;
+  const cacheReadTokens = typeof rawCacheTok === 'number' && Number.isFinite(rawCacheTok) && rawCacheTok >= 0 ? Math.round(rawCacheTok) : undefined;
+  const stepIndex = typeof rawStepIdx === 'number' && Number.isFinite(rawStepIdx) && rawStepIdx >= 0 ? Math.round(rawStepIdx) : undefined;
+
   const explicitInput = extractTextFromValue(record.input ?? record.prompt);
   const explicitInference = extractTextFromValue(record.inference ?? record.thinking ?? record.thought ?? record.reasoning);
   const explicitOutput = extractTextFromValue(record.output ?? record.response);
   const hasThinkingField = explicitInference.length > 0;
   const isPromptExchange = explicitInput.length > 0 && explicitOutput.length > 0;
+  const isNativePlannerWithTools = rawType === 'planner_response' && parsedToolCalls.length > 0;
 
   const primaryText =
     extractTextFromValue(record.summary) ||
@@ -341,6 +394,9 @@ export function parseAntigravityTranscriptLine(
     explicitOutput ||
     explicitInput ||
     extractTextFromValue(record.parts) ||
+    (isNativePlannerWithTools
+      ? `Planner executed ${parsedToolCalls.length} tool call(s): ${parsedToolCalls.map((t) => t.name).join(', ')}`
+      : '') ||
     explicitInference ||
     extractTextFromValue(record.error);
 
@@ -349,20 +405,28 @@ export function parseAntigravityTranscriptLine(
     record.is_error === true ||
     record.status === 'failed' ||
     record.status === 'error' ||
+    record.status === 'ERROR' ||
     (record.error !== undefined && record.error !== null && record.error !== false);
 
   const isCompaction = rawType.includes('compact');
   const isThinking =
     !isCompaction &&
     !isPromptExchange &&
+    !isNativePlannerWithTools &&
     (rawRole === 'thought' ||
       rawRole === 'thinking' ||
       rawType.includes('think') ||
       rawType.includes('thought') ||
       rawType.includes('reason') ||
-      (hasThinkingField && !record.text && !record.content && !record.response && !record.output && !record.prompt && !record.input));
+      (hasThinkingField &&
+        !record.text &&
+        !record.content &&
+        !record.response &&
+        !record.output &&
+        !record.prompt &&
+        !record.input));
 
-  if (!primaryText && !toolName && !isError && !isCompaction) {
+  if (!primaryText && !toolName && parsedToolCalls.length === 0 && !isError && !isCompaction) {
     return null;
   }
 
@@ -379,13 +443,25 @@ export function parseAntigravityTranscriptLine(
     !isPromptExchange &&
     (rawRole === 'user' ||
       rawRole === 'human' ||
+      rawSource === 'user_explicit' ||
       rawType === 'user' ||
+      rawType === 'user_input' ||
       rawType === 'user_message' ||
       rawType === 'human_message' ||
       rawType === 'prompt');
+  const isSystem =
+    !isPromptExchange &&
+    !isUser &&
+    (rawRole === 'system' ||
+      rawSource === 'system_sdk' ||
+      rawType === 'system' ||
+      rawType === 'system_message');
   const isTool =
-    !isPromptExchange && (rawRole === 'tool' || rawType.includes('tool') || (toolName !== undefined && !isUser));
-  const isSystem = !isPromptExchange && (rawRole === 'system' || rawType === 'system');
+    !isPromptExchange &&
+    !isNativePlannerWithTools &&
+    !isUser &&
+    !isSystem &&
+    (rawRole === 'tool' || rawType.includes('tool') || toolName !== undefined);
   const isAssistantResponse = !isUser && !isTool && !isSystem && !isThinking && !isCompaction;
 
   let actor: NumberOneActor;
@@ -437,6 +513,10 @@ export function parseAntigravityTranscriptLine(
     const t = sanitizeTag(`tool:${toolName}`);
     if (t) tagSet.add(t);
   }
+  for (const tc of parsedToolCalls) {
+    const t = sanitizeTag(`tool:${tc.name}`);
+    if (t) tagSet.add(t);
+  }
   if (meta.extraTags) {
     for (const extra of meta.extraTags) {
       const t = sanitizeTag(extra);
@@ -481,14 +561,20 @@ export function parseAntigravityTranscriptLine(
     conversationId: meta.conversationId,
     lineNumber: meta.lineNumber,
     role: rawRole || roleLabel,
+    ...(rawSource ? { source: rawSource } : {}),
     entryType: rawType || eventType,
     promptId: promptIdCandidate,
     ...(promptInput ? { input: promptInput } : {}),
     ...(promptInference ? { inference: promptInference } : {}),
     ...(promptOutput ? { output: promptOutput } : {}),
     ...(toolName ? { toolName } : {}),
+    ...(parsedToolCalls.length > 0 ? { toolCalls: parsedToolCalls, toolCallCount: parsedToolCalls.length } : {}),
     ...(modelName ? { model: modelName } : {}),
     ...(latencyMs !== undefined ? { latencyMs } : {}),
+    ...(inputTokens !== undefined ? { inputTokens } : {}),
+    ...(outputTokens !== undefined ? { outputTokens } : {}),
+    ...(cacheReadTokens !== undefined ? { cacheReadTokens } : {}),
+    ...(stepIndex !== undefined ? { stepIndex } : {}),
     ...(isError ? { isError: true } : {}),
     preview: truncateText(redactedText || summary, MAX_PREVIEW_LENGTH)
   });

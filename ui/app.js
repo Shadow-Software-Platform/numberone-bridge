@@ -8,6 +8,7 @@ import {
   signInWithStoredDeviceKey,
   suggestDeviceName
 } from './js/device-keys.js';
+import { Bridge3DStage } from './js/bridge-3d-stage.js';
 import { svgGlyph } from './js/formatters.js';
 import { KarenStreamCanvas } from './js/karen-canvas.js';
 import { BridgeRenderer } from './js/renderers.js';
@@ -432,6 +433,14 @@ const renderer = new BridgeRenderer({
   onToggleStreamTasks: (repoId, currentlyExpanded) =>
     store.toggleStreamTasksExpanded(repoId, currentlyExpanded),
   onFocusStream: (repoId) => store.setFocusedRepo(repoId),
+  onClearFocus: () => {
+    if (store.focusedRepoId) store.setFocusedRepo(null);
+    bridge3DStage?.flyOverview(true);
+  },
+  onSimQuake: (repoId) => bridge3DStage?.triggerEarthquake(repoId, true),
+  onSimTsunami: (repoId) => bridge3DStage?.triggerTsunami(repoId, true),
+  get3DState: () => bridge3DStage?.getState() || { mode: '2d', waterPct: 70 },
+  get3DStreamMeta: (repoId) => bridge3DStage?.getStreamVisualMeta(repoId) || null,
   onHoverStream: (repoId) => store.setHoveredRepo(repoId),
   onUnlockPoint: () => store.setLockedPoint(null),
   onToggleBucketCollapse: (bucketKey) => store.toggleBucketCollapse(bucketKey),
@@ -798,10 +807,13 @@ const renderer = new BridgeRenderer({
 });
 
 const store = new BridgeStreamStore((dirty, s) => {
-  renderer.flush(dirty, s, transport.getMetrics());
+  const tm = transport.getMetrics();
+  bridge3DStage?.syncFromStore(Date.now(), tm);
+  renderer.flush(dirty, s, tm);
 });
 
 let karenCanvas = null;
+let bridge3DStage = null;
 let pendingCliAuthCode = null;
 let cliAuthPromptedSignIn = false;
 let cliAuthDialogShownForCode = null;
@@ -1153,8 +1165,103 @@ function wireTimeRangePicker() {
   return { isOpen, close, toggle };
 }
 
+function syncHydrologyReadout(stress) {
+  const el = $('viz3d-hydro-readout');
+  const slider = $('viz3d-stress-slider');
+  const clamped = Math.max(0, Math.min(1, Number(stress || 0)));
+  const waterPct = Math.round(70 - clamped * 55);
+  if (el) {
+    el.textContent =
+      clamped < 0.15 ? `WATER ${waterPct}% · GREEN` : clamped < 0.55 ? `WATER ${waterPct}% · STRAIN` : `WATER ${waterPct}% · DROUGHT`;
+    el.className = clamped < 0.15 ? 'viz3d-hydro-ok' : clamped < 0.55 ? 'viz3d-hydro-warn' : 'viz3d-hydro-err';
+  }
+  if (slider && Math.abs(Number(slider.value) - Math.round(clamped * 100)) > 2) {
+    slider.value = String(Math.round(clamped * 100));
+  }
+}
+
+function sync3DModeUi(mode, webglReady) {
+  document.querySelectorAll('[data-viz-mode]').forEach((btn) => {
+    const isActive = btn.dataset.vizMode === mode;
+    btn.classList.toggle('is-active', isActive);
+    btn.setAttribute('aria-selected', String(isActive));
+    if (!webglReady && btn.dataset.vizMode !== '2d') {
+      btn.disabled = true;
+      btn.title = 'WebGL unavailable in current browser context (2D Optical active)';
+    }
+  });
+  const geoBar = $('viz3d-biosphere-controls');
+  if (geoBar) geoBar.hidden = !webglReady || mode !== 'planets';
+  const navBar = $('viz3d-nav-bar');
+  if (navBar) navBar.hidden = !webglReady || mode === '2d';
+  const fpsPill = $('viz3d-fps-readout');
+  if (fpsPill) fpsPill.hidden = !webglReady || mode === '2d';
+  const legend2d = $('karen-2d-legend');
+  if (legend2d) legend2d.hidden = webglReady && mode !== '2d';
+}
+
+function wire3DControls() {
+  document.querySelectorAll('[data-viz-mode]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const m = btn.dataset.vizMode;
+      bridge3DStage?.setMode(m);
+      if (m === '2d') karenCanvas?.resize();
+      store.markTransportDirty();
+    });
+  });
+
+  $('viz3d-overview-btn')?.addEventListener('click', () => {
+    if (store.focusedRepoId) store.setFocusedRepo(null);
+    bridge3DStage?.flyOverview(true);
+  });
+
+  $('viz3d-clear-focus-btn')?.addEventListener('click', () => {
+    if (store.focusedRepoId) store.setFocusedRepo(null);
+    bridge3DStage?.flyOverview(true);
+  });
+
+  const stepFocus = (delta) => {
+    const view = store.getCachedView(Date.now());
+    const list = view?.visibleStreams || [];
+    if (list.length === 0) return;
+    const idx = list.findIndex((s) => s.repoId === store.focusedRepoId);
+    const next = list[(idx + delta + list.length) % list.length];
+    if (next) store.setFocusedRepo(next.repoId);
+  };
+  $('viz3d-prev-btn')?.addEventListener('click', () => stepFocus(-1));
+  $('viz3d-next-btn')?.addEventListener('click', () => stepFocus(1));
+
+  $('viz3d-stress-slider')?.addEventListener('input', (e) => {
+    const v = Number(e.target.value) / 100;
+    bridge3DStage?.setStressOverride(v);
+    syncHydrologyReadout(v);
+    renderer.renderFocusDetailsPanel(store.getCachedView(Date.now()), store, transport.getMetrics());
+  });
+  $('viz3d-btn-green')?.addEventListener('click', () => {
+    bridge3DStage?.setStressOverride(null);
+    if (bridge3DStage) {
+      bridge3DStage.quakeActive = null;
+      bridge3DStage.tsunamiActive = null;
+    }
+    syncHydrologyReadout(0);
+    renderer.renderFocusDetailsPanel(store.getCachedView(Date.now()), store, transport.getMetrics());
+  });
+  $('viz3d-btn-drought')?.addEventListener('click', () => {
+    bridge3DStage?.setStressOverride(0.8);
+    syncHydrologyReadout(0.8);
+    renderer.renderFocusDetailsPanel(store.getCachedView(Date.now()), store, transport.getMetrics());
+  });
+  $('viz3d-btn-quake')?.addEventListener('click', () => {
+    bridge3DStage?.triggerEarthquake(store.focusedRepoId || null, true);
+  });
+  $('viz3d-btn-tsunami')?.addEventListener('click', () => {
+    bridge3DStage?.triggerTsunami(store.focusedRepoId || null, true);
+  });
+}
+
 function wireEvents() {
   const timePicker = wireTimeRangePicker();
+  wire3DControls();
 
   // Theme toggle
   $('theme-toggle-btn').addEventListener('click', () => {
@@ -1163,6 +1270,7 @@ function wireEvents() {
     html.dataset.theme = next;
     localStorage.setItem('n1b_theme', next);
     updateThemeButton(next);
+    bridge3DStage?.syncTheme();
   });
 
   // New Event Highlight Effect toggle (default OFF)
@@ -1232,6 +1340,7 @@ function wireEvents() {
           store.setDashboardCollapsed(false);
         }
         karenCanvas?.resize();
+        bridge3DStage?.resize();
       };
 
       const onUp = () => {
@@ -1241,6 +1350,7 @@ function wireEvents() {
         resizeHandle.removeEventListener('pointercancel', onUp);
         if (!dragged) {
           karenCanvas?.resize();
+          bridge3DStage?.resize();
         }
       };
 
@@ -1776,6 +1886,8 @@ function wireEvents() {
         sseStrip.setAttribute('aria-expanded', 'false');
       } else if (store.lockedPoint || store.focusedRepoId) {
         store.setLockedPoint(null);
+        if (store.focusedRepoId) store.setFocusedRepo(null);
+        bridge3DStage?.flyOverview(true);
       }
       return;
     }
@@ -1923,6 +2035,31 @@ function bootstrap() {
       onInspectStream: (repoId, taskStreamId = '') => store.selectStream(repoId, taskStreamId)
     });
     karenCanvas.start();
+  }
+
+  const mount3D = $('bridge-3d-viewport');
+  const labelLayer = $('hud-label-layer');
+  if (mount3D && canvasEl) {
+    bridge3DStage = new Bridge3DStage(mount3D, canvasEl, labelLayer, store, {
+      onFocusStream: (repoId) => store.setFocusedRepo(repoId),
+      onModeChanged: ({ mode, webglReady }) => {
+        sync3DModeUi(mode, webglReady);
+        renderer.renderFocusDetailsPanel(store.getCachedView(Date.now()), store, transport.getMetrics());
+      },
+      onFpsUpdate: (fpsText, stress) => {
+        const fpsEl = $('viz3d-fps-readout');
+        if (fpsEl) fpsEl.textContent = fpsText;
+        syncHydrologyReadout(stress);
+      },
+      onFallback2D: () => {
+        sync3DModeUi('2d', false);
+        karenCanvas?.resize();
+      }
+    });
+    window.__BRIDGE_3D__ = bridge3DStage;
+    void bridge3DStage.init().then(() => {
+      bridge3DStage?.syncFromStore(Date.now(), transport.getMetrics());
+    });
   }
 
   renderer.syncHudChrome(store);

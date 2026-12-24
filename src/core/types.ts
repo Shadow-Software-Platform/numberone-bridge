@@ -315,6 +315,81 @@ export interface GrowthBucket {
   bucketIso: string;
   events: number;
   bytes: number;
+  tokens?: number;
+  avgLatencyMs?: number;
+  toolCalls?: number;
+  errors?: number;
+}
+
+export interface StreamToolCallTelemetry {
+  name: string;
+  argsPreview?: string;
+  status?: 'ok' | 'error' | 'pending';
+  durationMs?: number;
+}
+
+export interface StreamEventTelemetryDetail {
+  latencyMs?: number;
+  ingestLatencyMs?: number;
+  stepIndex?: number;
+  model?: string;
+  turnRole?: string;
+  source?: string;
+  inputTokens?: number;
+  outputTokens?: number;
+  cacheReadTokens?: number;
+  totalTokens?: number;
+  cacheHitPct?: number;
+  toolCallCount?: number;
+  toolCalls?: StreamToolCallTelemetry[];
+  linesAdded?: number;
+  linesRemoved?: number;
+  fileSizeBytes?: number;
+  diffPreview?: string;
+  branch?: string;
+  commitSha?: string;
+  filesChanged?: number;
+  insertions?: number;
+  deletions?: number;
+  commitSubject?: string;
+  stdoutBytes?: number;
+  stderrBytes?: number;
+  stdoutExcerpt?: string;
+  stderrExcerpt?: string;
+  timedOut?: boolean;
+  signal?: string | null;
+  severity?: string;
+  rootCause?: string;
+  preventionRule?: string;
+  officers?: string[];
+  consensusReached?: boolean;
+  officerRole?: string;
+  kpiScore?: number;
+  priority?: string;
+  issueId?: string;
+}
+
+export interface TopToolCount {
+  name: string;
+  count: number;
+}
+
+export interface StreamSessionSummary {
+  sessionId: string;
+  eventCount: number;
+  totalBytes: number;
+  inputTokens: number;
+  outputTokens: number;
+  cacheReadTokens: number;
+  toolCallsCount: number;
+  errorsCount: number;
+  lastModel?: string;
+  lastHarness: string;
+  lastEventType: NumberOneEventType;
+  lastSummary: string;
+  firstActivityAt: string;
+  lastActivityAt: string;
+  status: ActivityStatus;
 }
 
 export interface PromptTraceView {
@@ -509,6 +584,9 @@ export interface IngestedStreamEventView {
   pid?: number;
   exitCode?: number | null;
   durationMs?: number;
+  officerRole?: string;
+  kpiScore?: number;
+  telemetry?: StreamEventTelemetryDetail;
 }
 
 export interface OfficerKpiSnapshot {
@@ -550,6 +628,21 @@ export interface StreamMetrics {
   totalTasksCount: number;
   subprocessesCount: number;
   officerKpis: OfficerKpiSnapshot;
+  totalInputTokens?: number;
+  totalOutputTokens?: number;
+  totalCacheReadTokens?: number;
+  totalTokens?: number;
+  tokensPerMinute?: number;
+  toolCallsCount?: number;
+  topTools?: TopToolCount[];
+  linesAdded?: number;
+  linesRemoved?: number;
+  avgLatencyMs?: number | null;
+  p50LatencyMs?: number | null;
+  p95LatencyMs?: number | null;
+  maxLatencyMs?: number | null;
+  healthScore?: number;
+  sessions?: StreamSessionSummary[];
   firstActivityAt: string | null;
   lastActivityAt: string | null;
   activityStatus: ActivityStatus;
@@ -673,6 +766,17 @@ export interface RollupMetrics {
   activeTasksCount: number;
   totalTasksCount: number;
   subprocessesCount: number;
+  totalInputTokens?: number;
+  totalOutputTokens?: number;
+  totalCacheReadTokens?: number;
+  totalTokens?: number;
+  tokensPerMinute?: number;
+  toolCallsCount?: number;
+  topTools?: TopToolCount[];
+  linesAdded?: number;
+  linesRemoved?: number;
+  avgLatencyMs?: number | null;
+  p95LatencyMs?: number | null;
   topHarnesses: Array<{ harness: string; count: number }>;
   categoryTotals: Record<StreamEventCategory, number>;
   growthSeries: GrowthBucket[];

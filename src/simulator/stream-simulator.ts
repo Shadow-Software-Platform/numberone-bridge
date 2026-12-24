@@ -35,7 +35,14 @@ const TEMPLATES: EventTemplate[] = [
     summary: (r, t) => `feat(${r}): commit #${t} hardening hash-chain verification`,
     tags: ['git', 'release'],
     paths: ['src/store/async-event-store.ts'],
-    buildPayload: (_r, t) => ({ branch: 'main', commitSha: `a94f${String(t).padStart(4, '0')}c812`, filesChanged: 3 })
+    buildPayload: (_r, t) => ({
+      branch: 'main',
+      commitSha: `a94f${String(t).padStart(4, '0')}c812`,
+      filesChanged: 3 + (t % 4),
+      insertions: 28 + (t % 64),
+      deletions: 7 + (t % 21),
+      subject: `feat: commit #${t} hardening hash-chain verification`
+    })
   },
   {
     type: 'chat.turn',
@@ -44,7 +51,19 @@ const TEMPLATES: EventTemplate[] = [
     summary: (r) => `Reviewed backpressure queue bounds for ${r} SSE channels`,
     tags: ['ai-agent', 'sse'],
     paths: ['src/sse/sse-hub.ts'],
-    buildPayload: () => ({ model: 'claude-sonnet', tokenBudgetRemaining: 64200, consultedLessons: 2 })
+    buildPayload: (_r, t) => ({
+      model: 'claude-4-sonnet',
+      inputTokens: 12400 + (t % 9) * 1850,
+      outputTokens: 640 + (t % 7) * 190,
+      cacheReadTokens: 8200 + (t % 6) * 1100,
+      latencyMs: 95 + (t % 180),
+      toolCalls: [
+        { name: 'read_file', argsPreview: 'src/sse/sse-hub.ts', status: 'ok', durationMs: 24 },
+        { name: 'grep_search', argsPreview: 'maxClientQueue', status: 'ok', durationMs: 38 }
+      ],
+      tokenBudgetRemaining: 64200,
+      consultedLessons: 2
+    })
   },
   {
     type: 'chat.thinking',
@@ -53,7 +72,18 @@ const TEMPLATES: EventTemplate[] = [
     summary: (r) => `Evaluating multi-tenant RBAC isolation invariants for ${r}`,
     tags: ['rbac', 'architecture'],
     paths: ['src/domain/rbac.ts'],
-    buildPayload: () => ({ hypothesis: 'Group owner > collaborator > reader precedence stays monotonic', confidence: 0.96 })
+    buildPayload: (_r, t) => ({
+      model: 'gemini-4-neon-xhigh',
+      inputTokens: 18600 + (t % 11) * 2100,
+      outputTokens: 920 + (t % 5) * 240,
+      cacheReadTokens: 12900 + (t % 8) * 1200,
+      latencyMs: 112 + (t % 210),
+      toolCalls: [
+        { name: 'edit_file', argsPreview: 'src/domain/rbac.ts', status: 'ok', durationMs: 42 }
+      ],
+      hypothesis: 'Group owner > collaborator > reader precedence stays monotonic',
+      confidence: 0.96
+    })
   },
   {
     type: 'exec.completed',
@@ -62,7 +92,14 @@ const TEMPLATES: EventTemplate[] = [
     summary: (r, t) => `vitest run passed (48/48 specs) in ${r} [run #${t}]`,
     tags: ['tests', 'ci'],
     paths: ['tests/'],
-    buildPayload: (_r, t) => ({ command: 'npm test', exitCode: 0, durationMs: 420 + (t % 290) })
+    buildPayload: (_r, t) => ({
+      command: 'npm test',
+      exitCode: 0,
+      durationMs: 420 + (t % 290),
+      stdoutBytes: 1840 + (t % 600),
+      stderrBytes: 0,
+      stdoutExcerpt: '48/48 specs passed · 0 alerts · chain integrity verified'
+    })
   },
   {
     type: 'lesson.captured',

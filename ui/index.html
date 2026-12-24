@@ -413,6 +413,10 @@
             <span class="hud-k">LAT</span>
             <span id="hud-latency" class="hud-lat-val">0ms</span>
           </div>
+          <div class="hud-kv" title="Total LLM tokens across visible streams">
+            <span class="hud-k">TOK</span>
+            <span id="hud-tokens" class="hud-tok-val">0</span>
+          </div>
           <div class="hud-kv" title="Tenants · Categories · Owners">
             <span class="hud-k">NET</span>
             <span id="hud-topology">0T·0C·0O</span>
@@ -425,7 +429,7 @@
         </div>
       </aside>
 
-      <!-- Center Widescreen Flowing Stream Canvas -->
+      <!-- Center Widescreen Three.js 3-Mode Stage (with seamless 2D Optical fallback) -->
       <div class="karen-canvas-wrap" id="karen-canvas-wrap">
         <div class="karen-progress-bar" id="karen-progress-bar" aria-hidden="true">
           <div class="karen-progress-fill" id="karen-progress-fill"></div>
@@ -434,7 +438,30 @@
           <span class="karen-hydrate-dot" aria-hidden="true"></span>
           <span id="karen-hydrate-text">HYDRATING HISTORY…</span>
         </div>
-        <div class="karen-legend mono-stat" aria-hidden="true">
+
+        <!-- Top-Left 3D Visualization Mode Switcher & Focus Breadcrumb -->
+        <div class="viz3d-top-left" id="viz3d-toolbar">
+          <div class="viz3d-mode-tabs mono-stat" role="tablist" aria-label="3D visualization mode">
+            <button type="button" class="viz3d-tab is-active" data-viz-mode="planets" role="tab" aria-selected="true">1 · Biosphere</button>
+            <button type="button" class="viz3d-tab" data-viz-mode="neural" role="tab" aria-selected="false">2 · Neural (1+4)</button>
+            <button type="button" class="viz3d-tab" data-viz-mode="decks" role="tab" aria-selected="false">3 · Decks (1+2)</button>
+            <button type="button" class="viz3d-tab" data-viz-mode="2d" role="tab" aria-selected="false">2D</button>
+          </div>
+          <button type="button" id="viz3d-clear-focus-btn" class="viz3d-pill-btn mono-stat" hidden title="Return to 3D Overview [Esc]">Reset Focus [Esc]</button>
+        </div>
+
+        <!-- Top-Right Biosphere Geophysical Hydrology & Incident Controls -->
+        <div class="viz3d-geo-bar mono-stat" id="viz3d-biosphere-controls">
+          <span id="viz3d-hydro-readout" class="viz3d-hydro-ok">WATER 70%</span>
+          <input id="viz3d-stress-slider" type="range" min="0" max="100" value="0" aria-label="Simulate system resource stress (Drought)" title="Simulate system load drought (drains ocean from 70% water)" />
+          <button type="button" id="viz3d-btn-green" class="viz3d-geo-btn is-ok" title="Restore live 70% green hydrology">Green</button>
+          <button type="button" id="viz3d-btn-drought" class="viz3d-geo-btn is-warn" title="Simulate low-resource drought">Drought</button>
+          <button type="button" id="viz3d-btn-quake" class="viz3d-geo-btn is-err" title="Simulate crash / fracture earthquake">Quake</button>
+          <button type="button" id="viz3d-btn-tsunami" class="viz3d-geo-btn is-pri" title="Simulate ingestion flood tsunami">Tsunami</button>
+        </div>
+
+        <!-- 2D Legend (visible only in 2D optical fallback mode) -->
+        <div class="karen-legend mono-stat" id="karen-2d-legend" aria-hidden="true" hidden>
           <span title="Upwards vertical green bar = event size (bytes)"><i class="leg-vbar leg-vbar-up"></i>SIZE</span>
           <span title="Downwards vertical red bar = ingest latency (ms)"><i class="leg-vbar leg-vbar-down"></i>LAT</span>
           <span class="leg-sep">|</span>
@@ -446,13 +473,27 @@
           <span title="Git"><i class="leg-sym leg-git">●</i>GIT</span>
           <span title="Filesystem"><i class="leg-sym leg-fs">▪</i>FS</span>
         </div>
+
+        <!-- Three.js WebGL Mount + Projected HTML Labels + Classic 2D Fallback Canvas -->
+        <div id="bridge-3d-viewport" class="bridge-3d-viewport" aria-label="Interactive 3D Three.js stream visualization"></div>
+        <div id="hud-label-layer" class="viz3d-label-layer" aria-hidden="true"></div>
         <canvas id="karen-stream-canvas" aria-label="Distributed Number One streams optical timeline"></canvas>
+
+        <!-- Bottom-Left Camera Navigation & Bottom-Right WebGL FPS Readout -->
+        <div class="viz3d-nav-bar mono-stat" id="viz3d-nav-bar">
+          <button type="button" id="viz3d-overview-btn" class="viz3d-nav-btn" title="Fly to 3D Overview">Overview</button>
+          <button type="button" id="viz3d-prev-btn" class="viz3d-nav-btn" title="Focus previous stream">◀ Prev</button>
+          <button type="button" id="viz3d-next-btn" class="viz3d-nav-btn" title="Focus next stream">Next ▶</button>
+          <span class="viz3d-nav-hint">Drag Orbit · Right-Drag Pan · Scroll Zoom · Click Node</span>
+        </div>
+        <div class="viz3d-fps-pill mono-stat" id="viz3d-fps-readout" aria-hidden="true">THREE · 60 fps</div>
       </div>
 
-      <!-- Right Peripheral Telemetry Wing -->
-      <aside class="hud-wing hud-wing-right" id="hud-right-wing" aria-label="Point of interest and spectral telemetry">
+      <!-- Right Docked Visualization Details Panel (Rich Telemetry Not Shown in Bottom Grid) -->
+      <aside class="hud-wing hud-wing-right" id="hud-right-wing" aria-label="Focused visualization details and telemetry">
+        <div class="viz-focus-details" id="viz-focus-details"></div>
         <div class="hud-poi-panel" id="hud-poi-panel">
-          <div class="poi-empty">Hover or click any point on a stream</div>
+          <div class="poi-empty">Click any stream row below or 3D node to focus details</div>
         </div>
 
         <div class="hud-intel-strip mono-stat" aria-label="Aggregated intelligence counts">

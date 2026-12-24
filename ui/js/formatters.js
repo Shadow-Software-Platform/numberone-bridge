@@ -287,6 +287,8 @@ const HARNESS_SHORT = {
   'git-hook': 'git',
   'claude-code': 'cc',
   antigravity: 'ag',
+  hermes: 'hrm',
+  'hermes-agent': 'hrm',
   cursor: 'cur',
   codex: 'cdx',
   mcp: 'mcp',

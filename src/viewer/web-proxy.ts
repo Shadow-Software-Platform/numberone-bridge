@@ -9,6 +9,7 @@ import { DEFAULT_BRIDGE_PORT, VIEWER_PRODUCT_NAME, stripTrailingSlashes } from '
 
 const MODULE_DIR = path.dirname(fileURLToPath(import.meta.url));
 const DEFAULT_UI_DIR = path.resolve(MODULE_DIR, '../../ui');
+const DEFAULT_UI_VENDOR_DIR = path.resolve(MODULE_DIR, '../../dist/ui-vendor');
 
 const MIME_TYPES: Record<string, string> = {
   '.html': 'text/html; charset=utf-8',
@@ -260,9 +261,15 @@ export class BridgeViewerWebProxy {
     }
 
     const cleanRel = decoded === '/' || decoded === '/bridge-main-viewer' ? 'index.html' : decoded.replace(/^\/+/, '');
-    let filePath = path.resolve(this.uiDir, cleanRel);
-    const uiDirWithSep = this.uiDir.endsWith(path.sep) ? this.uiDir : this.uiDir + path.sep;
-    if (filePath !== this.uiDir && !filePath.startsWith(uiDirWithSep)) {
+    let baseDir = this.uiDir;
+    let relUnderBase = cleanRel;
+    if (cleanRel.startsWith('vendor/')) {
+      baseDir = DEFAULT_UI_VENDOR_DIR;
+      relUnderBase = cleanRel.slice('vendor/'.length);
+    }
+    let filePath = path.resolve(baseDir, relUnderBase);
+    const baseDirWithSep = baseDir.endsWith(path.sep) ? baseDir : baseDir + path.sep;
+    if (filePath !== baseDir && !filePath.startsWith(baseDirWithSep)) {
       res.statusCode = 403;
       res.end('Forbidden');
       return;
@@ -272,7 +279,7 @@ export class BridgeViewerWebProxy {
       const stat = await fsp.stat(filePath);
       if (stat.isDirectory()) filePath = path.join(filePath, 'index.html');
     } catch {
-      if (path.extname(cleanRel)) {
+      if (path.extname(relUnderBase) || baseDir !== this.uiDir) {
         res.statusCode = 404;
         res.end('Not Found');
         return;

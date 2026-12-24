@@ -27,10 +27,12 @@ import {
   StreamAgentMeta,
   StreamAgentStatus,
   StreamEnrichmentMeta,
+  StreamEventTelemetryDetail,
   StreamTaskKind,
   StreamTaskMeta,
   StreamTaskPhase,
   StreamTaskStatus,
+  StreamToolCallTelemetry,
   TenantRole,
   TenantRoleSchema
 } from '../core/types.js';
@@ -188,6 +190,12 @@ export const LightweightStreamEventInputSchema = z
     output: z.string().max(16_000).optional(),
     model: z.string().min(1).max(120).optional(),
     latencyMs: z.number().nonnegative().max(3_600_000).optional(),
+    inputTokens: z.number().int().nonnegative().max(100_000_000).optional(),
+    outputTokens: z.number().int().nonnegative().max(100_000_000).optional(),
+    cacheReadTokens: z.number().int().nonnegative().max(100_000_000).optional(),
+    stepIndex: z.number().int().nonnegative().max(1_000_000).optional(),
+    linesAdded: z.number().int().nonnegative().max(10_000_000).optional(),
+    linesRemoved: z.number().int().nonnegative().max(10_000_000).optional(),
     timestamp: z.string().optional()
   })
   .refine(
@@ -2521,6 +2529,212 @@ export function extractStreamEnrichmentMeta(
   };
 }
 
+const MAX_TELEMETRY_EXCERPT_CHARS = 520;
+const MAX_TELEMETRY_TOOL_CALLS = 12;
+const MAX_TELEMETRY_JSON_BYTES = 4096;
+
+function redactedBoundedString(val: unknown, maxLen: number): string | undefined {
+  if (typeof val !== 'string') return undefined;
+  const trimmed = val.trim();
+  if (!trimmed) return undefined;
+  const redacted = redactSecrets(trimmed);
+  return redacted.length <= maxLen ? redacted : `${redacted.slice(0, Math.max(1, maxLen - 1)).trimEnd()}…`;
+}
+
+function extractToolCallsTelemetry(payload: Record<string, unknown>): StreamToolCallTelemetry[] | undefined {
+  const rawList = Array.isArray(payload.toolCalls)
+    ? payload.toolCalls
+    : Array.isArray(payload.tool_calls)
+      ? payload.tool_calls
+      : null;
+  if (!rawList || rawList.length === 0) {
+    const singleTool = redactedBoundedString(payload.toolName ?? payload.tool_name, 96);
+    if (!singleTool) return undefined;
+    const isErr = payload.isError === true || payload.is_error === true || payload.status === 'error';
+    return [{ name: singleTool, status: isErr ? 'error' : 'ok' }];
+  }
+
+  const out: StreamToolCallTelemetry[] = [];
+  for (const item of rawList) {
+    if (out.length >= MAX_TELEMETRY_TOOL_CALLS) break;
+    const rec = asPlainObject(item);
+    if (!rec) continue;
+    const name = redactedBoundedString(rec.name ?? rec.toolName ?? rec.tool, 96);
+    if (!name) continue;
+    let argsPreview = redactedBoundedString(rec.argsPreview ?? rec.args_preview, 180);
+    if (!argsPreview && rec.args !== undefined && rec.args !== null) {
+      if (typeof rec.args === 'string') {
+        argsPreview = redactedBoundedString(rec.args, 180);
+      } else if (typeof rec.args === 'object') {
+        try {
+          argsPreview = redactedBoundedString(JSON.stringify(rec.args), 180);
+        } catch {
+          // ignore circular
+        }
+      }
+    }
+    const rawStatus = typeof rec.status === 'string' ? rec.status.toLowerCase() : '';
+    const status: StreamToolCallTelemetry['status'] =
+      rawStatus === 'error' || rawStatus === 'failed' || rec.isError === true
+        ? 'error'
+        : rawStatus === 'pending'
+          ? 'pending'
+          : 'ok';
+    const durationMs = finiteNonNegInt(rec.durationMs ?? rec.duration_ms);
+    out.push({
+      name,
+      ...(argsPreview ? { argsPreview } : {}),
+      status,
+      ...(durationMs !== undefined ? { durationMs } : {})
+    });
+  }
+  return out.length > 0 ? out : undefined;
+}
+
+export function extractStreamEventTelemetry(
+  sourceEvent: NumberOneStreamEvent,
+  ingestedAtMs: number
+): StreamEventTelemetryDetail | undefined {
+  const p = sourceEvent.payload ?? {};
+  const detail: StreamEventTelemetryDetail = {};
+
+  const explicitLatencyMs = finiteNonNegInt(p.latencyMs ?? p.latency_ms);
+  if (explicitLatencyMs !== undefined) detail.latencyMs = explicitLatencyMs;
+
+  const srcMs = Date.parse(sourceEvent.timestamp);
+  if (Number.isFinite(srcMs) && Number.isFinite(ingestedAtMs)) {
+    const delta = ingestedAtMs - srcMs;
+    if (delta >= 0 && delta <= 86_400_000) {
+      detail.ingestLatencyMs = Math.round(delta);
+    }
+  }
+
+  const stepIndex = finiteNonNegInt(p.stepIndex ?? p.step_index);
+  if (stepIndex !== undefined) detail.stepIndex = stepIndex;
+
+  const model = redactedBoundedString(p.model ?? p.modelName, 120);
+  if (model) detail.model = model;
+
+  const turnRole = redactedBoundedString(p.role ?? p.turnRole, 48);
+  if (turnRole) detail.turnRole = turnRole;
+
+  const source = redactedBoundedString(p.source, 48);
+  if (source) detail.source = source;
+
+  const inputTokens = finiteNonNegInt(p.inputTokens ?? p.input_tokens);
+  const outputTokens = finiteNonNegInt(p.outputTokens ?? p.output_tokens);
+  const cacheReadTokens = finiteNonNegInt(p.cacheReadTokens ?? p.cache_read_tokens);
+  const explicitTotalTokens = finiteNonNegInt(p.totalTokens ?? p.total_tokens);
+  if (inputTokens !== undefined) detail.inputTokens = inputTokens;
+  if (outputTokens !== undefined) detail.outputTokens = outputTokens;
+  if (cacheReadTokens !== undefined) detail.cacheReadTokens = cacheReadTokens;
+  const totalTokens =
+    explicitTotalTokens ??
+    (inputTokens !== undefined || outputTokens !== undefined
+      ? (inputTokens ?? 0) + (outputTokens ?? 0)
+      : undefined);
+  if (totalTokens !== undefined) detail.totalTokens = totalTokens;
+  if (inputTokens && inputTokens > 0 && cacheReadTokens !== undefined) {
+    detail.cacheHitPct = Math.max(0, Math.min(100, Math.round((cacheReadTokens / inputTokens) * 100)));
+  }
+
+  const toolCalls = extractToolCallsTelemetry(p);
+  const toolCallCount = finiteNonNegInt(p.toolCallCount ?? p.tool_call_count) ?? toolCalls?.length;
+  if (toolCalls) detail.toolCalls = toolCalls;
+  if (toolCallCount !== undefined && toolCallCount > 0) detail.toolCallCount = toolCallCount;
+
+  // Filesystem & Git code churn metrics
+  const linesAdded = finiteNonNegInt(p.linesAdded ?? p.insertions);
+  const linesRemoved = finiteNonNegInt(p.linesRemoved ?? p.deletions);
+  if (linesAdded !== undefined) detail.linesAdded = linesAdded;
+  if (linesRemoved !== undefined) detail.linesRemoved = linesRemoved;
+
+  const fileSizeBytes = finiteNonNegInt(p.sizeBytes ?? p.fileSizeBytes);
+  if (fileSizeBytes !== undefined) detail.fileSizeBytes = fileSizeBytes;
+
+  const diffPreview = redactedBoundedString(
+    p.diffPreview ?? p.diffSnippet ?? p.diff ?? p.diffStat,
+    MAX_TELEMETRY_EXCERPT_CHARS
+  );
+  if (diffPreview) detail.diffPreview = diffPreview;
+
+  const branch = redactedBoundedString(p.branch, 120);
+  if (branch) detail.branch = branch;
+  const commitSha = redactedBoundedString(p.sha ?? p.commitSha ?? p.toSha, 64);
+  if (commitSha) detail.commitSha = commitSha;
+  const filesChanged =
+    finiteNonNegInt(p.filesChanged) ??
+    (Array.isArray(p.changedFiles) ? p.changedFiles.length : undefined);
+  if (filesChanged !== undefined) detail.filesChanged = filesChanged;
+  const insertions = finiteNonNegInt(p.insertions);
+  if (insertions !== undefined) detail.insertions = insertions;
+  const deletions = finiteNonNegInt(p.deletions);
+  if (deletions !== undefined) detail.deletions = deletions;
+  const commitSubject = redactedBoundedString(p.subject ?? p.commitSubject, 200);
+  if (commitSubject) detail.commitSubject = commitSubject;
+
+  // Execution stdout/stderr telemetry
+  const stdoutBytes = finiteNonNegInt(p.stdoutBytes);
+  const stderrBytes = finiteNonNegInt(p.stderrBytes);
+  if (stdoutBytes !== undefined) detail.stdoutBytes = stdoutBytes;
+  if (stderrBytes !== undefined) detail.stderrBytes = stderrBytes;
+  const stdoutExcerpt = redactedBoundedString(p.stdoutExcerpt, MAX_TELEMETRY_EXCERPT_CHARS);
+  if (stdoutExcerpt) detail.stdoutExcerpt = stdoutExcerpt;
+  const stderrExcerpt = redactedBoundedString(p.stderrExcerpt, MAX_TELEMETRY_EXCERPT_CHARS);
+  if (stderrExcerpt) detail.stderrExcerpt = stderrExcerpt;
+  if (typeof p.timedOut === 'boolean') detail.timedOut = p.timedOut;
+  if (p.signal === null) detail.signal = null;
+  else {
+    const sig = redactedBoundedString(p.signal, 32);
+    if (sig) detail.signal = sig;
+  }
+
+  // Lessons, directives, crew, officer KPIs & issues
+  const severity = redactedBoundedString(p.severity, 32);
+  if (severity) detail.severity = severity;
+  const rootCause = redactedBoundedString(p.rootCause, 280);
+  if (rootCause) detail.rootCause = rootCause;
+  const preventionRule = redactedBoundedString(p.preventionRule, 280);
+  if (preventionRule) detail.preventionRule = preventionRule;
+  if (Array.isArray(p.officers)) {
+    const officers = p.officers
+      .filter((x): x is string => typeof x === 'string' && x.trim().length > 0)
+      .map((x) => redactSecrets(x.trim()).slice(0, 48))
+      .slice(0, 12);
+    if (officers.length > 0) detail.officers = officers;
+  }
+  if (typeof p.consensusReached === 'boolean') detail.consensusReached = p.consensusReached;
+  const officerRole = redactedBoundedString(p.officer ?? p.officerRole ?? p.role, 48);
+  if (sourceEvent.type.startsWith('officer.') && officerRole) detail.officerRole = officerRole;
+  const rawScore = typeof p.score === 'number' ? p.score : typeof p.kpiScore === 'number' ? p.kpiScore : undefined;
+  if (rawScore !== undefined && Number.isFinite(rawScore)) {
+    detail.kpiScore = Math.max(0, Math.min(100, Math.round(rawScore * 10) / 10));
+  }
+  const priority = redactedBoundedString(p.priority, 32);
+  if (priority) detail.priority = priority;
+  const issueId = redactedBoundedString(p.issueId, 96);
+  if (issueId) detail.issueId = issueId;
+
+  if (Object.keys(detail).length === 0) return undefined;
+
+  // Enforce strict <= 4 KB JSON cap so journal/SSE payloads never bloat
+  if (Buffer.byteLength(JSON.stringify(detail), 'utf8') > MAX_TELEMETRY_JSON_BYTES) {
+    if (detail.diffPreview) detail.diffPreview = detail.diffPreview.slice(0, 240);
+    if (detail.stdoutExcerpt) detail.stdoutExcerpt = detail.stdoutExcerpt.slice(0, 240);
+    if (detail.stderrExcerpt) detail.stderrExcerpt = detail.stderrExcerpt.slice(0, 240);
+    if (detail.toolCalls && detail.toolCalls.length > 6) {
+      detail.toolCalls = detail.toolCalls.slice(0, 6).map((tc) => ({
+        name: tc.name,
+        ...(tc.argsPreview ? { argsPreview: tc.argsPreview.slice(0, 80) } : {}),
+        ...(tc.status ? { status: tc.status } : {}),
+        ...(tc.durationMs !== undefined ? { durationMs: tc.durationMs } : {})
+      }));
+    }
+  }
+
+  return detail;
+}
+
 /**
  * Plans non-blocking, idempotent ingestion of one or more Number One stream events into a RepoStream.
  * Verifies upstream Number One SHA-256 hashes and sequential prevHash linkage.
@@ -2660,6 +2874,12 @@ export function planIngestStreamEvents(
       if (item.output !== undefined) mergedPayload.output = item.output;
       if (item.model !== undefined) mergedPayload.model = item.model;
       if (item.latencyMs !== undefined) mergedPayload.latencyMs = item.latencyMs;
+      if (item.inputTokens !== undefined) mergedPayload.inputTokens = item.inputTokens;
+      if (item.outputTokens !== undefined) mergedPayload.outputTokens = item.outputTokens;
+      if (item.cacheReadTokens !== undefined) mergedPayload.cacheReadTokens = item.cacheReadTokens;
+      if (item.stepIndex !== undefined) mergedPayload.stepIndex = item.stepIndex;
+      if (item.linesAdded !== undefined) mergedPayload.linesAdded = item.linesAdded;
+      if (item.linesRemoved !== undefined) mergedPayload.linesRemoved = item.linesRemoved;
 
       const fallbackSummarySource =
         item.input?.trim() || item.output?.trim() || item.inference?.trim() || item.thinking?.trim() || item.type;
@@ -2731,6 +2951,7 @@ export function planIngestStreamEvents(
     const pid = finiteNonNegInt(sourceEvent.payload.pid);
     const exitCode = parseExitCode(sourceEvent.payload.exitCode);
     const durationMs = finiteNonNegInt(sourceEvent.payload.durationMs);
+    const telemetry = extractStreamEventTelemetry(sourceEvent, Date.now());
 
     events.push({
       type: 'stream.event.ingested',
@@ -2771,7 +2992,8 @@ export function planIngestStreamEvents(
         ...(command ? { command } : {}),
         ...(pid && pid > 0 ? { pid } : {}),
         ...(exitCode !== undefined ? { exitCode } : {}),
-        ...(durationMs !== undefined ? { durationMs } : {})
+        ...(durationMs !== undefined ? { durationMs } : {}),
+        ...(telemetry ? { telemetry } : {})
       }
     });
   }

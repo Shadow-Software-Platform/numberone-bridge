@@ -24,6 +24,13 @@ import { formatReadableTimestamp } from './time-range.js';
 
 const $ = (id) => document.getElementById(id);
 
+function formatTokenCompact(n) {
+  const num = Number(n || 0);
+  if (num >= 1_000_000) return `${(num / 1_000_000).toFixed(2)}M`;
+  if (num >= 1_000) return `${(num / 1_000).toFixed(1)}k`;
+  return String(Math.round(num));
+}
+
 function isTaskActive(status) {
   return status !== 'completed' && status !== 'failed' && status !== 'crashed' && status !== 'cancelled';
 }
@@ -128,6 +135,7 @@ export class BridgeRenderer {
 
     this.selectorSignatures = new Map();
     this.lastPoiSig = '';
+    this.lastFocusDetailsSig = '';
     this.lastCatSig = '';
     this.lastHarnessSig = '';
     this.lastNoticeId = 0;
@@ -146,6 +154,7 @@ export class BridgeRenderer {
     this.auditRenderedSeqs.clear();
     this.selectorSignatures.clear();
     this.lastPoiSig = '';
+    this.lastFocusDetailsSig = '';
     this.lastCatSig = '';
     this.lastHarnessSig = '';
     this.lastSettingsSig = '';
@@ -225,7 +234,8 @@ export class BridgeRenderer {
       this.renderPeripheralTelemetry(view, store);
     }
 
-    if (view && (dirty.poi || dirty.telemetry || dirty.clock || dirty.timeRange)) {
+    if (view && (dirty.poi || dirty.telemetry || dirty.clock || dirty.timeRange || dirty.structure)) {
+      this.renderFocusDetailsPanel(view, store, transportMetrics);
       this.renderPointOfInterestCallout(view, store, nowMs);
     }
 
@@ -674,6 +684,7 @@ export class BridgeRenderer {
     setT('hud-hot-count', `${t.hotStreamCount}/${t.streamCount}`);
     this._applyPeripheralKpis(t, store, setT);
     setT('hud-bytes-rate', `${formatBytes(t.bytesPerMinute)}/m`);
+    setT('hud-tokens', formatTokenCompact(t.totalTokens || 0));
     setT('hud-topology', `${t.tenantCount}T·${t.groupCount}C·${t.ownerCount}O`);
     setT('dash-scope-meta', `${t.tenantCount}T · ${t.groupCount}C · ${t.streamCount}S`);
 
@@ -738,6 +749,193 @@ export class BridgeRenderer {
 
     const wireBadge = $('blade-wire-badge');
     if (wireBadge) wireBadge.textContent = String(store.wireFrames.length);
+  }
+
+  renderFocusDetailsPanel(view, store, tm = null) {
+    const el = $('viz-focus-details');
+    if (!el) return;
+
+    const clearBtn = $('viz3d-clear-focus-btn');
+    if (clearBtn) clearBtn.hidden = !store.focusedRepoId;
+
+    const stageState = this.actions.get3DState?.() || { mode: 'planets', waterPct: 70, planetsCount: view.totals.tenantCount || 0 };
+    const modeLabel =
+      stageState.mode === 'planets'
+        ? 'BIOSPHERE PLANETS'
+        : stageState.mode === 'neural'
+          ? 'NEURAL MESH (1+4)'
+          : stageState.mode === 'decks'
+            ? 'SPATIAL DECKS (1+2)'
+            : '2D OPTICAL';
+
+    if (!store.focusedRepoId) {
+      const t = view.totals;
+      const totIn = t.totalInputTokens || 0;
+      const totOut = t.totalOutputTokens || 0;
+      const totCache = t.totalCacheReadTokens || 0;
+      const cachePct = totIn > 0 ? Math.round((totCache / totIn) * 100) : 0;
+      const waterPct = stageState.waterPct ?? 70;
+      const p95 = t.p95LatencyMs ?? t.avgLatencyMs ?? 0;
+      const sig = `fleet:${modeLabel}:${t.tenantCount}:${t.groupCount}:${t.streamCount}:${waterPct}:${p95}:${totIn}:${totOut}:${t.linesAdded || 0}:${t.linesRemoved || 0}:${t.activeAgentsCount || 0}:${t.toolCallsCount || 0}`;
+      if (sig === this.lastFocusDetailsSig) return;
+      this.lastFocusDetailsSig = sig;
+
+      const waterCls = waterPct >= 60 ? 'viz-c-ok' : waterPct >= 38 ? 'viz-c-warn' : 'viz-c-err';
+      const topTools = (t.topTools || []).slice(0, 4);
+      const maxTool = Math.max(1, ...topTools.map((x) => x.count || 0));
+
+      el.innerHTML = `
+        <div class="viz-det-head">
+          <div>
+            <div class="viz-det-eyebrow">${escapeHtml(modeLabel)} · FLEET TELEMETRY</div>
+            <h2 class="viz-det-title">${t.tenantCount} Planet${t.tenantCount === 1 ? '' : 's'} · ${t.groupCount} Landmass${t.groupCount === 1 ? '' : 'es'} · ${t.streamCount} Countries</h2>
+          </div>
+        </div>
+        <div class="viz-kpi-grid cols-2">
+          <div class="viz-kpi-card">
+            <div class="viz-kpi-k">WATER / LAND</div>
+            <div class="viz-kpi-v ${waterCls}">${waterPct}% / ${100 - waterPct}%</div>
+            <div class="viz-kpi-sub">${tm?.serverActiveClients || 1} client · ${Number(tm?.serverEventLoopLagMs || 0).toFixed(1)}ms lag</div>
+          </div>
+          <div class="viz-kpi-card">
+            <div class="viz-kpi-k">FLEET p95 LAT</div>
+            <div class="viz-kpi-v viz-c-err">${p95} ms</div>
+            <div class="viz-kpi-sub">avg ${t.avgLatencyMs || 0}ms · ${t.activeAgentsCount || 0} ag</div>
+          </div>
+          <div class="viz-kpi-card">
+            <div class="viz-kpi-k">TOKENS (IN / OUT)</div>
+            <div class="viz-kpi-v viz-c-pri">${formatTokenCompact(totIn)} / ${formatTokenCompact(totOut)}</div>
+            <div class="viz-kpi-sub viz-c-ok">Cache ${cachePct}% · ${t.toolCallsCount || 0} tools</div>
+          </div>
+          <div class="viz-kpi-card">
+            <div class="viz-kpi-k">CODE CHURN</div>
+            <div class="viz-kpi-v"><span class="viz-c-ok">+${(t.linesAdded || 0).toLocaleString()}</span> <span class="viz-c-err">-${(t.linesRemoved || 0).toLocaleString()}</span></div>
+            <div class="viz-kpi-sub">${formatBytes(t.totalBytes || 0)} total</div>
+          </div>
+        </div>
+        ${topTools.length > 0 ? `
+          <div class="viz-det-box">
+            <div class="viz-det-box-title">FLEET TOP TOOLS</div>
+            ${topTools.map((tool) => `
+              <div class="viz-tool-row">
+                <span class="truncate" title="${escapeHtml(tool.name)}">${escapeHtml(tool.name)}</span>
+                <div class="viz-tool-track"><div class="viz-tool-fill" style="width:${Math.round(((tool.count || 0) / maxTool) * 100)}%"></div></div>
+                <span class="text-right">${tool.count}</span>
+              </div>
+            `).join('')}
+          </div>
+        ` : ''}
+      `;
+      return;
+    }
+
+    const rawStream = store.streamsById.get(store.focusedRepoId);
+    if (!rawStream) return;
+    const snap = view.visibleStreams.find((s) => s.repoId === store.focusedRepoId) || rawStream;
+    const m = snap.windowMetrics || snap.displayMetrics || {};
+    const dm = snap.displayMetrics || m;
+    const inTok = m.totalInputTokens ?? dm.totalInputTokens ?? 0;
+    const outTok = m.totalOutputTokens ?? dm.totalOutputTokens ?? 0;
+    const cacheTok = m.totalCacheReadTokens ?? dm.totalCacheReadTokens ?? 0;
+    const cachePct = inTok > 0 ? Math.round((cacheTok / inTok) * 100) : 0;
+    const p50 = m.p50LatencyMs ?? dm.p50LatencyMs ?? m.avgLatencyMs ?? 0;
+    const p95 = m.p95LatencyMs ?? dm.p95LatencyMs ?? m.avgLatencyMs ?? 0;
+    const maxL = m.maxLatencyMs ?? dm.maxLatencyMs ?? p95;
+    const vMeta = this.actions.get3DStreamMeta?.(snap.repoId);
+    const agentsCount = vMeta ? vMeta.activeAgents : Math.max(dm.activeAgentsCount || 0, m.activeTasksCount || 0);
+    const consumersCount = vMeta ? vMeta.planetSatellites : Math.max(1, Object.keys(m.harnesses || dm.harnesses || {}).length);
+    const addL = m.linesAdded ?? dm.linesAdded ?? 0;
+    const delL = m.linesRemoved ?? dm.linesRemoved ?? 0;
+    const kpiE = dm.officerKpis?.engineering ?? '—';
+    const kpiS = dm.officerKpis?.security ?? '—';
+    const kpiB = dm.officerKpis?.bridge ?? '—';
+    const health = dm.healthScore ?? 100;
+    const sessions = (dm.sessions || []).slice(0, 4);
+    const topTools = (m.topTools?.length ? m.topTools : dm.topTools || []).slice(0, 5);
+    const maxTool = Math.max(1, ...topTools.map((x) => x.count || 0));
+
+    const sig = `focus:${snap.repoId}:${modeLabel}:${m.totalEvents}:${p50}:${p95}:${inTok}:${outTok}:${addL}:${delL}:${agentsCount}:${consumersCount}:${sessions.length}:${topTools.length}`;
+    if (sig === this.lastFocusDetailsSig) return;
+    this.lastFocusDetailsSig = sig;
+
+    el.innerHTML = `
+      <div class="viz-det-head">
+        <div>
+          <div class="viz-det-eyebrow">${escapeHtml((snap.tenantName || '').toUpperCase())} / ${escapeHtml((snap.groupName || '').toUpperCase())}</div>
+          <h2 class="viz-det-title">${escapeHtml(snap.name)}</h2>
+        </div>
+        <div class="viz-det-head-actions">
+          <button type="button" class="btn btn-xs btn-hud" id="viz-det-inspect-btn" title="Open full Stream Inspector (RBAC / Emit)">Inspect</button>
+          <button type="button" class="icon-btn" id="viz-det-unfocus-btn" title="Return to 3D Overview [Esc]" aria-label="Unfocus stream">${svgGlyph('close', 'glyph glyph-xs')}</button>
+        </div>
+      </div>
+
+      <div class="viz-kpi-grid">
+        <div class="viz-kpi-card">
+          <div class="viz-kpi-k">p50 / p95</div>
+          <div class="viz-kpi-v">${p50} / <span class="viz-c-err">${p95}ms</span></div>
+          <div class="viz-kpi-sub">max ${maxL}ms · HP ${health}</div>
+        </div>
+        <div class="viz-kpi-card">
+          <div class="viz-kpi-k">TOKENS</div>
+          <div class="viz-kpi-v viz-c-pri">${formatTokenCompact(inTok)} in</div>
+          <div class="viz-kpi-sub viz-c-ok">${formatTokenCompact(outTok)} · ${cachePct}%</div>
+        </div>
+        <div class="viz-kpi-card">
+          <div class="viz-kpi-k">AGENTS / SAT</div>
+          <div class="viz-kpi-v viz-c-warn">${agentsCount} people</div>
+          <div class="viz-kpi-sub viz-c-pri">${consumersCount} satellites</div>
+        </div>
+      </div>
+
+      <div class="viz-kpi-grid cols-2">
+        <div class="viz-kpi-card">
+          <div class="viz-kpi-k">CODE CHURN &amp; SIZE</div>
+          <div class="viz-kpi-v"><span class="viz-c-ok">+${addL.toLocaleString()}</span> <span class="viz-c-err">-${delL.toLocaleString()}</span></div>
+          <div class="viz-kpi-sub">${formatBytes(dm.totalBytes || m.totalBytes || 0)} · ${dm.activeSessionsCount || sessions.length} chats</div>
+        </div>
+        <div class="viz-kpi-card">
+          <div class="viz-kpi-k">KPI (E / S / B)</div>
+          <div class="viz-kpi-v viz-c-ok">${kpiE} / ${kpiS} / ${kpiB}</div>
+          <div class="viz-kpi-sub">${m.toolCallsCount ?? dm.toolCallsCount ?? 0} tool calls</div>
+        </div>
+      </div>
+
+      <div class="viz-det-actions mono-stat">
+        <button type="button" id="viz-det-quake-btn" class="viz3d-geo-btn is-err">Sim Quake Here</button>
+        <button type="button" id="viz-det-tsunami-btn" class="viz3d-geo-btn is-pri">Sim Tsunami Here</button>
+      </div>
+
+      ${sessions.length > 0 ? `
+        <div class="viz-det-box">
+          <div class="viz-det-box-title">ACTIVE CHATS &amp; SESSIONS (${dm.activeSessionsCount || sessions.length})</div>
+          ${sessions.map((cs) => `
+            <div class="viz-session-row">
+              <span class="truncate" title="${escapeHtml(cs.lastSummary || cs.sessionId)}">${escapeHtml(cs.sessionId)}</span>
+              <span class="viz-c-pri">${formatTokenCompact((cs.inputTokens || 0) + (cs.outputTokens || 0))} · ${cs.toolCallsCount || 0}t</span>
+            </div>
+          `).join('')}
+        </div>
+      ` : ''}
+
+      ${topTools.length > 0 ? `
+        <div class="viz-det-box">
+          <div class="viz-det-box-title">TOP TOOLS</div>
+          ${topTools.map((tool) => `
+            <div class="viz-tool-row">
+              <span class="truncate" title="${escapeHtml(tool.name)}">${escapeHtml(tool.name)}</span>
+              <div class="viz-tool-track"><div class="viz-tool-fill" style="width:${Math.round(((tool.count || 0) / maxTool) * 100)}%"></div></div>
+              <span class="text-right">${tool.count}</span>
+            </div>
+          `).join('')}
+        </div>
+      ` : ''}
+    `;
+
+    $('viz-det-inspect-btn')?.addEventListener('click', () => this.actions.onInspectStream?.(snap.repoId));
+    $('viz-det-unfocus-btn')?.addEventListener('click', () => this.actions.onClearFocus?.());
+    $('viz-det-quake-btn')?.addEventListener('click', () => this.actions.onSimQuake?.(snap.repoId));
+    $('viz-det-tsunami-btn')?.addEventListener('click', () => this.actions.onSimTsunami?.(snap.repoId));
   }
 
   renderPointOfInterestCallout(view, store) {
@@ -812,6 +1010,35 @@ export class BridgeRenderer {
       `;
     }
 
+    // High-resolution domain telemetry detail (decomposed toolCalls[], diffs, git/exec/lesson fields)
+    const tel = ev.telemetry;
+    let hiResHtml = '';
+    if (tel) {
+      const parts = [];
+      if (Array.isArray(tel.toolCalls) && tel.toolCalls.length > 0) {
+        parts.push(`
+          <div class="poi-tool-list">
+            ${tel.toolCalls.slice(0, 4).map((tc) => `
+              <div class="poi-tool-item">
+                <span class="viz-c-warn">${escapeHtml(tc.name)}</span>
+                <span class="truncate">${escapeHtml(tc.argsPreview || '')}</span>
+                <span class="${tc.status === 'error' ? 'viz-c-err' : 'viz-c-ok'}">${tc.durationMs !== undefined ? `${tc.durationMs}ms` : tc.status || 'ok'}</span>
+              </div>
+            `).join('')}
+          </div>
+        `);
+      }
+      if (tel.diffPreview) {
+        parts.push(`<pre class="poi-diff-pre">${escapeHtml(tel.diffPreview.slice(0, 240))}</pre>`);
+      } else if (tel.stdoutExcerpt) {
+        parts.push(`<pre class="poi-diff-pre">${escapeHtml(tel.stdoutExcerpt.slice(0, 220))}</pre>`);
+      }
+      if (tel.preventionRule) {
+        parts.push(`<div class="poi-lineage mono-stat"><span class="viz-c-warn">Rule:</span> ${escapeHtml(tel.preventionRule.slice(0, 160))}</div>`);
+      }
+      hiResHtml = parts.join('');
+    }
+
     panel.innerHTML = `
       <div class="poi-top">
         <span class="poi-mode poi-mode-${mode.toLowerCase()}">${mode}</span>
@@ -819,9 +1046,10 @@ export class BridgeRenderer {
         <code class="poi-code">${escapeHtml(shortEventLabel(ev))} #${ev.sourceSeq}</code>
         <span class="poi-time mono-stat">${formatClockTime(ev.ingestedAt)}</span>
       </div>
-      <div class="poi-stream">${escapeHtml(stream?.name || target.repoId)} <span class="poi-sub">· ${escapeHtml(ev.harness)} · <span class="poi-size" title="Event size (upwards green bar)">↑${formatBytes(evSize)}</span> <span class="poi-lat" title="Ingest latency (downwards red bar)">↓${evLat}ms</span></span></div>
+      <div class="poi-stream">${escapeHtml(stream?.name || target.repoId)} <span class="poi-sub">· ${escapeHtml(ev.harness)}${tel?.model ? ` · ${escapeHtml(tel.model)}` : ''} · <span class="poi-size" title="Event size (upwards green bar)">↑${formatBytes(evSize)}</span> <span class="poi-lat" title="Ingest latency (downwards red bar)">↓${evLat}ms</span>${tel?.totalTokens ? ` · <span class="viz-c-pri">${formatTokenCompact(tel.totalTokens)} tok</span>` : ''}</span></div>
       <div class="poi-summary" title="${escapeHtml(ev.summary)}">${escapeHtml(ev.summary)}</div>
       ${lineageHtml}
+      ${hiResHtml}
       <div class="poi-foot">
         <span class="mono-stat">${escapeHtml(shortHash(ev.sourceHash, 10))}${firstPath ? ` · ${escapeHtml(firstPath)}` : ''}</span>
         <div class="poi-actions">
@@ -1537,10 +1765,26 @@ export class BridgeRenderer {
       taskTree: q('taskTree')
     };
 
-    refs.nameBtn.addEventListener('click', () => this.actions.onInspectStream(stream.repoId));
-    refs.inspectBtn.addEventListener('click', () => this.actions.onInspectStream(stream.repoId));
-    refs.pauseBtn.addEventListener('click', () => this.actions.onToggleStreamPause(stream.repoId));
-    refs.focusBtn.addEventListener('click', () => this.actions.onFocusStream(stream.repoId));
+    refs.nameBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      this.actions.onFocusStream(stream.repoId);
+    });
+    refs.rowEl.addEventListener('click', (e) => {
+      if (e.target.closest('button, a, input, select')) return;
+      this.actions.onFocusStream(stream.repoId);
+    });
+    refs.inspectBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      this.actions.onInspectStream(stream.repoId);
+    });
+    refs.pauseBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      this.actions.onToggleStreamPause(stream.repoId);
+    });
+    refs.focusBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      this.actions.onFocusStream(stream.repoId);
+    });
     refs.archiveBtn.addEventListener('click', (e) => {
       e.stopPropagation();
       this.actions.onArchiveStream?.(stream.repoId);

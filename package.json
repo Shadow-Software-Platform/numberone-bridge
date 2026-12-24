@@ -40,7 +40,8 @@
     "access": "public"
   },
   "scripts": {
-    "build": "tsc -p tsconfig.json && node -e \"import('node:fs/promises').then(fs => Promise.all([fs.chmod('dist/cli.js', 0o755), fs.chmod('dist/viewer/cli.js', 0o755)]))\"",
+    "build:ui-3d": "node scripts/build-ui-3d.mjs",
+    "build": "tsc -p tsconfig.json && npm run build:ui-3d && node -e \"import('node:fs/promises').then(fs => Promise.all([fs.chmod('dist/cli.js', 0o755), fs.chmod('dist/viewer/cli.js', 0o755)]))\"",
     "dev": "tsx src/cli.ts serve --demo",
     "start": "node dist/cli.js serve",
     "viewer": "node dist/viewer/cli.js",
@@ -81,7 +82,9 @@
   },
   "devDependencies": {
     "@types/node": "^26.6.12",
+    "esbuild": "^0.28.2",
     "fast-check": "^5.0.1",
+    "three": "^0.188.0",
     "tsx": "^4.23.16",
     "typescript": "^7.0.2",
     "vitest": "^5.1.1"

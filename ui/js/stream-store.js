@@ -5,8 +5,8 @@ import {
   resolveTimeRange
 } from './time-range.js';
 
-const BUCKET_WINDOW_MS = 10_000;
-const BUCKET_COUNT = 24;
+const BUCKET_WINDOW_MS = 4_000;
+const BUCKET_COUNT = 60;
 const MAX_EVENTS_PER_STREAM = 5_000;
 const MAX_PAUSED_BUFFER = 500;
 const MAX_WIRE_FRAMES = 200;
@@ -36,7 +36,13 @@ export function annotateEventMeta(ev) {
     ev._tsMs = Date.parse(ev.ingestedAt || ev.sourceTimestamp || '');
   }
   if (ev._latMs === undefined) {
-    if (typeof ev.latencyMs === 'number' && Number.isFinite(ev.latencyMs)) {
+    if (typeof ev.durationMs === 'number' && Number.isFinite(ev.durationMs)) {
+      ev._latMs = Math.max(0, Math.round(ev.durationMs));
+    } else if (typeof ev.promptTrace?.latencyMs === 'number' && Number.isFinite(ev.promptTrace.latencyMs)) {
+      ev._latMs = Math.max(0, Math.round(ev.promptTrace.latencyMs));
+    } else if (typeof ev.telemetry?.latencyMs === 'number' && Number.isFinite(ev.telemetry.latencyMs)) {
+      ev._latMs = Math.max(0, Math.round(ev.telemetry.latencyMs));
+    } else if (typeof ev.latencyMs === 'number' && Number.isFinite(ev.latencyMs)) {
       ev._latMs = Math.max(0, Math.round(ev.latencyMs));
     } else {
       const ing = Date.parse(ev.ingestedAt || '');
@@ -319,6 +325,14 @@ function computeStreamWindowMetrics(stream, windowEvents, windowTasks, bounds, h
   let totalBytes = 0;
   let latencySum = 0;
   let latencyCount = 0;
+  const latSamples = [];
+  let totalInputTokens = 0;
+  let totalOutputTokens = 0;
+  let totalCacheReadTokens = 0;
+  let toolCallsCount = 0;
+  const toolCounts = new Map();
+  let linesAdded = 0;
+  let linesRemoved = 0;
   let lessonsCount = 0;
   let decisionsCount = 0;
   let directivesCount = 0;
@@ -335,6 +349,20 @@ function computeStreamWindowMetrics(stream, windowEvents, windowTasks, bounds, h
     if (lat > 0) {
       latencySum += lat;
       latencyCount++;
+      latSamples.push(lat);
+    }
+    const tel = ev.telemetry;
+    if (tel) {
+      totalInputTokens += tel.inputTokens || 0;
+      totalOutputTokens += tel.outputTokens || 0;
+      totalCacheReadTokens += tel.cacheReadTokens || 0;
+      const tcCount = tel.toolCallCount || tel.toolCalls?.length || 0;
+      toolCallsCount += tcCount;
+      for (const tc of tel.toolCalls || []) {
+        if (tc?.name) toolCounts.set(tc.name, (toolCounts.get(tc.name) || 0) + 1);
+      }
+      linesAdded += tel.linesAdded || tel.insertions || 0;
+      linesRemoved += tel.linesRemoved || tel.deletions || 0;
     }
     if (ev.category && ev.category in categoryCounts) {
       categoryCounts[ev.category] += 1;
@@ -379,6 +407,16 @@ function computeStreamWindowMetrics(stream, windowEvents, windowTasks, bounds, h
   const spanMinutes = Math.max(1 / 60, bounds.spanMs / 60_000);
   const eventsPerMinute = Math.round((windowEvents.length / spanMinutes) * 100) / 100;
   const bytesPerMinute = Math.round(totalBytes / spanMinutes);
+  latSamples.sort((a, b) => a - b);
+  const p50LatencyMs = latSamples.length > 0 ? latSamples[Math.floor((latSamples.length - 1) * 0.5)] : base.p50LatencyMs ?? null;
+  const p95LatencyMs = latSamples.length > 0 ? latSamples[Math.floor((latSamples.length - 1) * 0.95)] : base.p95LatencyMs ?? null;
+  const maxLatencyMs = latSamples.length > 0 ? latSamples[latSamples.length - 1] : base.maxLatencyMs ?? null;
+  const topTools = toolCounts.size > 0
+    ? Array.from(toolCounts.entries()).sort((a, b) => b[1] - a[1]).slice(0, 8).map(([name, count]) => ({ name, count }))
+    : (base.topTools || []);
+  const resolvedInTok = totalInputTokens > 0 ? totalInputTokens : (base.totalInputTokens || 0);
+  const resolvedOutTok = totalOutputTokens > 0 ? totalOutputTokens : (base.totalOutputTokens || 0);
+  const resolvedCacheTok = totalCacheReadTokens > 0 ? totalCacheReadTokens : (base.totalCacheReadTokens || 0);
 
   return {
     ...base,
@@ -386,7 +424,18 @@ function computeStreamWindowMetrics(stream, windowEvents, windowTasks, bounds, h
     totalBytes,
     eventsPerMinute,
     bytesPerMinute,
-    avgLatencyMs: latencyCount > 0 ? Math.round(latencySum / latencyCount) : 0,
+    avgLatencyMs: latencyCount > 0 ? Math.round(latencySum / latencyCount) : (base.avgLatencyMs || 0),
+    p50LatencyMs,
+    p95LatencyMs,
+    maxLatencyMs,
+    totalInputTokens: resolvedInTok,
+    totalOutputTokens: resolvedOutTok,
+    totalCacheReadTokens: resolvedCacheTok,
+    totalTokens: resolvedInTok + resolvedOutTok,
+    toolCallsCount: toolCallsCount > 0 ? toolCallsCount : (base.toolCallsCount || 0),
+    topTools,
+    linesAdded: linesAdded > 0 ? linesAdded : (base.linesAdded || 0),
+    linesRemoved: linesRemoved > 0 ? linesRemoved : (base.linesRemoved || 0),
     eventCountsByCategory: categoryCounts,
     harnesses,
     lessonsCount,
@@ -424,6 +473,15 @@ function computeRollup(viewStreams, nowMs) {
   let activeTasksCount = 0;
   let totalTasksCount = 0;
   let subprocessesCount = 0;
+  let totalInputTokens = 0;
+  let totalOutputTokens = 0;
+  let totalCacheReadTokens = 0;
+  let toolCallsCount = 0;
+  let linesAdded = 0;
+  let linesRemoved = 0;
+  let activeAgentsCount = 0;
+  const p95Samples = [];
+  const toolTotals = new Map();
   let lastActivityAt = null;
   let latencySum = 0;
   let latencyCount = 0;
@@ -449,6 +507,19 @@ function computeRollup(viewStreams, nowMs) {
     activeTasksCount += m.activeTasksCount || 0;
     totalTasksCount += m.totalTasksCount || 0;
     subprocessesCount += m.subprocessesCount || 0;
+    activeAgentsCount += m.activeAgentsCount || 0;
+    totalInputTokens += m.totalInputTokens || 0;
+    totalOutputTokens += m.totalOutputTokens || 0;
+    totalCacheReadTokens += m.totalCacheReadTokens || 0;
+    toolCallsCount += m.toolCallsCount || 0;
+    linesAdded += m.linesAdded || 0;
+    linesRemoved += m.linesRemoved || 0;
+    if (typeof m.p95LatencyMs === 'number' && Number.isFinite(m.p95LatencyMs)) {
+      p95Samples.push(m.p95LatencyMs);
+    }
+    for (const tc of m.topTools || []) {
+      toolTotals.set(tc.name, (toolTotals.get(tc.name) || 0) + (tc.count || 0));
+    }
 
     const evList = s.windowEvents || s.displayEvents || [];
     for (const ev of evList.slice(-32)) {
@@ -475,6 +546,13 @@ function computeRollup(viewStreams, nowMs) {
     .slice(0, 6)
     .map(([harness, count]) => ({ harness, count }));
 
+  const topTools = Array.from(toolTotals.entries())
+    .sort((a, b) => b[1] - a[1])
+    .slice(0, 8)
+    .map(([name, count]) => ({ name, count }));
+  p95Samples.sort((a, b) => a - b);
+  const p95LatencyMs = p95Samples.length > 0 ? p95Samples[Math.floor((p95Samples.length - 1) * 0.95)] : null;
+
   return {
     streamCount: viewStreams.length,
     hotStreamCount,
@@ -484,6 +562,16 @@ function computeRollup(viewStreams, nowMs) {
     eventsPerMinute: Math.round(eventsPerMinute * 100) / 100,
     bytesPerMinute: Math.round(bytesPerMinute),
     avgLatencyMs: latencyCount > 0 ? Math.round(latencySum / latencyCount) : 0,
+    p95LatencyMs,
+    totalInputTokens,
+    totalOutputTokens,
+    totalCacheReadTokens,
+    totalTokens: totalInputTokens + totalOutputTokens,
+    toolCallsCount,
+    topTools,
+    linesAdded,
+    linesRemoved,
+    activeAgentsCount,
     verifiedChainCount,
     lessonsCount,
     decisionsCount,

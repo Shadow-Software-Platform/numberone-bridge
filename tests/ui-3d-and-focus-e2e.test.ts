@@ -1,0 +1,241 @@
+import { spawn } from 'node:child_process';
+import fs from 'node:fs';
+import fsp from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import { afterEach, describe, expect, it } from 'vitest';
+import { BridgeEngine } from '../src/engine/bridge-engine.js';
+import { BridgeHttpServer } from '../src/server/http-server.js';
+import { BridgeStreamSimulator } from '../src/simulator/stream-simulator.js';
+
+const tempDirs: string[] = [];
+const activeServers: BridgeHttpServer[] = [];
+
+function findChrome(): string | null {
+  const envBin = process.env.CHROME_BIN || process.env.CHROMIUM_BIN;
+  if (envBin && fs.existsSync(envBin)) return envBin;
+  const candidates =
+    process.platform === 'win32'
+      ? [
+          'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe',
+          'C:\\Program Files (x86)\\Google\\Chrome\\Application\\chrome.exe'
+        ]
+      : [
+          '/usr/bin/google-chrome',
+          '/usr/bin/google-chrome-stable',
+          '/usr/bin/chromium',
+          '/usr/bin/chromium-browser'
+        ];
+  return candidates.find((p) => fs.existsSync(p)) ?? null;
+}
+
+afterEach(async () => {
+  while (activeServers.length > 0) {
+    await activeServers.pop()!.close();
+  }
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop()!;
+    try {
+      await fsp.rm(dir, { recursive: true, force: true, maxRetries: 6, retryDelay: 120 });
+    } catch {
+      // Ignore transient OS file-handle release race on temp profile cleanup
+    }
+  }
+});
+
+describe('Production Three.js 3-Mode Bridge UI, Click-to-Focus & Non-Grid Telemetry E2E', () => {
+  it('serves local /vendor/three-runtime.js + /js/bridge-3d-stage.js and synchronizes bottom-grid click-to-focus with high-res Visualization Details', async () => {
+    const dataDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'n1-bridge-3de2e-'));
+    tempDirs.push(dataDir);
+
+    const engine = new BridgeEngine({ dataDir, sse: { heartbeatMs: 60_000 } });
+    const simulator = new BridgeStreamSimulator(engine);
+    const server = new BridgeHttpServer({
+      engine,
+      host: '127.0.0.1',
+      port: 0,
+      auth: { adminToken: 'admin-tok', allowDevHeaderAuth: true },
+      simulator
+    });
+    activeServers.push(server);
+
+    const { url } = await server.listen();
+    await simulator.seedDemoTopologyIfEmpty();
+    await simulator.emitBurst(12);
+
+    // 1. Verify local zero-CDN Three.js vendor runtime & 3D stage module serve cleanly
+    const vendorRes = await fetch(`${url}/vendor/three-runtime.js`);
+    expect(vendorRes.status).toBe(200);
+    expect(vendorRes.headers.get('content-type')).toContain('application/javascript');
+    const stageRes = await fetch(`${url}/js/bridge-3d-stage.js`);
+    expect(stageRes.status).toBe(200);
+
+    // Verify path traversal guard on /vendor/
+    const travRes = await fetch(`${url}/vendor/..%2Fpackage.json`);
+    expect(travRes.status).toBe(403);
+
+    const chromeBin = findChrome();
+    if (!chromeBin) return;
+
+    const profileDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'n1-bridge-3dcdp-'));
+    tempDirs.push(profileDir);
+
+    const proc = spawn(
+      chromeBin,
+      [
+        '--headless=new',
+        '--no-sandbox',
+        '--disable-setuid-sandbox',
+        '--disable-gpu',
+        '--disable-dev-shm-usage',
+        '--remote-debugging-port=0',
+        `--user-data-dir=${profileDir}`,
+        '--window-size=1440,920',
+        'about:blank'
+      ],
+      { stdio: ['ignore', 'pipe', 'pipe'] }
+    );
+
+    try {
+      const portFile = path.join(profileDir, 'DevToolsActivePort');
+      const wsUrl = await new Promise<string>((resolve, reject) => {
+        const deadline = Date.now() + 20_000;
+        const timer = setInterval(async () => {
+          if (Date.now() > deadline) {
+            clearInterval(timer);
+            reject(new Error('Timed out waiting for Chrome DevToolsActivePort'));
+            return;
+          }
+          if (fs.existsSync(portFile)) {
+            const lines = fs.readFileSync(portFile, 'utf8').trim().split(/\r?\n/);
+            const port = Number(lines[0]);
+            if (port > 0) {
+              clearInterval(timer);
+              const list = (await (await fetch(`http://127.0.0.1:${port}/json/list`)).json()) as Array<{
+                type: string;
+                webSocketDebuggerUrl?: string;
+              }>;
+              const page = list.find((x) => x.type === 'page' && x.webSocketDebuggerUrl);
+              resolve(page!.webSocketDebuggerUrl!);
+            }
+          }
+        }, 100);
+      });
+
+      const ws = new WebSocket(wsUrl);
+      await new Promise<void>((r) => ws.addEventListener('open', () => r(), { once: true }));
+      let nextId = 1;
+      const pending = new Map<number, (val: Record<string, unknown>) => void>();
+      const errors: string[] = [];
+      ws.addEventListener('message', (evt) => {
+        const msg = JSON.parse(String(evt.data)) as {
+          id?: number;
+          result?: Record<string, unknown>;
+          method?: string;
+          params?: Record<string, unknown>;
+        };
+        if (msg.id && pending.has(msg.id)) {
+          const fn = pending.get(msg.id)!;
+          pending.delete(msg.id);
+          fn(msg.result ?? {});
+        }
+        if (msg.method === 'Runtime.exceptionThrown') {
+          errors.push(JSON.stringify(msg.params));
+        }
+        if (msg.method === 'Runtime.consoleAPICalled' && msg.params?.type === 'error') {
+          errors.push(JSON.stringify(msg.params.args));
+        }
+      });
+
+      const send = (method: string, params: Record<string, unknown> = {}) =>
+        new Promise<Record<string, unknown>>((resolve) => {
+          const id = nextId++;
+          pending.set(id, resolve);
+          ws.send(JSON.stringify({ id, method, params }));
+        });
+      const evalJs = async <T = unknown>(expression: string): Promise<T> => {
+        const res = await send('Runtime.evaluate', { expression, returnByValue: true, awaitPromise: true });
+        return (res.result as { value?: T })?.value as T;
+      };
+
+      await send('Page.enable');
+      await send('Runtime.enable');
+      await send('Page.navigate', { url });
+
+      // Wait for SSE hydration and stream rows in bottom grid
+      const deadline = Date.now() + 12_000;
+      let rowCount = 0;
+      while (Date.now() < deadline) {
+        rowCount = await evalJs<number>('document.querySelectorAll(".stream-entry[data-repo-id]").length');
+        if (rowCount >= 6) break;
+        await new Promise((r) => setTimeout(r, 150));
+      }
+      expect(rowCount).toBeGreaterThanOrEqual(6);
+
+      // Verify initial Fleet Telemetry Details panel renders non-grid metrics & 70% green water ratio
+      const fleetText = await evalJs<string>('document.getElementById("viz-focus-details")?.textContent || ""');
+      expect(fleetText).toContain('WATER / LAND');
+      expect(fleetText).toContain('70% / 30%');
+      expect(fleetText).toContain('TOKENS');
+      expect(fleetText).toContain('CODE CHURN');
+
+      // Click first bottom-grid row -> verifies click-to-focus updates focused row + non-grid details panel WITHOUT opening blocking drawer
+      const firstRepoId = await evalJs<string>(
+        'document.querySelector(".stream-entry[data-repo-id]")?.dataset.repoId || ""'
+      );
+      expect(firstRepoId).toBeTruthy();
+
+      await evalJs(`document.querySelector('.stream-entry[data-repo-id="${firstRepoId}"] .matrix-row').click()`);
+      await new Promise((r) => setTimeout(r, 250));
+
+      const focusCheck = await evalJs<{
+        focusedRow: boolean;
+        drawerOpen: boolean;
+        detailsText: string;
+        clearBtnVisible: boolean;
+      }>(`({
+        focusedRow: document.querySelector('.stream-entry[data-repo-id="${firstRepoId}"] .matrix-row')?.classList.contains('is-focused') || false,
+        drawerOpen: document.getElementById('inspector-drawer')?.classList.contains('is-open') || false,
+        detailsText: document.getElementById('viz-focus-details')?.textContent || '',
+        clearBtnVisible: !(document.getElementById('viz3d-clear-focus-btn')?.hidden ?? true)
+      })`);
+
+      expect(focusCheck.focusedRow).toBe(true);
+      expect(focusCheck.drawerOpen).toBe(false);
+      expect(focusCheck.clearBtnVisible).toBe(true);
+      expect(focusCheck.detailsText).toContain('p50 / p95');
+      expect(focusCheck.detailsText).toContain('AGENTS / SAT');
+      expect(focusCheck.detailsText).toContain('Sim Quake Here');
+      expect(focusCheck.detailsText).toContain('Sim Tsunami Here');
+
+      // Clicking "Inspect" inside Visualization Details still opens the full Inspector Drawer cleanly
+      await evalJs('document.getElementById("viz-det-inspect-btn")?.click()');
+      await new Promise((r) => setTimeout(r, 200));
+      const inspectorOpen = await evalJs<boolean>(
+        'document.getElementById("inspector-drawer")?.classList.contains("is-open") || false'
+      );
+      expect(inspectorOpen).toBe(true);
+
+      // Zero console or page exceptions (including graceful --disable-gpu WebGL handling!)
+      expect(errors).toEqual([]);
+      ws.close();
+    } finally {
+      try {
+        proc.kill();
+      } catch {
+        // ignore
+      }
+      await new Promise<void>((resolve) => {
+        if (proc.exitCode !== null || proc.killed) {
+          setTimeout(resolve, 150);
+          return;
+        }
+        const timer = setTimeout(resolve, 1500);
+        proc.once('exit', () => {
+          clearTimeout(timer);
+          resolve();
+        });
+      });
+    }
+  }, 30_000);
+});
