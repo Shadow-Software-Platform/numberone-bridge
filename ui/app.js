@@ -437,9 +437,7 @@ const renderer = new BridgeRenderer({
     if (store.focusedRepoId) store.setFocusedRepo(null);
     bridge3DStage?.flyOverview(true);
   },
-  onSimQuake: (repoId) => bridge3DStage?.triggerEarthquake(repoId, true),
-  onSimTsunami: (repoId) => bridge3DStage?.triggerTsunami(repoId, true),
-  get3DState: () => bridge3DStage?.getState() || { mode: '2d', waterPct: 70 },
+  get3DState: () => bridge3DStage?.getState() || { mode: '2d', waterPct: 70, hydrologyLevel: 'GREEN', hydrologyDrivers: ['nominal'], quakeActive: null, tsunamiActive: null },
   get3DStreamMeta: (repoId) => bridge3DStage?.getStreamVisualMeta(repoId) || null,
   onHoverStream: (repoId) => store.setHoveredRepo(repoId),
   onUnlockPoint: () => store.setLockedPoint(null),
@@ -1165,18 +1163,39 @@ function wireTimeRangePicker() {
   return { isOpen, close, toggle };
 }
 
-function syncHydrologyReadout(stress) {
+function syncGeophysicsReadout(geo) {
   const el = $('viz3d-hydro-readout');
-  const slider = $('viz3d-stress-slider');
-  const clamped = Math.max(0, Math.min(1, Number(stress || 0)));
-  const waterPct = Math.round(70 - clamped * 55);
+  const quakeBadge = $('viz3d-quake-badge');
+  const tsunamiBadge = $('viz3d-tsunami-badge');
+  const stress = Math.max(0, Math.min(1, Number(geo?.stress || 0)));
+  const waterPct = typeof geo?.waterPct === 'number' ? geo.waterPct : Math.round(70 - stress * 55);
+  const level = geo?.level || (stress < 0.15 ? 'GREEN' : stress < 0.5 ? 'STRAIN' : 'DROUGHT');
+
   if (el) {
-    el.textContent =
-      clamped < 0.15 ? `WATER ${waterPct}% · GREEN` : clamped < 0.55 ? `WATER ${waterPct}% · STRAIN` : `WATER ${waterPct}% · DROUGHT`;
-    el.className = clamped < 0.15 ? 'viz3d-hydro-ok' : clamped < 0.55 ? 'viz3d-hydro-warn' : 'viz3d-hydro-err';
+    const driverNote =
+      level !== 'GREEN' && Array.isArray(geo?.drivers) && geo.drivers.length > 0 && geo.drivers[0] !== 'nominal'
+        ? ` · ${geo.drivers[0]}`
+        : '';
+    el.textContent = `WATER ${waterPct}% · ${level}${driverNote}`;
+    el.className = level === 'GREEN' ? 'viz3d-hydro-ok' : level === 'STRAIN' ? 'viz3d-hydro-warn' : 'viz3d-hydro-err';
   }
-  if (slider && Math.abs(Number(slider.value) - Math.round(clamped * 100)) > 2) {
-    slider.value = String(Math.round(clamped * 100));
+  if (quakeBadge) {
+    if (geo?.quakeActive) {
+      quakeBadge.hidden = false;
+      quakeBadge.textContent = `QUAKE · ${geo.quakeActive.reason} @ ${geo.quakeActive.streamName}`;
+    } else {
+      quakeBadge.hidden = true;
+      quakeBadge.textContent = '';
+    }
+  }
+  if (tsunamiBadge) {
+    if (geo?.tsunamiActive) {
+      tsunamiBadge.hidden = false;
+      tsunamiBadge.textContent = `TSUNAMI · ${geo.tsunamiActive.reason} @ ${geo.tsunamiActive.streamName}`;
+    } else {
+      tsunamiBadge.hidden = true;
+      tsunamiBadge.textContent = '';
+    }
   }
 }
 
@@ -1230,33 +1249,6 @@ function wire3DControls() {
   };
   $('viz3d-prev-btn')?.addEventListener('click', () => stepFocus(-1));
   $('viz3d-next-btn')?.addEventListener('click', () => stepFocus(1));
-
-  $('viz3d-stress-slider')?.addEventListener('input', (e) => {
-    const v = Number(e.target.value) / 100;
-    bridge3DStage?.setStressOverride(v);
-    syncHydrologyReadout(v);
-    renderer.renderFocusDetailsPanel(store.getCachedView(Date.now()), store, transport.getMetrics());
-  });
-  $('viz3d-btn-green')?.addEventListener('click', () => {
-    bridge3DStage?.setStressOverride(null);
-    if (bridge3DStage) {
-      bridge3DStage.quakeActive = null;
-      bridge3DStage.tsunamiActive = null;
-    }
-    syncHydrologyReadout(0);
-    renderer.renderFocusDetailsPanel(store.getCachedView(Date.now()), store, transport.getMetrics());
-  });
-  $('viz3d-btn-drought')?.addEventListener('click', () => {
-    bridge3DStage?.setStressOverride(0.8);
-    syncHydrologyReadout(0.8);
-    renderer.renderFocusDetailsPanel(store.getCachedView(Date.now()), store, transport.getMetrics());
-  });
-  $('viz3d-btn-quake')?.addEventListener('click', () => {
-    bridge3DStage?.triggerEarthquake(store.focusedRepoId || null, true);
-  });
-  $('viz3d-btn-tsunami')?.addEventListener('click', () => {
-    bridge3DStage?.triggerTsunami(store.focusedRepoId || null, true);
-  });
 }
 
 function wireEvents() {
@@ -2046,10 +2038,13 @@ function bootstrap() {
         sync3DModeUi(mode, webglReady);
         renderer.renderFocusDetailsPanel(store.getCachedView(Date.now()), store, transport.getMetrics());
       },
-      onFpsUpdate: (fpsText, stress) => {
+      onGeophysicsUpdate: (geo) => {
+        syncGeophysicsReadout(geo);
+      },
+      onFpsUpdate: (fpsText, geo) => {
         const fpsEl = $('viz3d-fps-readout');
         if (fpsEl) fpsEl.textContent = fpsText;
-        syncHydrologyReadout(stress);
+        syncGeophysicsReadout(geo);
       },
       onFallback2D: () => {
         sync3DModeUi('2d', false);

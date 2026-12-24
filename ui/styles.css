@@ -707,40 +707,44 @@ code, pre, .mono-stat {
   right: 10px;
   z-index: 14;
   display: inline-flex;
-  align-items: center;
-  gap: 5px;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 4px;
+  max-width: 44%;
+  font-size: 0.67rem;
+  pointer-events: none;
+}
+
+.viz3d-hydro-ok,
+.viz3d-hydro-warn,
+.viz3d-hydro-err {
   padding: 3px 8px;
   border-radius: 6px;
   border: 1px solid var(--border-subtle);
-  background: color-mix(in srgb, var(--bg-surface) 86%, transparent);
+  background: color-mix(in srgb, var(--bg-surface) 88%, transparent);
   backdrop-filter: blur(10px);
-  font-size: 0.67rem;
+  font-weight: 600;
 }
+.viz3d-hydro-ok { color: var(--accent-emerald); }
+.viz3d-hydro-warn { color: var(--accent-amber); }
+.viz3d-hydro-err { color: var(--accent-coral); }
 
-.viz3d-geo-bar input[type="range"] {
-  width: 64px;
-  accent-color: var(--accent-cyan);
-  cursor: pointer;
-}
-
-.viz3d-hydro-ok { color: var(--accent-emerald); font-weight: 600; }
-.viz3d-hydro-warn { color: var(--accent-amber); font-weight: 600; }
-.viz3d-hydro-err { color: var(--accent-coral); font-weight: 600; }
-
-.viz3d-geo-btn {
-  padding: 2px 6px;
-  border-radius: 4px;
-  border: 1px solid var(--border-subtle);
-  background: var(--bg-canvas);
+.viz3d-event-pill {
+  padding: 2px 7px;
+  border-radius: 5px;
+  border: 1px solid color-mix(in srgb, currentColor 65%, transparent);
+  background: color-mix(in srgb, currentColor 14%, var(--bg-surface));
+  backdrop-filter: blur(10px);
   font-family: var(--font-mono);
-  font-size: 0.65rem;
-  cursor: pointer;
+  font-size: 0.63rem;
+  font-weight: 600;
+  white-space: nowrap;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
-.viz3d-geo-btn.is-ok { color: var(--accent-emerald); }
-.viz3d-geo-btn.is-warn { color: var(--accent-amber); }
-.viz3d-geo-btn.is-err { color: var(--accent-coral); }
-.viz3d-geo-btn.is-pri { color: var(--accent-cyan); }
-.viz3d-geo-btn:hover { border-color: currentColor; }
+.viz3d-event-pill.is-err { color: var(--accent-coral); }
+.viz3d-event-pill.is-pri { color: var(--accent-cyan); }
 
 .viz3d-nav-bar {
   position: absolute;
@@ -852,13 +856,32 @@ code, pre, .mono-stat {
 .viz-c-warn { color: var(--accent-amber); }
 .viz-c-err { color: var(--accent-coral); }
 
-.viz-det-actions {
-  display: flex;
-  gap: 0.35rem;
+.viz-geo-strip {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 0.36rem;
 }
 
-.viz-det-actions button {
-  flex: 1;
+.viz-geo-cell {
+  padding: 0.32rem 0.46rem;
+  border-radius: 6px;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-canvas);
+  font-family: var(--font-mono);
+  font-size: 0.64rem;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.viz-geo-cell.is-quake {
+  border-color: color-mix(in srgb, var(--accent-coral) 62%, var(--border-subtle));
+  background: color-mix(in srgb, var(--accent-coral) 10%, var(--bg-canvas));
+}
+
+.viz-geo-cell.is-tsunami {
+  border-color: color-mix(in srgb, var(--accent-cyan) 62%, var(--border-subtle));
+  background: color-mix(in srgb, var(--accent-cyan) 10%, var(--bg-canvas));
 }
 
 .viz-det-box {

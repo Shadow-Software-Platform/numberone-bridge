@@ -1,4 +1,9 @@
 import { escapeHtml } from './formatters.js';
+import {
+  classifySeismicEvent,
+  classifyTsunamiSurge,
+  computeLiveDroughtStress
+} from './geophysical-telemetry.js';
 import { computeActivityStatus } from './stream-store.js';
 
 // Deterministic shared 3D value noise (matched 1:1 with GPU 2048x1024 bake shader)
@@ -232,12 +237,15 @@ export class Bridge3DStage {
 
     this.topologySig = '';
     this.lastFocusedRepoId = null;
-    this.stressOverride = null; // null = live telemetry-driven, 0..1 = manual override
     this.effectiveStress = 0;
-    this.quakeActive = null; // { streamId, tenantId, epicenter, startTime, duration }
-    this.tsunamiActive = null; // { streamId, tenantId, epicenter, startTime, duration }
-    this.lastCrashesTotal = 0;
-    this.lastBurstSeq = 0;
+    this.smoothedStress = 0;
+    this.hydrology = { stress: 0, waterPct: 70, landPct: 30, level: 'GREEN', drivers: ['nominal'] };
+    this.quakeActive = null; // { streamId, streamName, tenantId, eventType, reason, summary, magnitude, epicenter, startTime, duration }
+    this.tsunamiActive = null; // { streamId, streamName, tenantId, eventType, reason, summary, intensity, epicenter, startTime, duration }
+    this.geoHydrated = false;
+    this.lastGeoBridgeSeq = 0;
+    this.lastChainByStream = new Map();
+    this.recentArrivalsByStream = new Map();
     this.fpsText = 'THREE · -- fps';
 
     this.camAnim = {
@@ -722,45 +730,145 @@ export class Bridge3DStage {
   }
 
   syncFromStore(nowMs = Date.now(), transportMetrics = null) {
-    if (!this.webglReady) return;
     const dataset = this._collectDataset(nowMs);
     this._latestDataset = dataset;
 
-    // Live stress calculation from Bridge server lag, write queue, & p95 latency
-    // Healthy green deadband keeps water strictly at 70% until genuine resource strain occurs
-    const lag = Number(transportMetrics?.serverEventLoopLagMs || 0);
-    const queue = Number(transportMetrics?.serverWriteQueueDepth || 0);
-    const p95 = Number(dataset.view?.totals?.p95LatencyMs || dataset.view?.totals?.avgLatencyMs || 0);
-    const lagStress = Math.max(0, lag - 25) / 140;
-    const queueStress = Math.max(0, queue - 8) / 64;
-    const latStress = Math.max(0, p95 - 650) / 1600;
-    const liveStress = Math.min(1, lagStress + queueStress + latStress);
-    this.effectiveStress = this.stressOverride !== null ? this.stressOverride : liveStress;
+    // Rebuild 3D topology first when WebGL is active so country epicenters exist for new streams
+    if (this.webglReady) {
+      const sig = dataset.tenants
+        .map((t) => `${t.id}:${t.streams.map((s) => `${s.id}:${s.groupId}:${s.status}:${s.activeAgents}`).join(',')}`)
+        .join('|');
+      if (sig !== this.topologySig) {
+        this.topologySig = sig;
+        this._rebuildAllScenes(dataset, transportMetrics);
+      }
 
-    // Auto-trigger geophysical Earthquake on new crash / chain fracture
-    const totalCrashes = Number(dataset.view?.totals?.crashesCount || 0);
-    if (totalCrashes > this.lastCrashesTotal && this.lastCrashesTotal > 0) {
-      const target = dataset.allStreams.find((s) => (s.raw.displayMetrics?.crashesCount || 0) > 0) || dataset.allStreams[0];
-      if (target) this.triggerEarthquake(target.id, false);
-    }
-    this.lastCrashesTotal = totalCrashes;
-
-    // Rebuild 3D topology cleanly only when tenant/group/stream membership changes
-    const sig = dataset.tenants
-      .map((t) => `${t.id}:${t.streams.map((s) => `${s.id}:${s.groupId}:${s.status}:${s.activeAgents}`).join(',')}`)
-      .join('|');
-    if (sig !== this.topologySig) {
-      this.topologySig = sig;
-      this._rebuildAllScenes(dataset, transportMetrics);
+      // Sync camera flight when store.focusedRepoId changes (e.g., from bottom grid click!)
+      const focusId = this.store.focusedRepoId || null;
+      if (focusId !== this.lastFocusedRepoId) {
+        this.lastFocusedRepoId = focusId;
+        if (focusId) this._flyToStream(focusId);
+        else this.flyOverview(true);
+      }
     }
 
-    // Sync camera flight when store.focusedRepoId changes (e.g., from bottom grid click!)
-    const focusId = this.store.focusedRepoId || null;
-    if (focusId !== this.lastFocusedRepoId) {
-      this.lastFocusedRepoId = focusId;
-      if (focusId) this._flyToStream(focusId);
-      else this.flyOverview(true);
+    // Pure live event-driven geophysics (Drought, Earthquake, Tsunami) — runs in both 3D and 2D fallback modes
+    this._evaluateLiveGeophysics(dataset, transportMetrics, nowMs);
+  }
+
+  _evaluateLiveGeophysics(dataset, transportMetrics, nowMs) {
+    const perfNowSec = performance.now() / 1000;
+
+    // Clear expired geophysical wave states
+    if (this.quakeActive && perfNowSec - this.quakeActive.startTime >= this.quakeActive.duration) {
+      this.quakeActive = null;
     }
+    if (this.tsunamiActive && perfNowSec - this.tsunamiActive.startTime >= this.tsunamiActive.duration) {
+      this.tsunamiActive = null;
+    }
+
+    // 1. Live Drought Hydrology (strictly from server lag, write queue, dropped frames, p95 latency, & stream degradation)
+    this.hydrology = computeLiveDroughtStress({
+      transportMetrics,
+      totals: dataset.view?.totals,
+      visibleStreams: dataset.allStreams
+    });
+    this.effectiveStress = this.hydrology.stress;
+    if (!this.webglReady) {
+      this.smoothedStress = this.effectiveStress;
+    }
+
+    // 2. Scan incoming live stream events for Earthquake (crashes/failures/issues/fractures) & Tsunami (bursts/waves)
+    let maxSeqSeen = this.lastGeoBridgeSeq;
+    const freshEvents = [];
+    for (const s of dataset.allStreams) {
+      const events = s.raw?.liveEvents || s.raw?.displayEvents || [];
+      for (const ev of events) {
+        const seq = Number(ev?.bridgeSeq || 0);
+        if (seq > maxSeqSeen) maxSeqSeen = seq;
+        if (this.geoHydrated && seq > this.lastGeoBridgeSeq) {
+          freshEvents.push({ stream: s, ev, seq });
+        }
+      }
+
+      // Detect newly fractured SHA-256 chain integrity on any stream
+      const prevChain = this.lastChainByStream.get(s.id);
+      const curChain = s.chainIntegrity || 'verified';
+      this.lastChainByStream.set(s.id, curChain);
+      if (
+        (curChain === 'gap_detected' || curChain === 'hash_mismatch') &&
+        prevChain !== curChain
+      ) {
+        this._activateEarthquake(s, {
+          eventType: curChain,
+          magnitude: 1.0,
+          severity: 'critical',
+          reason: curChain,
+          summary: `Chain integrity ${curChain}`
+        });
+      }
+    }
+
+    if (!this.geoHydrated) {
+      if (dataset.allStreams.length > 0) {
+        this.geoHydrated = true;
+        this.lastGeoBridgeSeq = maxSeqSeen;
+      }
+    } else if (freshEvents.length > 0) {
+      freshEvents.sort((a, b) => a.seq - b.seq);
+      this.lastGeoBridgeSeq = maxSeqSeen;
+
+      for (const { stream, ev } of freshEvents) {
+        const arr = this.recentArrivalsByStream.get(stream.id) || [];
+        arr.push(nowMs);
+        while (arr.length > 0 && nowMs - arr[0] > 6_000) arr.shift();
+        this.recentArrivalsByStream.set(stream.id, arr);
+
+        const seismic = classifySeismicEvent(ev);
+        if (seismic) {
+          this._activateEarthquake(stream, seismic);
+        }
+
+        const surge = classifyTsunamiSurge(ev, arr, nowMs);
+        if (surge) {
+          this._activateTsunami(stream, surge);
+        }
+      }
+    }
+
+    this.callbacks.onGeophysicsUpdate?.(this.getGeophysicalState());
+  }
+
+  _activateEarthquake(stream, seismic) {
+    const meta = this.countryMetaByStreamId.get(stream.id);
+    this.quakeActive = {
+      streamId: stream.id,
+      streamName: stream.name,
+      tenantId: meta?.tenantId || stream.tenantId,
+      eventType: seismic.eventType,
+      reason: seismic.reason,
+      summary: seismic.summary,
+      magnitude: seismic.magnitude,
+      epicenter: meta?.dir ? meta.dir.clone() : null,
+      startTime: performance.now() / 1000,
+      duration: 10.0
+    };
+  }
+
+  _activateTsunami(stream, surge) {
+    const meta = this.countryMetaByStreamId.get(stream.id);
+    this.tsunamiActive = {
+      streamId: stream.id,
+      streamName: stream.name,
+      tenantId: meta?.tenantId || stream.tenantId,
+      eventType: surge.eventType,
+      reason: surge.reason,
+      summary: surge.summary,
+      intensity: surge.intensity,
+      epicenter: meta?.dir ? meta.dir.clone() : null,
+      startTime: performance.now() / 1000,
+      duration: 9.0
+    };
   }
 
   _rebuildAllScenes(dataset, transportMetrics) {
@@ -1844,39 +1952,6 @@ export class Bridge3DStage {
     }
   }
 
-  setStressOverride(val) {
-    this.stressOverride = val === null ? null : Math.max(0, Math.min(1, Number(val)));
-    if (this.stressOverride !== null) this.effectiveStress = this.stressOverride;
-  }
-
-  triggerEarthquake(streamId, focusOnTarget = true) {
-    const targetId = streamId || this.store.focusedRepoId || this._latestDataset?.allStreams?.[0]?.id;
-    const meta = targetId ? this.countryMetaByStreamId.get(targetId) : null;
-    if (!meta) return;
-    this.quakeActive = {
-      streamId: targetId,
-      tenantId: meta.tenantId,
-      epicenter: meta.dir.clone(),
-      startTime: performance.now() / 1000,
-      duration: 10.0
-    };
-    if (focusOnTarget && this.mode === 'planets') this._flyToStream(targetId);
-  }
-
-  triggerTsunami(streamId, focusOnTarget = true) {
-    const targetId = streamId || this.store.focusedRepoId || this._latestDataset?.allStreams?.[0]?.id;
-    const meta = targetId ? this.countryMetaByStreamId.get(targetId) : null;
-    if (!meta) return;
-    this.tsunamiActive = {
-      streamId: targetId,
-      tenantId: meta.tenantId,
-      epicenter: meta.dir.clone(),
-      startTime: performance.now() / 1000,
-      duration: 9.0
-    };
-    if (focusOnTarget && this.mode === 'planets') this._flyToStream(targetId);
-  }
-
   _startCameraFly(endPos, endTarget, animate = true) {
     if (!this.webglReady) return;
     if (!animate) {
@@ -2070,45 +2145,48 @@ export class Bridge3DStage {
       this.starField.rotation.y += dt * 0.006;
 
       if (this.planetSceneGroup.visible) {
+        this.smoothedStress += (this.effectiveStress - this.smoothedStress) * Math.min(1, dt * 3.5);
         for (const ps of this.planetSystems) {
           const focusedHere = this.store.focusedRepoId && this.countryMetaByStreamId.get(this.store.focusedRepoId)?.tenantId === ps.tenant.id;
           if (!focusedHere) ps.root.rotation.y += dt * 0.036;
           ps.cloudMesh.rotation.y += dt * 0.012;
 
-          const seaNorm = ps.healthySeaNorm + (ps.droughtSeaNorm - ps.healthySeaNorm) * this.effectiveStress;
+          const seaNorm = ps.healthySeaNorm + (ps.droughtSeaNorm - ps.healthySeaNorm) * this.smoothedStress;
           ps.planetUniforms.uSeaLevel.value = seaNorm;
-          ps.planetUniforms.uStress.value = this.effectiveStress;
+          ps.planetUniforms.uStress.value = this.smoothedStress;
           ps.planetUniforms.uTime.value = elapsed;
           ps.cloudUniforms.uTime.value = elapsed;
-          ps.cloudUniforms.uStress.value = this.effectiveStress;
-          ps.atmoUniforms.uStress.value = this.effectiveStress;
+          ps.cloudUniforms.uStress.value = this.smoothedStress;
+          ps.atmoUniforms.uStress.value = this.smoothedStress;
           ps.shaderPtsUniforms.uTime.value = elapsed;
 
           let quakeAmp = 0;
-          if (this.quakeActive && this.quakeActive.tenantId === ps.tenant.id) {
+          if (this.quakeActive && this.quakeActive.tenantId === ps.tenant.id && this.quakeActive.epicenter) {
             const qAge = elapsed - this.quakeActive.startTime;
             if (qAge < this.quakeActive.duration) {
               const attack = Math.min(1, qAge / 0.35);
               const decay = Math.min(1, (this.quakeActive.duration - qAge) / 1.8);
-              quakeAmp = attack * decay;
+              quakeAmp = attack * decay * (this.quakeActive.magnitude || 1.0);
               ps.planetUniforms.uQuakeDir.value.copy(this.quakeActive.epicenter);
               ps.planetUniforms.uQuakePhase.value = qAge * 0.72;
               ps.shaderPtsUniforms.uQuakeDir.value.copy(this.quakeActive.epicenter);
             } else {
               this.quakeActive = null;
+              this.callbacks.onGeophysicsUpdate?.(this.getGeophysicalState());
             }
           }
           ps.planetUniforms.uQuakeAmp.value = quakeAmp;
           ps.shaderPtsUniforms.uQuakeAmp.value = quakeAmp;
 
           let tsunamiProg = -1;
-          if (this.tsunamiActive && this.tsunamiActive.tenantId === ps.tenant.id) {
+          if (this.tsunamiActive && this.tsunamiActive.tenantId === ps.tenant.id && this.tsunamiActive.epicenter) {
             const tAge = elapsed - this.tsunamiActive.startTime;
             if (tAge < this.tsunamiActive.duration) {
               tsunamiProg = tAge / this.tsunamiActive.duration;
               ps.planetUniforms.uTsunamiDir.value.copy(this.tsunamiActive.epicenter);
             } else {
               this.tsunamiActive = null;
+              this.callbacks.onGeophysicsUpdate?.(this.getGeophysicalState());
             }
           }
           ps.planetUniforms.uTsunamiProg.value = tsunamiProg;
@@ -2176,7 +2254,7 @@ export class Bridge3DStage {
         fpsFrames = 0;
         fpsAnchor = nowMs;
         this.fpsText = `THREE r${THREE.REVISION} · ${fps} fps`;
-        this.callbacks.onFpsUpdate?.(this.fpsText, this.effectiveStress);
+        this.callbacks.onFpsUpdate?.(this.fpsText, this.getGeophysicalState());
       }
     };
     this.rafId = requestAnimationFrame(tick);
@@ -2202,7 +2280,36 @@ export class Bridge3DStage {
     };
   }
 
+  getGeophysicalState() {
+    return {
+      stress: this.effectiveStress,
+      waterPct: this.hydrology.waterPct,
+      landPct: this.hydrology.landPct,
+      level: this.hydrology.level,
+      drivers: this.hydrology.drivers,
+      quakeActive: this.quakeActive
+        ? {
+            streamId: this.quakeActive.streamId,
+            streamName: this.quakeActive.streamName,
+            eventType: this.quakeActive.eventType,
+            reason: this.quakeActive.reason,
+            magnitude: this.quakeActive.magnitude
+          }
+        : null,
+      tsunamiActive: this.tsunamiActive
+        ? {
+            streamId: this.tsunamiActive.streamId,
+            streamName: this.tsunamiActive.streamName,
+            eventType: this.tsunamiActive.eventType,
+            reason: this.tsunamiActive.reason,
+            intensity: this.tsunamiActive.intensity
+          }
+        : null
+    };
+  }
+
   getState() {
+    const geo = this.getGeophysicalState();
     return {
       mode: this.mode,
       webglReady: this.webglReady,
@@ -2210,8 +2317,12 @@ export class Bridge3DStage {
       planetsCount: this.planetSystems.length,
       streamsCount: this._latestDataset?.allStreams?.length || 0,
       focusedRepoId: this.store.focusedRepoId,
-      effectiveStress: this.effectiveStress,
-      waterPct: Math.round(70 - this.effectiveStress * 55),
+      effectiveStress: geo.stress,
+      waterPct: geo.waterPct,
+      hydrologyLevel: geo.level,
+      hydrologyDrivers: geo.drivers,
+      quakeActive: geo.quakeActive,
+      tsunamiActive: geo.tsunamiActive,
       fpsText: this.fpsText
     };
   }
