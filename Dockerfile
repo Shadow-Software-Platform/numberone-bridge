@@ -5,6 +5,7 @@ WORKDIR /app
 COPY package.json package-lock.json tsconfig.json ./
 RUN npm ci --ignore-scripts
 COPY src ./src
+COPY scripts/build-ui-3d.mjs ./scripts/build-ui-3d.mjs
 RUN npm run build
 
 FROM node:26.14-alpine3.24@sha256:0b8e30cad39525bc7475b098af04fae90f37a981945a51bc129288087ec9129f AS prod-deps
