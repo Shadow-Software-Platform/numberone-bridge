@@ -415,4 +415,74 @@ describe('AntigravityChatConnector (Antigravity transcript.jsonl -> Number One B
     const lastStored = listBody.events[listBody.events.length - 1];
     expect(lastStored?.payload.promptTrace?.output).toBe('Token has been redacted safely.');
   });
+
+  it('discovers canonical transcripts without crawling steps/scratch dirs and batches --from-end checkpoint writes', async () => {
+    const bridgeDataDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'n1-bridge-ag-scale-data-'));
+    const brainDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'n1-bridge-ag-scale-brain-'));
+    const stateFile = path.join(await fsp.mkdtemp(path.join(os.tmpdir(), 'n1-bridge-ag-scale-state-')), 'state.json');
+    tempDirs.push(bridgeDataDir, brainDir, path.dirname(stateFile));
+
+    // Create 24 conversation dirs with deep noisy steps/ and scratch/ subtrees
+    for (let i = 0; i < 24; i++) {
+      const convDir = path.join(brainDir, `conv-${i}`);
+      const logsDir = path.join(convDir, '.system_generated', 'logs');
+      const stepsDir = path.join(convDir, '.system_generated', 'steps', '1');
+      const scratchDir = path.join(convDir, 'scratch');
+      await Promise.all([
+        fsp.mkdir(logsDir, { recursive: true }),
+        fsp.mkdir(stepsDir, { recursive: true }),
+        fsp.mkdir(scratchDir, { recursive: true })
+      ]);
+      await fsp.writeFile(
+        path.join(logsDir, 'transcript.jsonl'),
+        JSON.stringify({ role: 'user', content: `Historical turn ${i}` }) + '\n',
+        'utf8'
+      );
+      // Noise transcript inside scratch/ must NOT be discovered when canonical transcript exists
+      await fsp.writeFile(
+        path.join(scratchDir, 'transcript.jsonl'),
+        JSON.stringify({ role: 'user', content: 'Noise scratch file' }) + '\n',
+        'utf8'
+      );
+    }
+
+    const engine = new BridgeEngine({ dataDir: bridgeDataDir });
+    await engine.start();
+    const admin = {
+      principalId: 'system:admin',
+      displayName: 'Admin',
+      isSystemAdmin: true,
+      authMethod: 'admin_token' as const
+    };
+    const { tenant } = await engine.createTenant(admin, { slug: 'scale-org', name: 'Scale Org' });
+    const { group } = await engine.createGroup(admin, tenant.tenantId, { slug: 'agents', name: 'Agents' });
+    const { repo } = await engine.registerRepo(admin, group.groupId, { slug: 'antigravity-chats', name: 'Antigravity Chats' });
+
+    const connector = new AntigravityChatConnector({
+      brainDirs: [brainDir],
+      stateFile,
+      fromEnd: true,
+      target: { mode: 'engine', engine, actor: admin, repoId: repo.repoId }
+    });
+
+    const first = await connector.syncOnce();
+    expect(first.transcriptsScanned).toBe(24);
+    expect(first.acceptedCount).toBe(0);
+
+    // Verify all 24 checkpoints persisted in one batched state write
+    const persisted = JSON.parse(await fsp.readFile(stateFile, 'utf8')) as { files: Record<string, { offset: number }> };
+    expect(Object.keys(persisted.files)).toHaveLength(24);
+
+    // Append one new live turn to conv-0 -> only conv-0 ships
+    await fsp.appendFile(
+      path.join(brainDir, 'conv-0', '.system_generated', 'logs', 'transcript.jsonl'),
+      JSON.stringify({ role: 'assistant', content: 'Live incremental turn after checkpoint' }) + '\n',
+      'utf8'
+    );
+    const second = await connector.syncOnce();
+    expect(second.acceptedCount).toBe(1);
+
+    await connector.stop();
+    await engine.stop();
+  });
 });
