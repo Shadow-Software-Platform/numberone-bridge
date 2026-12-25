@@ -76,6 +76,34 @@ const MAX_TAGS = 32;
 const MAX_AFFECTED_PATHS = 20;
 const MAX_PATH_LENGTH = 260;
 
+const SKIP_DISCOVERY_DIRS = new Set([
+  'node_modules',
+  '.git',
+  'steps',
+  'tasks',
+  'scratch',
+  'browser_sandbox',
+  'artifacts',
+  'media',
+  'screenshots',
+  'uploads',
+  'references',
+  'dist',
+  'build',
+  'target',
+  '.venv',
+  'venv'
+]);
+
+const CANONICAL_TRANSCRIPT_SUBDIRS = [
+  path.join('.system_generated', 'logs'),
+  'logs'
+];
+
+const MAX_ACTIVE_DIR_WATCHERS = 32;
+const DISCOVERY_CONCURRENCY = 16;
+const FILE_SYNC_CONCURRENCY = 8;
+
 export function getDefaultAntigravityBrainDirs(homeDir = os.homedir()): string[] {
   return [
     path.join(homeDir, '.gemini', 'antigravity', 'brain'),
@@ -621,11 +649,14 @@ export class AntigravityChatConnector {
   private readonly stateQueue = new AsyncWriteQueue();
   private stateLoaded = false;
   private state: AntigravityWatcherState = { schemaVersion: 1, files: {} };
+  private stateWriteSeq = 0;
   private watchers = new Map<string, fs.FSWatcher>();
   private pollTimer: NodeJS.Timeout | null = null;
+  private pollTickCount = 0;
   private debounceTimer: NodeJS.Timeout | null = null;
   private syncing = false;
   private pendingRescan = false;
+  private statePendingPersist = false;
   private stopped = true;
 
   constructor(options: AntigravityChatConnectorOptions) {
@@ -699,7 +730,8 @@ export class AntigravityChatConnector {
     const snapshot = JSON.stringify(this.state, null, 2) + '\n';
     await this.stateQueue.enqueue(async () => {
       await fsp.mkdir(path.dirname(targetFile), { recursive: true, mode: 0o700 });
-      const tmpPath = `${targetFile}.${process.pid}.${Date.now()}.tmp`;
+      this.stateWriteSeq += 1;
+      const tmpPath = `${targetFile}.${process.pid}.${Date.now()}.${this.stateWriteSeq}.tmp`;
       await fsp.writeFile(tmpPath, snapshot, { encoding: 'utf8', mode: 0o600 });
       await fsp.rename(tmpPath, targetFile);
     });
@@ -709,8 +741,47 @@ export class AntigravityChatConnector {
     const discovered: Array<{ transcriptPath: string; brainRoot: string }> = [];
     const seen = new Set<string>();
 
+    const pickPreferredTranscript = (entries: fs.Dirent[]): string | null => {
+      let hasFull = false;
+      for (const entry of entries) {
+        if (!entry.isFile()) continue;
+        if (entry.name === 'transcript.jsonl') return 'transcript.jsonl';
+        if (entry.name === 'transcript_full.jsonl') hasFull = true;
+      }
+      return hasFull ? 'transcript_full.jsonl' : null;
+    };
+
+    const tryCanonicalInDir = async (dir: string, root: string): Promise<boolean> => {
+      for (const relSubdir of CANONICAL_TRANSCRIPT_SUBDIRS) {
+        const logDir = path.join(dir, relSubdir);
+        let entries: fs.Dirent[];
+        try {
+          entries = await fsp.readdir(logDir, { withFileTypes: true });
+        } catch {
+          continue;
+        }
+        const preferred = pickPreferredTranscript(entries);
+        if (preferred) {
+          const candidate = path.resolve(logDir, preferred);
+          if (!seen.has(candidate)) {
+            seen.add(candidate);
+            discovered.push({ transcriptPath: candidate, brainRoot: root });
+          }
+          return true;
+        }
+      }
+      return false;
+    };
+
     const walk = async (dir: string, root: string, depth: number): Promise<void> => {
       if (depth > MAX_DISCOVERY_DEPTH) return;
+
+      // Fast path for per-conversation directories (<brainRoot>/<convId>): probe canonical log directories directly
+      // via readdir (zero per-file stat before open) without traversing hundreds of step/scratch/artifact subdirs.
+      if (depth === 1 && (await tryCanonicalInDir(dir, root))) {
+        return;
+      }
+
       let entries: fs.Dirent[];
       try {
         entries = await fsp.readdir(dir, { withFileTypes: true });
@@ -718,17 +789,7 @@ export class AntigravityChatConnector {
         return;
       }
 
-      const fileNames = new Set<string>();
-      for (const entry of entries) {
-        if (entry.isFile()) fileNames.add(entry.name);
-      }
-
-      const preferred = fileNames.has('transcript.jsonl')
-        ? 'transcript.jsonl'
-        : fileNames.has('transcript_full.jsonl')
-          ? 'transcript_full.jsonl'
-          : null;
-
+      const preferred = pickPreferredTranscript(entries);
       if (preferred) {
         const full = path.resolve(dir, preferred);
         if (!seen.has(full)) {
@@ -737,10 +798,29 @@ export class AntigravityChatConnector {
         }
       }
 
+      const subdirs: string[] = [];
       for (const entry of entries) {
         if (!entry.isDirectory() || entry.isSymbolicLink()) continue;
-        if (entry.name === 'node_modules' || entry.name === '.git') continue;
-        await walk(path.join(dir, entry.name), root, depth + 1);
+        if (SKIP_DISCOVERY_DIRS.has(entry.name)) continue;
+        subdirs.push(path.join(dir, entry.name));
+      }
+
+      if (depth === 0 && subdirs.length > 1) {
+        let nextIndex = 0;
+        const workerCount = Math.min(DISCOVERY_CONCURRENCY, subdirs.length);
+        await Promise.all(
+          Array.from({ length: workerCount }, async () => {
+            while (nextIndex < subdirs.length) {
+              const subdir = subdirs[nextIndex++]!;
+              await walk(subdir, root, depth + 1);
+            }
+          })
+        );
+        return;
+      }
+
+      for (const subdir of subdirs) {
+        await walk(subdir, root, depth + 1);
       }
     };
 
@@ -790,10 +870,22 @@ export class AntigravityChatConnector {
       const transcripts = await this.discoverTranscripts();
       transcriptsScanned = transcripts.length;
 
-      for (const item of transcripts) {
-        const outcome = await this.syncTranscriptFile(item.transcriptPath, item.brainRoot);
-        totalAccepted += outcome.acceptedCount;
-        totalDuplicate += outcome.duplicateCount;
+      let nextIdx = 0;
+      const workerCount = Math.min(FILE_SYNC_CONCURRENCY, Math.max(1, transcripts.length));
+      await Promise.all(
+        Array.from({ length: workerCount }, async () => {
+          while (nextIdx < transcripts.length) {
+            const item = transcripts[nextIdx++]!;
+            const outcome = await this.syncTranscriptFile(item.transcriptPath, item.brainRoot);
+            totalAccepted += outcome.acceptedCount;
+            totalDuplicate += outcome.duplicateCount;
+          }
+        })
+      );
+
+      if (this.statePendingPersist) {
+        this.statePendingPersist = false;
+        await this.persistState();
       }
 
       return {
@@ -823,7 +915,8 @@ export class AntigravityChatConnector {
     try {
       fh = await fsp.open(absPath, 'r');
     } catch (err) {
-      if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') {
+      const code = (err as NodeJS.ErrnoException)?.code;
+      if (code === 'ENOENT' || code === 'EISDIR') {
         return { acceptedCount: 0, duplicateCount: 0 };
       }
       throw err;
@@ -847,7 +940,7 @@ export class AntigravityChatConnector {
           mtimeMs: st.mtimeMs,
           updatedAt: new Date().toISOString()
         };
-        await this.persistState();
+        this.statePendingPersist = true;
         return { acceptedCount: 0, duplicateCount: 0 };
       }
 
@@ -1021,13 +1114,15 @@ export class AntigravityChatConnector {
 
     await this.refreshWatchers();
 
+    this.pollTickCount = 0;
     this.pollTimer = setInterval(() => {
       if (!this.stopped) {
-        void this.refreshWatchers()
-          .then(() => this.syncOnce())
-          .catch(() => {
-            // Forwarded via onError
-          });
+        this.pollTickCount += 1;
+        const needRefresh = this.pollTickCount % 12 === 0;
+        const job = needRefresh ? this.refreshWatchers().then(() => this.syncOnce()) : this.syncOnce();
+        void job.catch(() => {
+          // Forwarded via onError
+        });
       }
     }, this.pollIntervalMs);
     this.pollTimer.unref();
@@ -1051,6 +1146,7 @@ export class AntigravityChatConnector {
   }
 
   private async refreshWatchers(): Promise<void> {
+    const supportsRecursiveWatch = process.platform === 'win32' || process.platform === 'darwin';
     const watchTargets = new Set<string>();
     for (const root of this.brainDirs) {
       try {
@@ -1061,9 +1157,17 @@ export class AntigravityChatConnector {
       }
     }
 
-    const transcripts = await this.discoverTranscripts();
-    for (const item of transcripts) {
-      watchTargets.add(path.dirname(item.transcriptPath));
+    if (!supportsRecursiveWatch) {
+      const transcripts = await this.discoverTranscripts();
+      const withMtime: Array<{ dir: string; mtimeMs: number }> = [];
+      for (const item of transcripts) {
+        const cur = this.state.files[path.resolve(item.transcriptPath)];
+        withMtime.push({ dir: path.dirname(item.transcriptPath), mtimeMs: cur?.mtimeMs ?? 0 });
+      }
+      withMtime.sort((a, b) => b.mtimeMs - a.mtimeMs);
+      for (const item of withMtime.slice(0, MAX_ACTIVE_DIR_WATCHERS)) {
+        watchTargets.add(item.dir);
+      }
     }
 
     for (const [watchedDir, watcher] of this.watchers.entries()) {
@@ -1076,9 +1180,17 @@ export class AntigravityChatConnector {
     for (const dir of watchTargets) {
       if (this.watchers.has(dir)) continue;
       try {
-        const watcher = fs.watch(dir, () => {
-          this.scheduleSync();
-        });
+        const isRoot = this.brainDirs.includes(dir);
+        const watcher =
+          supportsRecursiveWatch && isRoot
+            ? fs.watch(dir, { recursive: true }, (_eventType, filename) => {
+                if (!filename || String(filename).includes('transcript')) {
+                  this.scheduleSync();
+                }
+              })
+            : fs.watch(dir, () => {
+                this.scheduleSync();
+              });
         watcher.on('error', () => {
           watcher.close();
           this.watchers.delete(dir);
