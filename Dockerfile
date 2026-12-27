@@ -1,6 +1,6 @@
 # Multi-stage deterministic image pinned by SHA-256 digest
 # Serves Number One Bridge + bridge-main-viewer default view on port 8080
-FROM node:26.14-alpine3.24@sha256:0b8e30cad39525bc7475b098af04fae90f37a981945a51bc129288087ec9129f AS builder
+FROM node:26.15-alpine3.24@sha256:dd6f241b9c59c6b93629e3b597f4581a834bce342b9834a68cd6cb264abe113f AS builder
 WORKDIR /app
 COPY package.json package-lock.json tsconfig.json ./
 RUN npm ci --ignore-scripts
@@ -8,12 +8,12 @@ COPY src ./src
 COPY scripts/build-ui-3d.mjs ./scripts/build-ui-3d.mjs
 RUN npm run build
 
-FROM node:26.14-alpine3.24@sha256:0b8e30cad39525bc7475b098af04fae90f37a981945a51bc129288087ec9129f AS prod-deps
+FROM node:26.15-alpine3.24@sha256:dd6f241b9c59c6b93629e3b597f4581a834bce342b9834a68cd6cb264abe113f AS prod-deps
 WORKDIR /app
 COPY package.json package-lock.json ./
 RUN npm ci --omit=dev --ignore-scripts
 
-FROM node:26.14-alpine3.24@sha256:0b8e30cad39525bc7475b098af04fae90f37a981945a51bc129288087ec9129f AS runtime
+FROM node:26.15-alpine3.24@sha256:dd6f241b9c59c6b93629e3b597f4581a834bce342b9834a68cd6cb264abe113f AS runtime
 LABEL org.opencontainers.image.title="Number One Bridge (n1-bridge) & bridge-main-viewer" \
       org.opencontainers.image.description="Event-sourced, non-blocking aggregation bridge, real-time SSE control plane, and bridge-main-viewer on port 8080" \
       org.opencontainers.image.licenses="AGPL-3.0-or-later" \
